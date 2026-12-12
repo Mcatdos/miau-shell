@@ -124,7 +124,7 @@ impl NotificationCenter {
                 let tx = (sw - width as f32 - 16.0).max(0.0);
                 let ty = 16.0f32;
                 let lg_type = st.config.type_for(Surface::Menus).cloned();
-                let mut veil = st.config.veil_rgba(GlassMaterial::Thick);
+                let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
                 // Ensure high readability on notification toasts over any window
                 veil[3] = veil[3].max(0.68);
                 let backdrop = st.backdrop.clone();

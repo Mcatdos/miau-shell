@@ -93,7 +93,7 @@ impl QuickPanel {
                 let (mx, my) = *pos_d.borrow();
                 let mut st = st_d.borrow_mut();
                 let lg_type = st.config.type_for(Surface::Menus).cloned();
-                let mut veil = st.config.veil_rgba(GlassMaterial::Thick);
+                let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
                 // Preserve real Liquid Glass refraction while keeping text crisp & 100% readable
                 veil[3] = veil[3].clamp(0.46, 0.78);
                 let (backdrop, sample_x, sample_y, int_a) =
