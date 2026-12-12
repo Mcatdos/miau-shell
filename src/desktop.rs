@@ -286,6 +286,195 @@ pub fn build_desktop(
     win
 }
 
+/// Fullscreen Wayland Background wallpaper-only surface for any secondary monitor.
+/// Each monitor has its own independent wallpaper and right-click menu to change it!
+pub fn build_secondary_desktop(
+    app: &gtk4::Application,
+    state: SharedState,
+    monitor: &gtk4::gdk::Monitor,
+    connector: String,
+    ctx_menu: GlassContextMenu,
+    on_open_settings: Rc<dyn Fn()>,
+) -> gtk4::Window {
+    let win = gtk4::Window::builder()
+        .application(app)
+        .title(&format!("MiauShell Desktop ({connector})"))
+        .decorated(false)
+        .build();
+    win.add_css_class("transparent-window");
+
+    if gtk4_layer_shell::is_supported() {
+        win.init_layer_shell();
+        win.set_monitor(Some(monitor));
+        win.set_namespace(Some("desktop"));
+        win.set_layer(Layer::Background);
+        win.set_anchor(Edge::Top, true);
+        win.set_anchor(Edge::Bottom, true);
+        win.set_anchor(Edge::Left, true);
+        win.set_anchor(Edge::Right, true);
+        win.set_exclusive_zone(-1);
+        win.set_keyboard_mode(KeyboardMode::None);
+    }
+
+    let wall_area = gtk4::DrawingArea::new();
+    wall_area.set_hexpand(true);
+    wall_area.set_vexpand(true);
+    let wall_tex_cache: Rc<RefCell<Option<((u64, i32, i32), gtk4::gdk::MemoryTexture)>>> =
+        Rc::new(RefCell::new(None));
+    {
+        let st_c = state.clone();
+        let conn_c = connector.clone();
+        let cache_c = wall_tex_cache.clone();
+        wall_area.set_draw_func(move |_area, cr, width, height| {
+            if width < 4 || height < 4 {
+                return;
+            }
+            let ver = st_c.borrow().visual_version;
+            let key = (ver, width, height);
+            let tex = {
+                let mut cache = cache_c.borrow_mut();
+                if let Some((k, t)) = cache.as_ref() {
+                    if *k == key {
+                        t.clone()
+                    } else {
+                        let pyr = st_c
+                            .borrow_mut()
+                            .backdrop_for_monitor(&conn_c, width as u32, height as u32);
+                        let t = rgb_buf_to_texture(&pyr.sharp);
+                        *cache = Some((key, t.clone()));
+                        t
+                    }
+                } else {
+                    let pyr = st_c
+                        .borrow_mut()
+                        .backdrop_for_monitor(&conn_c, width as u32, height as u32);
+                    let t = rgb_buf_to_texture(&pyr.sharp);
+                    *cache = Some((key, t.clone()));
+                    t
+                }
+            };
+            let snap = gtk4::Snapshot::new();
+            snap.append_texture(
+                &tex,
+                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
+            );
+            if let Some(node) = snap.to_node() {
+                node.draw(cr);
+            }
+        });
+    }
+
+    // Right-click on secondary monitor wallpaper -> change this monitor's independent wallpaper!
+    {
+        let rc = gtk4::GestureClick::new();
+        rc.set_button(3);
+        let menu_d = ctx_menu.clone();
+        let win_p = win.clone();
+        let st_p = state.clone();
+        let conn_p = connector.clone();
+        let cb_settings = on_open_settings.clone();
+        rc.connect_pressed(move |_, _, x, y| {
+            let entries = vec![
+                ContextMenuEntry::Header {
+                    icon: "video-display".into(),
+                    title: format!("Pantalla {conn_p}"),
+                    subtitle: Some("Fondo independiente — MiauShell".into()),
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "preferences-desktop-wallpaper".into(),
+                    label: format!("Cambiar fondo de {conn_p}..."),
+                    destructive: false,
+                    on_click: {
+                        let wf = win_p.clone();
+                        let sf = st_p.clone();
+                        let cf = conn_p.clone();
+                        Box::new(move || {
+                            let dialog = gtk4::FileDialog::builder()
+                                .title(&format!("Elegir fondo para {cf}"))
+                                .build();
+                            let s2 = sf.clone();
+                            let c2 = cf.clone();
+                            dialog.open(Some(&wf), gtk4::gio::Cancellable::NONE, move |res| {
+                                if let Ok(file) = res {
+                                    if let Some(path) = file.path() {
+                                        s2.borrow_mut().set_monitor_wallpaper(
+                                            &c2,
+                                            Some(path.to_string_lossy().to_string()),
+                                        );
+                                        notify_visual_change(&s2);
+                                    }
+                                }
+                            });
+                        })
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: "view-refresh".into(),
+                    label: "Usar mismo fondo que pantalla principal".into(),
+                    destructive: false,
+                    on_click: {
+                        let sf = st_p.clone();
+                        let cf = conn_p.clone();
+                        Box::new(move || {
+                            sf.borrow_mut().set_monitor_wallpaper(&cf, None);
+                            notify_visual_change(&sf);
+                        })
+                    },
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "configure".into(),
+                    label: "Configurar pantallas y segunda barra...".into(),
+                    destructive: false,
+                    on_click: {
+                        let cb = cb_settings.clone();
+                        Box::new(move || cb())
+                    },
+                },
+            ];
+            menu_d.show_at(x as i32, y as i32, false, entries);
+        });
+        wall_area.add_controller(rc);
+    }
+
+    win.set_child(Some(&wall_area));
+
+    // Redraw whenever wallpaper changes, and hide automatically if this monitor becomes primary!
+    {
+        let wall_c = wall_area.clone();
+        let win_c = win.clone();
+        let st_c = state.clone();
+        let conn_c = connector.clone();
+        let cache_c = wall_tex_cache.clone();
+        let on_vis = Rc::new(move || {
+            let (enabled, is_primary) = {
+                let s = st_c.borrow();
+                (
+                    s.config.desktop_enabled,
+                    s.primary_connector.as_deref() == Some(conn_c.as_str()),
+                )
+            };
+            let show = enabled && !is_primary;
+            if show {
+                if !win_c.is_visible() {
+                    win_c.present();
+                }
+                wall_c.queue_draw();
+            } else {
+                win_c.set_visible(false);
+                *cache_c.borrow_mut() = None;
+            }
+        });
+        on_vis();
+        let mut st = state.borrow_mut();
+        st.on_change.push(on_vis.clone());
+        st.on_secondary_change.push(on_vis);
+    }
+
+    win
+}
+
 fn build_single_desktop_widget(
     cfg: &DesktopWidgetConfig,
     canvas: &gtk4::Fixed,

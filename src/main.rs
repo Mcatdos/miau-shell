@@ -29,29 +29,27 @@ window.transparent-window {
     background: transparent;
 }
 
-/* 1px CSS blur triggers KWin's full GPU Kawase blur via ext_background_effect_v1
-   while avoiding an expensive 26px software CPU blur inside GTK4's Cairo backend! */
 .live-blur-dock {
     background: transparent;
-    backdrop-filter: blur(1px);
+    backdrop-filter: blur(18px);
     border-radius: 9999px;
 }
 
 .live-blur-dock-flat {
     background: transparent;
-    backdrop-filter: blur(1px);
+    backdrop-filter: blur(18px);
     border-radius: 0px;
 }
 
 .live-blur-launcher {
     background: transparent;
-    backdrop-filter: blur(1px);
+    backdrop-filter: blur(22px);
     border-radius: 26px;
 }
 
 .live-blur-menu {
     background: transparent;
-    backdrop-filter: blur(1px);
+    backdrop-filter: blur(18px);
     border-radius: 18px;
 }
 
@@ -152,7 +150,11 @@ window.transparent-window {
 
 .dock-scroll-arrow:hover {
     background: rgba(255, 255, 255, 0.28);
-    transform: scale(1.12);
+    transform: scale(1.10);
+}
+
+.dock-scroll-arrow-dim {
+    opacity: 0.24;
 }
 
 .light-glass-text .dock-scroll-arrow {
@@ -360,7 +362,7 @@ window.transparent-window {
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 4px;
-    transition: all 120ms ease;
+    transition: background 80ms ease;
 }
 
 .app-tile:hover {
@@ -601,10 +603,11 @@ fn main() {
     // so temporary decoded images/buffers return immediately via munmap(), and trim eagerly.
     state::configure_low_ram_allocator();
 
-    // Default to Cairo GSK renderer so GTK4 doesn't initialize Vulkan + Mesa GPU pipelines (~45-60 MiB RAM saved).
-    // KWin still composites all layer-shell surfaces + ext_background_effect_v1 blur on the GPU at 60 FPS!
+    // Use GTK4's lightweight OpenGL GPU renderer ("gl", NOT Vulkan):
+    // gives locked 60 FPS scrolling, dragging, and backdrop-filter blur on Intel UHD
+    // while saving ~45 MiB compared to Vulkan! Override via GSK_RENDERER if desired.
     if std::env::var_os("GSK_RENDERER").is_none() {
-        std::env::set_var("GSK_RENDERER", "cairo");
+        std::env::set_var("GSK_RENDERER", "gl");
     }
 
     let app = gtk4::Application::builder().application_id(APP_ID).build();
@@ -623,7 +626,10 @@ fn main() {
         let pre_cfg = liquid_glass::ShellConfig::load();
         let (primary_mon, sw, sh) =
             detect_primary_monitor(pre_cfg.monitor_connector.as_deref());
-        let shared = state::AppState::new(sw, sh);
+        let primary_conn = primary_mon
+            .as_ref()
+            .and_then(|m| m.connector().map(|s| s.to_string()));
+        let shared = state::AppState::new(sw, sh, primary_conn);
         let ctx_menu =
             context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
         let animator =
@@ -718,13 +724,48 @@ fn main() {
             app,
             shared.clone(),
             primary_mon.as_ref(),
-            ctx_menu,
-            animator,
+            ctx_menu.clone(),
+            animator.clone(),
             on_toggle_launcher.clone(),
-            on_open_widgets,
-            on_open_settings,
+            on_open_widgets.clone(),
+            on_open_settings.clone(),
         );
         taskbar_win.present();
+
+        // Spawn independent wallpaper desktop + optional customizable taskbar for every monitor!
+        // Each secondary window automatically hides itself if its monitor is currently primary.
+        if let Some(display) = gdk::Display::default() {
+            let monitors = display.monitors();
+            for i in 0..monitors.n_items() {
+                if let Some(obj) = monitors.item(i) {
+                    if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
+                        let conn = mon
+                            .connector()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("Monitor {}", i + 1));
+                        let _sec_desk = desktop::build_secondary_desktop(
+                            app,
+                            shared.clone(),
+                            &mon,
+                            conn.clone(),
+                            ctx_menu.clone(),
+                            on_open_settings.clone(),
+                        );
+                        let _sec_dock = taskbar::build_secondary_taskbar(
+                            app,
+                            shared.clone(),
+                            &mon,
+                            conn,
+                            ctx_menu.clone(),
+                            animator.clone(),
+                            on_toggle_launcher.clone(),
+                            on_open_widgets.clone(),
+                            on_open_settings.clone(),
+                        );
+                    }
+                }
+            }
+        }
 
         // Trim startup allocations (desktop files scan, initial wallpaper decode) after first paint
         glib::timeout_add_seconds_local_once(2, || {

@@ -340,8 +340,26 @@ pub fn build_taskbar(
         Rc::new(move || {
             let hadj = sc.hadjustment();
             let overflow = hadj.upper() - hadj.page_size() > 4.0;
-            la.set_visible(overflow && hadj.value() > hadj.lower() + 2.0);
-            ra.set_visible(overflow && hadj.value() < (hadj.upper() - hadj.page_size() - 2.0));
+            // Keep BOTH arrows constantly visible whenever overflow exists so the dock NEVER
+            // widens/shrinks sideways mid-scroll; just dim/disable when at an edge!
+            la.set_visible(overflow);
+            ra.set_visible(overflow);
+            if overflow {
+                let can_left = hadj.value() > hadj.lower() + 2.0;
+                let can_right = hadj.value() < (hadj.upper() - hadj.page_size() - 2.0);
+                la.set_sensitive(can_left);
+                ra.set_sensitive(can_right);
+                if can_left {
+                    la.remove_css_class("dock-scroll-arrow-dim");
+                } else {
+                    la.add_css_class("dock-scroll-arrow-dim");
+                }
+                if can_right {
+                    ra.remove_css_class("dock-scroll-arrow-dim");
+                } else {
+                    ra.add_css_class("dock-scroll-arrow-dim");
+                }
+            }
         })
     };
     {
@@ -1511,4 +1529,471 @@ fn window_matches_desktop_app(w: &OpenWindow, app: &crate::apps::DesktopApp) -> 
         .unwrap_or("")
         .to_lowercase();
     !exec_bin.is_empty() && (exec_bin == app_l || exec_bin == app_short)
+}
+
+/// Optional, fully customizable Liquid Glass taskbar for any secondary monitor!
+/// Respects `config.secondary_dock` live (can show only clock, apps, widgets, tray, launcher, etc.,
+/// or hide completely so the secondary monitor shows ONLY its independent wallpaper).
+#[allow(clippy::too_many_arguments)]
+pub fn build_secondary_taskbar(
+    app: &gtk4::Application,
+    state: SharedState,
+    monitor: &gdk::Monitor,
+    connector: String,
+    ctx_menu: GlassContextMenu,
+    animator: LaunchAnimator,
+    on_toggle_launcher: Rc<dyn Fn()>,
+    on_open_widgets: Rc<dyn Fn()>,
+    on_open_settings: Rc<dyn Fn()>,
+) -> gtk4::ApplicationWindow {
+    let geom = monitor.geometry();
+    let mon_w = geom.width().max(640) as u32;
+    let mon_h = geom.height().max(480) as u32;
+
+    let win = gtk4::ApplicationWindow::builder()
+        .application(app)
+        .title(&format!("MiauShell Taskbar ({connector})"))
+        .decorated(false)
+        .resizable(false)
+        .build();
+    win.add_css_class("transparent-window");
+
+    if gtk4_layer_shell::is_supported() {
+        win.init_layer_shell();
+        win.set_monitor(Some(monitor));
+        win.set_namespace(Some("dock"));
+        win.set_layer(Layer::Top);
+        win.set_anchor(Edge::Bottom, true);
+        let mb = state.borrow().config.dock_margin_bottom;
+        win.set_margin(Edge::Bottom, mb);
+        win.set_keyboard_mode(KeyboardMode::None);
+        win.auto_exclusive_zone_enable();
+    }
+
+    let overlay = gtk4::Overlay::new();
+    let glass_bg = gtk4::DrawingArea::new();
+    glass_bg.set_hexpand(true);
+    glass_bg.set_vexpand(true);
+
+    let tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
+        Rc::new(RefCell::new(None));
+    {
+        let st_d = state.clone();
+        let conn_d = connector.clone();
+        let cache_d = tex_cache.clone();
+        glass_bg.set_draw_func(move |_area, cr, width, height| {
+            if width < 4 || height < 4 {
+                return;
+            }
+            let ver = st_d.borrow().visual_version;
+            let key = (ver, width, height);
+            let tex = {
+                let mut cache = cache_d.borrow_mut();
+                if let Some((k, t)) = cache.as_ref() {
+                    if *k == key {
+                        t.clone()
+                    } else {
+                        let t = render_secondary_dock_tex(&st_d, &conn_d, mon_w, mon_h, width, height);
+                        *cache = Some((key, t.clone()));
+                        t
+                    }
+                } else {
+                    let t = render_secondary_dock_tex(&st_d, &conn_d, mon_w, mon_h, width, height);
+                    *cache = Some((key, t.clone()));
+                    t
+                }
+            };
+            let snap = gtk4::Snapshot::new();
+            snap.append_texture(
+                &tex,
+                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
+            );
+            if let Some(node) = snap.to_node() {
+                node.draw(cr);
+            }
+        });
+    }
+
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    bar.add_css_class("dock-bar");
+    bar.set_valign(gtk4::Align::Center);
+
+    // 1. Optional Launcher button
+    let apps_btn = gtk4::Button::new();
+    apps_btn.add_css_class("dock-btn");
+    apps_btn.add_css_class("dock-cap-btn");
+    apps_btn.set_valign(gtk4::Align::Center);
+    apps_btn.set_tooltip_text(Some("Abrir aplicaciones"));
+    {
+        let cb = on_toggle_launcher.clone();
+        let m = ctx_menu.clone();
+        apps_btn.connect_clicked(move |_| {
+            m.hide();
+            cb();
+        });
+    }
+    bar.append(&apps_btn);
+
+    let sep1 = gtk4::Separator::new(gtk4::Orientation::Vertical);
+    sep1.add_css_class("dock-sep");
+    bar.append(&sep1);
+
+    // 2. Optional Pinned / Open windows strip
+    let tasks_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    tasks_strip.set_valign(gtk4::Align::Center);
+    let tasks_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::External)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_width(true)
+        .propagate_natural_height(true)
+        .child(&tasks_strip)
+        .build();
+    tasks_scroll.add_css_class("dock-scroll");
+    bar.append(&tasks_scroll);
+
+    let sep2 = gtk4::Separator::new(gtk4::Orientation::Vertical);
+    sep2.add_css_class("dock-sep");
+    bar.append(&sep2);
+
+    // 3. Optional Tray
+    let tray_mgr = TrayManager::new();
+    let tray_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    tray_box.add_css_class("tray-box");
+    tray_box.set_valign(gtk4::Align::Center);
+    bar.append(&tray_box);
+
+    // 4. Optional Widgets button
+    let widgets_btn = gtk4::Button::new();
+    widgets_btn.add_css_class("dock-btn");
+    widgets_btn.set_tooltip_text(Some("Widgets"));
+    {
+        let cb = on_open_widgets.clone();
+        let m = ctx_menu.clone();
+        widgets_btn.connect_clicked(move |_| {
+            m.hide();
+            cb();
+        });
+    }
+    bar.append(&widgets_btn);
+
+    // 5. Optional Clock
+    let clock_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    clock_box.set_valign(gtk4::Align::Center);
+    clock_box.add_css_class("dock-clock");
+    let time_lbl = gtk4::Label::new(None);
+    time_lbl.add_css_class("dock-time");
+    let date_lbl = gtk4::Label::new(None);
+    date_lbl.add_css_class("dock-date");
+    clock_box.append(&time_lbl);
+    clock_box.append(&date_lbl);
+    bar.append(&clock_box);
+
+    {
+        let tl = time_lbl.downgrade();
+        let dl = date_lbl.downgrade();
+        let tick = move || -> bool {
+            let (Some(t), Some(d)) = (tl.upgrade(), dl.upgrade()) else {
+                return false;
+            };
+            let now = Local::now();
+            t.set_text(&now.format("%H:%M").to_string());
+            d.set_text(&now.format("%d/%m").to_string());
+            true
+        };
+        tick();
+        glib::timeout_add_seconds_local(1, move || {
+            if tick() {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    // 6. Optional Settings button
+    let settings_btn = gtk4::Button::new();
+    settings_btn.add_css_class("dock-btn");
+    settings_btn.add_css_class("dock-cap-btn");
+    settings_btn.set_valign(gtk4::Align::Center);
+    settings_btn.set_tooltip_text(Some("Configuración"));
+    {
+        let cb = on_open_settings.clone();
+        let m = ctx_menu.clone();
+        settings_btn.connect_clicked(move |_| {
+            m.hide();
+            cb();
+        });
+    }
+    bar.append(&settings_btn);
+
+    overlay.set_child(Some(&glass_bg));
+    overlay.add_overlay(&bar);
+    overlay.set_measure_overlay(&bar, true);
+    win.set_child(Some(&overlay));
+
+    let rebuild_all: Rc<dyn Fn()> = {
+        let st_r = state.clone();
+        let win_r = win.clone();
+        let ov_r = overlay.clone();
+        let bar_r = bar.clone();
+        let sc_r = tasks_scroll.clone();
+        let strip_r = tasks_strip.clone();
+        let apps_r = apps_btn.clone();
+        let sep1_r = sep1.clone();
+        let sep2_r = sep2.clone();
+        let tray_r = tray_box.clone();
+        let tm_r = tray_mgr.clone();
+        let wid_r = widgets_btn.clone();
+        let clk_r = clock_box.clone();
+        let set_r = settings_btn.clone();
+        let glass_r = glass_bg.clone();
+        let menu_r = ctx_menu.clone();
+        let anim_r = animator.clone();
+        let conn_r = connector.clone();
+        Rc::new(move || {
+            let (is_primary, sec, icon_sz, pad, mb, dark, blur_on, pinned_ids, open_wins, show_titles) = {
+                let st = st_r.borrow();
+                (
+                    st.primary_connector.as_deref() == Some(conn_r.as_str()),
+                    st.config.secondary_dock.clone(),
+                    st.config.dock_icon_size.clamp(18, 56),
+                    st.config.dock_padding.clamp(2, 18),
+                    st.config.dock_margin_bottom.clamp(0, 48),
+                    st.config.dark,
+                    st.use_live_gpu_blur(),
+                    st.config.pinned_apps.clone(),
+                    st.open_windows.clone(),
+                    st.config.show_window_titles,
+                )
+            };
+
+            let any_content = sec.show_launcher
+                || sec.show_pinned
+                || sec.show_open_windows
+                || sec.show_tray
+                || sec.show_widgets
+                || sec.show_clock
+                || sec.show_settings;
+            let show_win = sec.enabled && !is_primary && any_content;
+            if !show_win {
+                win_r.set_visible(false);
+                return;
+            }
+            if !win_r.is_visible() {
+                win_r.present();
+            }
+
+            if dark {
+                win_r.remove_css_class("light-glass-text");
+            } else {
+                win_r.add_css_class("light-glass-text");
+            }
+            if blur_on {
+                ov_r.add_css_class("live-blur-dock");
+            } else {
+                ov_r.remove_css_class("live-blur-dock");
+            }
+
+            if gtk4_layer_shell::is_supported() {
+                win_r.set_margin(Edge::Bottom, mb);
+            }
+            bar_r.set_margin_top(pad.max(4));
+            bar_r.set_margin_bottom(pad.max(4));
+            bar_r.set_margin_start((pad + 10).max(14));
+            bar_r.set_margin_end((pad + 10).max(14));
+
+            let sys_sz = (icon_sz - 6).clamp(16, 32);
+            let cap_sz = (sys_sz + 12).max(28);
+            apps_r.set_size_request(cap_sz, cap_sz);
+            set_r.set_size_request(cap_sz, cap_sz);
+            apps_r.set_child(Some(&make_first_available_icon(
+                &["start-here-kde-plasma", "start-here-kde", "view-app-grid-symbolic"],
+                sys_sz,
+            )));
+            wid_r.set_child(Some(&make_first_available_icon(
+                &["plasma", "preferences-desktop-plasma", "view-grid-symbolic"],
+                sys_sz,
+            )));
+            set_r.set_child(Some(&make_first_available_icon(
+                &["configure", "preferences-system", "emblem-system-symbolic"],
+                sys_sz,
+            )));
+
+            apps_r.set_visible(sec.show_launcher);
+            wid_r.set_visible(sec.show_widgets);
+            clk_r.set_visible(sec.show_clock);
+            set_r.set_visible(sec.show_settings);
+
+            // Rebuild tasks strip (pinned and/or open windows)
+            while let Some(c) = strip_r.first_child() {
+                strip_r.remove(&c);
+            }
+            let mut matched_wids: HashSet<String> = HashSet::new();
+            let mut task_count = 0usize;
+
+            if sec.show_pinned {
+                for pin_id in &pinned_ids {
+                    let Some(app_entry) = st_r.borrow().app_by_id(pin_id).cloned() else {
+                        continue;
+                    };
+                    let matching: Vec<OpenWindow> = open_wins
+                        .iter()
+                        .filter(|w| window_matches_desktop_app(w, &app_entry))
+                        .cloned()
+                        .collect();
+                    for m in &matching {
+                        matched_wids.insert(m.id.clone());
+                    }
+                    let is_run = !matching.is_empty();
+                    let is_act = matching.iter().any(|w| w.active && !w.minimized);
+                    let is_min = is_run && matching.iter().all(|w| w.minimized);
+                    let btn = make_task_button(
+                        &app_entry.icon,
+                        &app_entry.name,
+                        icon_sz,
+                        is_run,
+                        is_act,
+                        is_min,
+                        matching.len(),
+                        show_titles && is_run,
+                    );
+                    btn.set_tooltip_text(Some(&app_entry.name));
+                    let st_c = st_r.clone();
+                    let wid = matching.first().map(|w| w.id.clone());
+                    let ae = app_entry.clone();
+                    let an = anim_r.clone();
+                    btn.connect_clicked(move |_| {
+                        if let Some(id) = &wid {
+                            st_c.borrow().window_tracker.toggle_or_activate(id);
+                        } else {
+                            an.launch_app(ae.clone(), mon_w as f64 * 0.5, mon_h as f64 - 40.0, icon_sz as f64);
+                        }
+                    });
+                    strip_r.append(&btn);
+                    task_count += 1;
+                }
+            }
+
+            if sec.show_open_windows {
+                for w in &open_wins {
+                    if matched_wids.contains(&w.id) {
+                        continue;
+                    }
+                    let icon = {
+                        let st = st_r.borrow();
+                        if let Some(a) = st.find_app_for_window(&w.app_id) {
+                            a.icon.clone()
+                        } else if !w.icon_name.is_empty() {
+                            w.icon_name.clone()
+                        } else {
+                            w.app_id.clone()
+                        }
+                    };
+                    let lbl = if !w.title.is_empty() { w.title.clone() } else { w.app_id.clone() };
+                    let btn = make_task_button(
+                        &icon,
+                        &lbl,
+                        icon_sz,
+                        true,
+                        w.active && !w.minimized,
+                        w.minimized,
+                        1,
+                        show_titles,
+                    );
+                    btn.set_tooltip_text(Some(&lbl));
+                    let st_c = st_r.clone();
+                    let wid = w.id.clone();
+                    btn.connect_clicked(move |_| {
+                        st_c.borrow().window_tracker.toggle_or_activate(&wid);
+                    });
+                    strip_r.append(&btn);
+                    task_count += 1;
+                }
+            }
+
+            let show_tasks = (sec.show_pinned || sec.show_open_windows) && task_count > 0;
+            sc_r.set_visible(show_tasks);
+            sc_r.set_max_content_width(((mon_w as i32) - 240).max(200));
+
+            // Rebuild optional tray
+            while let Some(c) = tray_r.first_child() {
+                tray_r.remove(&c);
+            }
+            let mut has_tray = false;
+            if sec.show_tray {
+                let items = tm_r.items();
+                has_tray = !items.is_empty();
+                let tsz = (icon_sz - 10).clamp(16, 22);
+                for item in items {
+                    let b = gtk4::Button::new();
+                    b.add_css_class("tray-btn");
+                    b.set_tooltip_text(Some(&item.tooltip));
+                    b.set_child(Some(&make_tray_icon_widget(&item, tsz)));
+                    let tm_l = tm_r.clone();
+                    let it_l = item.clone();
+                    let mn_l = menu_r.clone();
+                    b.connect_clicked(move |_| {
+                        tm_l.activate(&it_l, (mon_w / 2) as i32, (mon_h - 60) as i32, &mn_l);
+                    });
+                    tray_r.append(&b);
+                }
+            }
+            tray_r.set_visible(has_tray);
+
+            let right_any = has_tray || sec.show_widgets || sec.show_clock || sec.show_settings;
+            sep1_r.set_visible(sec.show_launcher && (show_tasks || right_any));
+            sep2_r.set_visible(show_tasks && right_any);
+            glass_r.queue_draw();
+        })
+    };
+
+    rebuild_all();
+    {
+        let mut st = state.borrow_mut();
+        st.on_change.push(rebuild_all.clone());
+        st.on_pins_change.push(rebuild_all.clone());
+        st.on_windows_change.push(rebuild_all.clone());
+        st.on_layout_change.push(rebuild_all.clone());
+        st.on_secondary_change.push(rebuild_all.clone());
+    }
+    {
+        let rb = rebuild_all;
+        tray_mgr.connect_changed(move || rb());
+    }
+
+    win
+}
+
+fn render_secondary_dock_tex(
+    state: &SharedState,
+    connector: &str,
+    mon_w: u32,
+    mon_h: u32,
+    width: i32,
+    height: i32,
+) -> gdk::MemoryTexture {
+    let mut st = state.borrow_mut();
+    let backdrop = st.backdrop_for_monitor(connector, mon_w, mon_h);
+    let w = width as u32;
+    let h = height as u32;
+    let margin_b = st.config.dock_margin_bottom as f32;
+    let panel_x = ((mon_w as f32) - (w as f32)) * 0.5;
+    let panel_y = (mon_h as f32) - (h as f32) - margin_b;
+    let lg_type = st.config.type_for(Surface::Taskbar).cloned();
+    let veil = st.config.veil_rgba(GlassMaterial::Thin);
+    let int_a = st.glass_interior_alpha();
+    let rendered = render_liquid_panel_alpha(
+        &backdrop,
+        panel_x,
+        panel_y,
+        w,
+        h,
+        -1.0,
+        lg_type.as_ref(),
+        veil,
+        int_a,
+        &mut st.disp_cache,
+    );
+    drop(st);
+    image_buf_to_texture(&rendered)
 }

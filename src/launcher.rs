@@ -86,16 +86,8 @@ pub fn build_launcher(
                 return;
             }
             let (cx, cy) = pos_draw.get();
-            let (vis_ver, live_gpu) = {
-                let st = state_draw.borrow();
-                (st.visual_version, st.use_live_gpu_blur())
-            };
-            // In live GPU blur mode the optical glass rim is position-independent -> 0.0 ms during drag!
-            let key = if live_gpu {
-                (vis_ver, 0, 0, width, height)
-            } else {
-                (vis_ver, cx.round() as i32, cy.round() as i32, width, height)
-            };
+            let vis_ver = state_draw.borrow().visual_version;
+            let key = (vis_ver, cx.round() as i32, cy.round() as i32, width, height);
 
             let tex = {
                 let mut cache = cache_draw.borrow_mut();
@@ -214,16 +206,14 @@ pub fn build_launcher(
             }
             active_e.set(false);
             let (nx, ny) = pos_e.get();
-            let need_redraw = {
+            {
                 let mut st = st_e.borrow_mut();
                 st.config.launcher_x = Some(nx);
                 st.config.launcher_y = Some(ny);
                 st.config.save();
-                !st.use_live_gpu_blur()
-            };
-            if need_redraw {
-                glass_e.queue_draw();
             }
+            // Refresh Liquid Glass refraction at the new resting coordinates
+            glass_e.queue_draw();
         });
 
         fixed.add_controller(drag);

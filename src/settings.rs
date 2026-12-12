@@ -7,8 +7,8 @@ use crate::plasma_import::{
     is_natsuki_pet_running, read_plasma_pinned_apps, trigger_natsuki_pirouette,
 };
 use crate::state::{
-    notify_layout_change, notify_monitor_change, notify_pins_change, notify_visual_change,
-    notify_widgets_change, rgb_buf_to_texture, trim_heap, SharedState,
+    notify_layout_change, notify_monitor_change, notify_pins_change, notify_secondary_change,
+    notify_visual_change, notify_widgets_change, rgb_buf_to_texture, trim_heap, SharedState,
 };
 use crate::wallpaper::{paint_grid, paint_waves, scale_buf, BackdropPyramid};
 use gtk4::gdk;
@@ -969,6 +969,190 @@ pub fn build_settings_window(
                         mon_box.insert(&btn, -1);
                     }
                     col_c.append(&mon_box);
+
+                    // Per-monitor independent wallpapers + Secondary Monitor Taskbar Customization!
+                    if n_mon > 1 {
+                        col_c.append(&make_sub_label("Fondos de pantalla independientes por monitor"));
+                        for i in 0..n_mon {
+                            let Some(obj) = monitors.item(i) else { continue };
+                            let Ok(mon) = obj.downcast::<gdk::Monitor>() else { continue };
+                            let g = mon.geometry();
+                            let conn = mon
+                                .connector()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("Monitor {}", i + 1));
+                            let cur_wall = state_c
+                                .borrow()
+                                .config
+                                .monitor_wallpapers
+                                .get(&conn)
+                                .cloned();
+
+                            let mrow = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                            mrow.set_margin_top(3);
+                            mrow.set_margin_bottom(3);
+                            let mlbl = gtk4::Label::new(Some(&format!(
+                                "{} ({}×{}): {}",
+                                conn,
+                                g.width(),
+                                g.height(),
+                                cur_wall
+                                    .as_deref()
+                                    .map(short_path)
+                                    .unwrap_or_else(|| "Igual al principal".into())
+                            )));
+                            mlbl.set_halign(gtk4::Align::Start);
+                            mlbl.set_hexpand(true);
+                            mlbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                            mlbl.add_css_class("settings-subtext");
+                            mrow.append(&mlbl);
+
+                            let pick_m = gtk4::Button::with_label("Cambiar fondo...");
+                            pick_m.add_css_class("chip-btn");
+                            {
+                                let wf = win_c.clone();
+                                let sf = state_c.clone();
+                                let cf = conn.clone();
+                                let rb = trigger_rebuild.clone();
+                                pick_m.connect_clicked(move |_| {
+                                    let dialog = gtk4::FileDialog::builder()
+                                        .title(&format!("Elegir fondo de pantalla para {cf}"))
+                                        .build();
+                                    let s2 = sf.clone();
+                                    let c2 = cf.clone();
+                                    let rb2 = rb.clone();
+                                    dialog.open(Some(&wf), gtk4::gio::Cancellable::NONE, move |res| {
+                                        if let Ok(file) = res {
+                                            if let Some(path) = file.path() {
+                                                s2.borrow_mut().set_monitor_wallpaper(
+                                                    &c2,
+                                                    Some(path.to_string_lossy().to_string()),
+                                                );
+                                                notify_visual_change(&s2);
+                                                rb2();
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                            mrow.append(&pick_m);
+
+                            if cur_wall.is_some() {
+                                let rst_m = gtk4::Button::with_label("Principal");
+                                rst_m.add_css_class("chip-btn");
+                                let sf = state_c.clone();
+                                let cf = conn.clone();
+                                let rb = trigger_rebuild.clone();
+                                rst_m.connect_clicked(move |_| {
+                                    sf.borrow_mut().set_monitor_wallpaper(&cf, None);
+                                    notify_visual_change(&sf);
+                                    rb();
+                                });
+                                mrow.append(&rst_m);
+                            }
+                            col_c.append(&mrow);
+                        }
+
+                        // Secondary monitor taskbar toggle & granular customization
+                        let sec_cfg = state_c.borrow().config.secondary_dock.clone();
+                        col_c.append(&make_sub_label("Segunda pantalla (barra opcional)"));
+                        col_c.append(&make_switch_row(
+                            "Mostrar barra de tareas en la segunda pantalla (desactivado = solo fondo)",
+                            sec_cfg.enabled,
+                            {
+                                let st = state_c.clone();
+                                let rb = trigger_rebuild.clone();
+                                move |on| {
+                                    {
+                                        let mut s = st.borrow_mut();
+                                        s.config.secondary_dock.enabled = on;
+                                        s.config.save();
+                                    }
+                                    notify_secondary_change(&st);
+                                    rb();
+                                }
+                            },
+                        ));
+
+                        if sec_cfg.enabled {
+                            // Quick presets for secondary taskbar
+                            let sec_presets = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                            sec_presets.set_margin_top(4);
+                            sec_presets.set_margin_bottom(4);
+                            for (lbl, preset_id) in [
+                                ("Solo la hora", 0u8),
+                                ("Hora + Apps abiertas", 1u8),
+                                ("Barra completa", 2u8),
+                            ] {
+                                let pb = gtk4::Button::with_label(lbl);
+                                pb.add_css_class("chip-btn");
+                                let st = state_c.clone();
+                                let rb = trigger_rebuild.clone();
+                                pb.connect_clicked(move |_| {
+                                    {
+                                        let mut s = st.borrow_mut();
+                                        let sd = &mut s.config.secondary_dock;
+                                        sd.enabled = true;
+                                        match preset_id {
+                                            0 => {
+                                                sd.show_launcher = false;
+                                                sd.show_pinned = false;
+                                                sd.show_open_windows = false;
+                                                sd.show_tray = false;
+                                                sd.show_widgets = false;
+                                                sd.show_clock = true;
+                                                sd.show_settings = false;
+                                            }
+                                            1 => {
+                                                sd.show_launcher = false;
+                                                sd.show_pinned = false;
+                                                sd.show_open_windows = true;
+                                                sd.show_tray = false;
+                                                sd.show_widgets = false;
+                                                sd.show_clock = true;
+                                                sd.show_settings = false;
+                                            }
+                                            _ => {
+                                                sd.show_launcher = true;
+                                                sd.show_pinned = true;
+                                                sd.show_open_windows = true;
+                                                sd.show_tray = true;
+                                                sd.show_widgets = true;
+                                                sd.show_clock = true;
+                                                sd.show_settings = true;
+                                            }
+                                        }
+                                        s.config.save();
+                                    }
+                                    notify_secondary_change(&st);
+                                    rb();
+                                });
+                                sec_presets.append(&pb);
+                            }
+                            col_c.append(&sec_presets);
+
+                            let sec_toggles: [(&str, bool, fn(&mut crate::liquid_glass::SecondaryDockConfig, bool)); 7] = [
+                                ("Cajón de apps (Home)", sec_cfg.show_launcher, |d, v| d.show_launcher = v),
+                                ("Apps fijadas", sec_cfg.show_pinned, |d, v| d.show_pinned = v),
+                                ("Ventanas abiertas", sec_cfg.show_open_windows, |d, v| d.show_open_windows = v),
+                                ("Bandeja del sistema (MiauMouse...)", sec_cfg.show_tray, |d, v| d.show_tray = v),
+                                ("Botón de Widgets", sec_cfg.show_widgets, |d, v| d.show_widgets = v),
+                                ("Reloj / Hora", sec_cfg.show_clock, |d, v| d.show_clock = v),
+                                ("Botón de Configuración", sec_cfg.show_settings, |d, v| d.show_settings = v),
+                            ];
+                            for (lbl, cur_on, apply_fn) in sec_toggles {
+                                let st = state_c.clone();
+                                col_c.append(&make_switch_row(lbl, cur_on, move |on| {
+                                    {
+                                        let mut s = st.borrow_mut();
+                                        apply_fn(&mut s.config.secondary_dock, on);
+                                        s.config.save();
+                                    }
+                                    notify_secondary_change(&st);
+                                }));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1702,6 +1886,7 @@ fn add_slider<F>(
             if let Some(slot) = st.config.type_of_mut(&tid) {
                 setter(slot, v);
                 st.config.save();
+                st.disp_cache.clear();
             }
         }
         notify_visual_change(&st_c);

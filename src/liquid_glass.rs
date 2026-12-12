@@ -350,7 +350,43 @@ impl LauncherSort {
 }
 
 fn default_live_passthrough() -> f32 {
-    0.38
+    0.58
+}
+
+/// Customizable configuration for the optional taskbar on secondary monitors.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecondaryDockConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_launcher: bool,
+    #[serde(default = "default_true")]
+    pub show_pinned: bool,
+    #[serde(default = "default_true")]
+    pub show_open_windows: bool,
+    #[serde(default)]
+    pub show_tray: bool,
+    #[serde(default)]
+    pub show_widgets: bool,
+    #[serde(default = "default_true")]
+    pub show_clock: bool,
+    #[serde(default)]
+    pub show_settings: bool,
+}
+
+impl Default for SecondaryDockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false, // Default: secondary monitor shows wallpaper only!
+            show_launcher: true,
+            show_pinned: true,
+            show_open_windows: true,
+            show_tray: false,
+            show_widgets: false,
+            show_clock: true,
+            show_settings: false,
+        }
+    }
 }
 
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
@@ -360,6 +396,9 @@ pub struct ShellConfig {
     pub dark: bool,
     pub intensity: f32,
     pub custom_wallpaper: Option<String>,
+    /// Per-monitor custom wallpaper overrides keyed by Wayland connector name (e.g. "eDP-1", "HDMI-A-1").
+    #[serde(default)]
+    pub monitor_wallpapers: HashMap<String, String>,
     pub types: Vec<LgType>,
     pub surfaces: HashMap<Surface, String>,
     pub pinned_apps: Vec<String>,
@@ -392,6 +431,8 @@ pub struct ShellConfig {
     #[serde(default)]
     pub monitor_connector: Option<String>,
     #[serde(default)]
+    pub secondary_dock: SecondaryDockConfig,
+    #[serde(default)]
     pub config_version: u32,
 }
 
@@ -406,6 +447,7 @@ impl Default for ShellConfig {
             dark: true,
             intensity: 1.0,
             custom_wallpaper: None,
+            monitor_wallpapers: HashMap::new(),
             types: LgType::defaults(),
             surfaces,
             pinned_apps: Vec::new(),
@@ -423,12 +465,24 @@ impl Default for ShellConfig {
             launcher_y: None,
             launcher_sort: LauncherSort::NameAsc,
             monitor_connector: None,
-            config_version: 9,
+            secondary_dock: SecondaryDockConfig::default(),
+            config_version: 11,
         }
     }
 }
 
 impl ShellConfig {
+    pub fn wallpaper_for_monitor(&self, connector: Option<&str>) -> Option<&str> {
+        if let Some(conn) = connector {
+            if let Some(p) = self.monitor_wallpapers.get(conn) {
+                if !p.is_empty() {
+                    return Some(p.as_str());
+                }
+            }
+        }
+        self.custom_wallpaper.as_deref()
+    }
+
     pub fn config_path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -443,14 +497,11 @@ impl ShellConfig {
             .and_then(|s| serde_json::from_str::<ShellConfig>(&s).ok())
             .unwrap_or_default();
 
-        // One-time migration to v0.9 native KWin GPU blur (ext_background_effect_v1):
-        // old screenshot-based configs often had live_passthrough_alpha = 0.86..1.0 which
-        // would hide the real-time compositor blur behind the glass.
-        if cfg.config_version < 9 {
-            if cfg.live_passthrough_alpha > 0.80 {
+        if cfg.config_version < 11 {
+            if cfg.live_passthrough_alpha < 0.42 || cfg.live_passthrough_alpha > 0.85 {
                 cfg.live_passthrough_alpha = default_live_passthrough();
             }
-            cfg.config_version = 9;
+            cfg.config_version = 11;
             cfg.save();
         }
 
@@ -886,8 +937,10 @@ pub fn render_liquid_panel_scaled(
         let u_tint_rgb = [veil_rgba[0], veil_rgba[1], veil_rgba[2]];
         let u_tint_a = (veil_rgba[3] * t.tint).clamp(0.0, 1.0);
 
-        let live_gpu_mode = interior_a < 0.985;
-
+        // Full MiauLauncher Liquid Glass optical refraction shader!
+        // Works identically with ALL 13 sliders (refraction, bevel, profile, thickness, IOR,
+        // frost, rim_clear, chroma, specular, shade, saturation, tint) while cleanly blending
+        // interior translucency over KWin's live GPU blur when `interior_a < 1.0`.
         for y in 0..rh {
             let sy = panel_y + (y as f32 + 0.5) * inv_sc;
             let row = (y * rw) as usize;
@@ -897,54 +950,13 @@ pub fn render_liquid_panel_scaled(
                     continue;
                 }
                 let aa = cell.aa_q as f32 * (1.0 / 255.0);
+                let sx = panel_x + (x as f32 + 0.5) * inv_sc;
                 let dx = cell.dx_q as f32 * (1.0 / 2048.0);
                 let dy = cell.dy_q as f32 * (1.0 / 2048.0);
                 let spec_map = cell.spec_q as f32 * (1.0 / 255.0);
+
                 let e = ((dx * dx + dy * dy).sqrt() * 1.2).clamp(0.0, 1.0);
-                let spec = (spec_map * u_specular).clamp(0.0, 1.0);
 
-                if live_gpu_mode {
-                    // PURE OPTICAL LIQUID GLASS over KWin's real-time 60 FPS GPU compositor blur!
-                    // No ghost wallpaper smeared over real windows: crisp prismatic bevel + specular
-                    // Fresnel rim + clean translucent glass tint so windows behind look crystal clear.
-                    let base = u_tint_rgb;
-                    let rim_luma = (0.65 + u_tint_rgb[0] * 0.35).clamp(0.0, 1.0);
-                    let chroma_r = (dx * u_chroma * 0.95).clamp(-0.35, 0.35);
-                    let chroma_b = (-dx * u_chroma * 0.95).clamp(-0.35, 0.35);
-                    let rim_col = [
-                        (rim_luma + chroma_r).clamp(0.0, 1.0),
-                        (rim_luma + dy * u_chroma * 0.35).clamp(0.0, 1.0),
-                        (rim_luma + chroma_b).clamp(0.0, 1.0),
-                    ];
-                    let bevel_mix = (e * 0.52).clamp(0.0, 0.72);
-                    let mut col = mix3(base, rim_col, bevel_mix);
-
-                    let shade_mul = (1.0 - u_shade * e * 0.28).clamp(0.45, 1.35);
-                    col = [
-                        (col[0] * shade_mul).clamp(0.0, 1.0),
-                        (col[1] * shade_mul).clamp(0.0, 1.0),
-                        (col[2] * shade_mul).clamp(0.0, 1.0),
-                    ];
-                    // Screen-blended specular highlight rim
-                    col = [
-                        (col[0] + spec - col[0] * spec).clamp(0.0, 1.0),
-                        (col[1] + spec - col[1] * spec).clamp(0.0, 1.0),
-                        (col[2] + spec - col[2] * spec).clamp(0.0, 1.0),
-                    ];
-
-                    let base_a = (interior_a * (0.55 + u_tint_a * 0.65)).clamp(0.10, 0.86);
-                    let rim_a = (e * 0.36 + spec * 0.78).clamp(0.0, 0.92);
-                    let final_a = aa * (base_a + (1.0 - base_a) * rim_a);
-
-                    let idx = (row + x as usize) * 4;
-                    out.data[idx] = (col[0] * 255.0).round() as u8;
-                    out.data[idx + 1] = (col[1] * 255.0).round() as u8;
-                    out.data[idx + 2] = (col[2] * 255.0).round() as u8;
-                    out.data[idx + 3] = (final_a * 255.0).round() as u8;
-                    continue;
-                }
-
-                let sx = panel_x + (x as f32 + 0.5) * inv_sc;
                 let mut col = if e < 0.03 {
                     sample_frosted(backdrop, sx, sy, soft_sx, soft_sy, blur_sx, blur_sy, u_frost)
                 } else {
@@ -996,6 +1008,7 @@ pub fn render_liquid_panel_scaled(
                 ];
 
                 // Screen-blended specular highlight
+                let spec = (spec_map * u_specular).clamp(0.0, 1.0);
                 col = [
                     (col[0] + spec - col[0] * spec).clamp(0.0, 1.0),
                     (col[1] + spec - col[1] * spec).clamp(0.0, 1.0),
@@ -1003,7 +1016,9 @@ pub fn render_liquid_panel_scaled(
                 ];
 
                 let idx = (row + x as usize) * 4;
-                let edge_boost = (e * 0.85 + spec).clamp(0.0, 1.0);
+                // Thick refractive bevel & specular rim stay vivid (~100% alpha), while the flat
+                // center blends cleanly at `interior_a` over KWin's live GPU blur!
+                let edge_boost = (e * 0.95 + spec).clamp(0.0, 1.0);
                 let final_a = aa * (interior_a + (1.0 - interior_a) * edge_boost);
                 out.data[idx] = (col[0] * 255.0).round() as u8;
                 out.data[idx + 1] = (col[1] * 255.0).round() as u8;

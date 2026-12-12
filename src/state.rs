@@ -7,6 +7,7 @@ use crate::windows::{OpenWindow, WindowTracker};
 use gtk4::gdk;
 use gtk4::glib;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +42,9 @@ pub type SharedState = Rc<RefCell<AppState>>;
 pub struct AppState {
     pub config: ShellConfig,
     pub backdrop: Arc<BackdropPyramid>,
+    /// Per-monitor cached wallpaper pyramids (so secondary monitors can have totally different wallpapers!)
+    pub monitor_backdrops: HashMap<String, Arc<BackdropPyramid>>,
+    pub primary_connector: Option<String>,
     pub visual_version: u64,
     pub screen_w: u32,
     pub screen_h: u32,
@@ -55,10 +59,11 @@ pub struct AppState {
     pub on_widgets_change: Vec<Rc<dyn Fn()>>,
     pub on_windows_change: Vec<Rc<dyn Fn()>>,
     pub on_monitor_change: Vec<Rc<dyn Fn(&gdk::Monitor)>>,
+    pub on_secondary_change: Vec<Rc<dyn Fn()>>,
 }
 
 impl AppState {
-    pub fn new(screen_w: u32, screen_h: u32) -> SharedState {
+    pub fn new(screen_w: u32, screen_h: u32, primary_connector: Option<String>) -> SharedState {
         let kde_icon_theme = apply_kde_icon_theme();
         let mut config = ShellConfig::load();
         let apps = scan_applications();
@@ -71,10 +76,13 @@ impl AppState {
             };
             config.save();
         }
+        let primary_wall = config
+            .wallpaper_for_monitor(primary_connector.as_deref())
+            .map(|s| s.to_string());
         let backdrop = Arc::new(BackdropPyramid::load_for_screen(
             screen_w,
             screen_h,
-            config.custom_wallpaper.as_deref(),
+            primary_wall.as_deref(),
         ));
         let window_tracker = WindowTracker::start();
         let (_, open_windows) = window_tracker.snapshot();
@@ -84,6 +92,8 @@ impl AppState {
         Rc::new(RefCell::new(Self {
             config,
             backdrop,
+            monitor_backdrops: HashMap::new(),
+            primary_connector,
             visual_version: 1,
             screen_w,
             screen_h,
@@ -98,6 +108,7 @@ impl AppState {
             on_widgets_change: Vec::new(),
             on_windows_change: Vec::new(),
             on_monitor_change: Vec::new(),
+            on_secondary_change: Vec::new(),
         }))
     }
 
@@ -109,26 +120,79 @@ impl AppState {
     ) {
         self.screen_w = w.max(640);
         self.screen_h = h.max(480);
+        self.primary_connector = connector.clone();
         self.config.monitor_connector = connector;
         self.config.save();
+        self.reload_wallpaper();
+    }
+
+    pub fn reload_wallpaper(&mut self) {
+        let wall = self
+            .config
+            .wallpaper_for_monitor(self.primary_connector.as_deref())
+            .map(|s| s.to_string());
         self.backdrop = Arc::new(BackdropPyramid::load_for_screen(
             self.screen_w,
             self.screen_h,
-            self.config.custom_wallpaper.as_deref(),
+            wall.as_deref(),
         ));
+        self.monitor_backdrops.clear();
         self.disp_cache.clear();
         self.visual_version += 1;
         trim_heap();
     }
 
-    pub fn reload_wallpaper(&mut self) {
-        self.backdrop = Arc::new(BackdropPyramid::load_for_screen(
-            self.screen_w,
-            self.screen_h,
-            self.config.custom_wallpaper.as_deref(),
-        ));
+    /// Sets or clears an independent wallpaper for a specific monitor connector (e.g. "eDP-1", "HDMI-A-1").
+    pub fn set_monitor_wallpaper(&mut self, connector: &str, path: Option<String>) {
+        match path {
+            Some(p) if !p.is_empty() => {
+                self.config
+                    .monitor_wallpapers
+                    .insert(connector.to_string(), p);
+            }
+            _ => {
+                self.config.monitor_wallpapers.remove(connector);
+            }
+        }
+        self.config.save();
+        self.monitor_backdrops.remove(connector);
+        if self.primary_connector.as_deref() == Some(connector) {
+            let wall = self
+                .config
+                .wallpaper_for_monitor(Some(connector))
+                .map(|s| s.to_string());
+            self.backdrop = Arc::new(BackdropPyramid::load_for_screen(
+                self.screen_w,
+                self.screen_h,
+                wall.as_deref(),
+            ));
+        }
         self.visual_version += 1;
         trim_heap();
+    }
+
+    /// Returns the cached `BackdropPyramid` for any monitor (loading its custom wallpaper if configured).
+    pub fn backdrop_for_monitor(&mut self, connector: &str, w: u32, h: u32) -> Arc<BackdropPyramid> {
+        if self.primary_connector.as_deref() == Some(connector)
+            && self.backdrop.sharp.w == w
+            && self.backdrop.sharp.h == h
+        {
+            return self.backdrop.clone();
+        }
+        if let Some(existing) = self.monitor_backdrops.get(connector) {
+            if existing.sharp.w == w && existing.sharp.h == h {
+                return existing.clone();
+            }
+        }
+        let wall = self
+            .config
+            .wallpaper_for_monitor(Some(connector))
+            .map(|s| s.to_string());
+        let pyr = Arc::new(BackdropPyramid::load_for_screen(w, h, wall.as_deref()));
+        self.monitor_backdrops
+            .insert(connector.to_string(), pyr.clone());
+        trim_heap();
+        pyr
     }
 
     /// Whether live KWin GPU blur (via GTK 4.24 CSS `backdrop-filter` -> `ext_background_effect_v1`) is active.
@@ -366,6 +430,14 @@ pub fn notify_monitor_change(state: &SharedState, mon: &gdk::Monitor) {
         cb(mon);
     }
     notify_layout_change(state);
+    notify_secondary_change(state);
+}
+
+pub fn notify_secondary_change(state: &SharedState) {
+    let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_secondary_change.clone();
+    for cb in callbacks {
+        cb();
+    }
 }
 
 /// Converts an RGBA8 `ImageBuf` into a `gdk::MemoryTexture` for crisp GTK4 rendering.
