@@ -101,14 +101,16 @@ impl LgType {
 pub enum Surface {
     Taskbar,
     Launcher,
+    Menus,
     Widgets,
     Buttons,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 4] = [
+    pub const ALL: [Surface; 5] = [
         Surface::Taskbar,
         Surface::Launcher,
+        Surface::Menus,
         Surface::Widgets,
         Surface::Buttons,
     ];
@@ -117,6 +119,7 @@ impl Surface {
         match self {
             Surface::Taskbar => "Barra de tareas / Dock",
             Surface::Launcher => "Menú de aplicaciones",
+            Surface::Menus => "Menús contextuales",
             Surface::Widgets => "Widgets del escritorio",
             Surface::Buttons => "Botones y cápsulas",
         }
@@ -126,6 +129,7 @@ impl Surface {
         match self {
             Surface::Taskbar => "liquid",
             Surface::Launcher => "frosted",
+            Surface::Menus => "liquid",
             Surface::Widgets => "liquid",
             Surface::Buttons => "liquid",
         }

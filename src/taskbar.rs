@@ -1,6 +1,10 @@
+use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::icons::make_first_available_icon;
-use crate::liquid_glass::{render_liquid_panel, GlassMaterial, Surface};
-use crate::state::{image_buf_to_texture, make_app_icon, notify_pins_change, SharedState};
+use crate::liquid_glass::{render_liquid_panel, DesktopWidgetKind, GlassMaterial, Surface};
+use crate::state::{
+    image_buf_to_texture, make_app_icon, notify_layout_change, notify_pins_change,
+    notify_widgets_change, SharedState,
+};
 use crate::windows::OpenWindow;
 use chrono::Local;
 use gtk4::glib;
@@ -12,6 +16,7 @@ use std::rc::Rc;
 pub fn build_taskbar(
     app: &gtk4::Application,
     state: SharedState,
+    ctx_menu: GlassContextMenu,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -53,10 +58,12 @@ pub fn build_taskbar(
         let margin_b = st.config.dock_margin_bottom as f32;
         let panel_x = ((st.screen_w as f32) - (w as f32)) * 0.5;
         let panel_y = (st.screen_h as f32) - (h as f32) - margin_b;
-        let radius = if st.config.dock_width >= (st.screen_w as i32 - 8) && st.config.dock_margin_bottom == 0 {
-            0.0 // full-width bottom bar like Plasma/Windows
+        let radius = if st.config.dock_width >= (st.screen_w as i32 - 8)
+            && st.config.dock_margin_bottom == 0
+        {
+            0.0
         } else {
-            -1.0 // capsule pill radius = height / 2
+            -1.0
         };
         let lg_type = st.config.type_for(Surface::Taskbar).cloned();
         let veil = st.config.veil_rgba(GlassMaterial::Thin);
@@ -90,13 +97,107 @@ pub fn build_taskbar(
     bar.add_css_class("dock-bar");
     bar.set_valign(gtk4::Align::Center);
 
-    // 1. App Launcher button (uses active KDE icon theme!)
+    // Right-click on the panel itself -> PlasmaShell panel context menu with Liquid Glass!
+    {
+        let panel_rc = gtk4::GestureClick::new();
+        panel_rc.set_button(3);
+        let st_p = state.clone();
+        let menu_p = ctx_menu.clone();
+        let win_p = win.clone();
+        let cb_widgets = on_open_widgets.clone();
+        let cb_settings = on_open_settings.clone();
+        panel_rc.connect_pressed(move |_, _, x, _| {
+            let (sw, sh, mb, titles) = {
+                let st = st_p.borrow();
+                (
+                    st.screen_w as i32,
+                    st.screen_h as i32,
+                    st.config.dock_margin_bottom,
+                    st.config.show_window_titles,
+                )
+            };
+            let dock_w = win_p.width().max(300);
+            let dock_h = win_p.height().max(52);
+            let dock_left = (sw - dock_w) / 2;
+            let sx = dock_left + (x as i32) - 120;
+            let sy = sh - mb - dock_h - 10;
+
+            let entries = vec![
+                ContextMenuEntry::Header {
+                    icon: "configure".into(),
+                    title: "Barra de tareas".into(),
+                    subtitle: Some("MiauShell Liquid Glass".into()),
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "list-add".into(),
+                    label: "Agregar widgets...".into(),
+                    destructive: false,
+                    on_click: {
+                        let cb = cb_widgets.clone();
+                        Box::new(move || cb())
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: "configure".into(),
+                    label: "Configurar barra y Cristal Líquido...".into(),
+                    destructive: false,
+                    on_click: {
+                        let cb = cb_settings.clone();
+                        Box::new(move || cb())
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: "view-list-text".into(),
+                    label: if titles {
+                        "Ocultar títulos en pestañas".into()
+                    } else {
+                        "Mostrar títulos en pestañas".into()
+                    },
+                    destructive: false,
+                    on_click: {
+                        let st = st_p.clone();
+                        Box::new(move || {
+                            {
+                                let mut s = st.borrow_mut();
+                                s.config.show_window_titles = !s.config.show_window_titles;
+                                s.config.save();
+                            }
+                            notify_layout_change(&st);
+                        })
+                    },
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "view-refresh".into(),
+                    label: "Recargar tema de iconos KDE".into(),
+                    destructive: false,
+                    on_click: {
+                        let st = st_p.clone();
+                        Box::new(move || {
+                            st.borrow_mut().reload_kde_icons();
+                            notify_layout_change(&st);
+                            notify_widgets_change(&st);
+                        })
+                    },
+                },
+            ];
+            menu_p.show_at(sx, sy, true, entries);
+        });
+        bar.add_controller(panel_rc);
+    }
+
+    // 1. App Launcher button
     let apps_btn = gtk4::Button::new();
     apps_btn.add_css_class("dock-btn");
     apps_btn.set_tooltip_text(Some("Abrir aplicaciones"));
     {
         let cb = on_toggle_launcher.clone();
-        apps_btn.connect_clicked(move |_| cb());
+        let menu_h = ctx_menu.clone();
+        apps_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            cb();
+        });
     }
     bar.append(&apps_btn);
 
@@ -118,7 +219,6 @@ pub fn build_taskbar(
         .build();
     tasks_scroll.add_css_class("dock-scroll");
 
-    // Mouse-wheel vertical -> smooth horizontal scroll between apps/tabs!
     let wheel = gtk4::EventControllerScroll::new(
         gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::HORIZONTAL,
     );
@@ -146,7 +246,11 @@ pub fn build_taskbar(
     widgets_btn.set_tooltip_text(Some("Widgets de KDE y Escritorio"));
     {
         let cb = on_open_widgets.clone();
-        widgets_btn.connect_clicked(move |_| cb());
+        let menu_h = ctx_menu.clone();
+        widgets_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            cb();
+        });
     }
     bar.append(&widgets_btn);
 
@@ -177,13 +281,17 @@ pub fn build_taskbar(
         glib::ControlFlow::Continue
     });
 
-    // 5. Settings button (KDE themed)
+    // 5. Settings button
     let settings_btn = gtk4::Button::new();
     settings_btn.add_css_class("dock-btn");
     settings_btn.set_tooltip_text(Some("Configuración de Cristal Líquido y Barra"));
     {
         let cb = on_open_settings.clone();
-        settings_btn.connect_clicked(move |_| cb());
+        let menu_h = ctx_menu.clone();
+        settings_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            cb();
+        });
     }
     bar.append(&settings_btn);
 
@@ -238,11 +346,7 @@ pub fn build_taskbar(
                 sys_icon_sz,
             )));
             settings_btn_l.set_child(Some(&make_first_available_icon(
-                &[
-                    "configure",
-                    "preferences-system",
-                    "emblem-system-symbolic",
-                ],
+                &["configure", "preferences-system", "emblem-system-symbolic"],
                 sys_icon_sz,
             )));
 
@@ -250,7 +354,6 @@ pub fn build_taskbar(
                 win_l.set_margin(Edge::Bottom, margin_b);
             }
 
-            // Compute width: 0 = compact auto-fit (capped at 92% of screen), >0 = user target width
             let max_w = (screen_w - 16).max(320);
             if dock_w <= 0 {
                 bar_l.set_size_request(-1, -1);
@@ -269,10 +372,12 @@ pub fn build_taskbar(
         })
     };
 
-    // Rebuild pinned apps + open windows (PlasmaShell / Windows style!)
+    // Rebuild pinned apps + open windows with PlasmaShell-style Liquid Glass context menus!
     let rebuild_tasks: Rc<dyn Fn()> = {
         let state_p = state.clone();
         let strip_c = tasks_strip.clone();
+        let win_c = win.clone();
+        let menu_c = ctx_menu.clone();
         Rc::new(move || {
             while let Some(child) = strip_c.first_child() {
                 strip_c.remove(&child);
@@ -290,17 +395,16 @@ pub fn build_taskbar(
 
             let mut matched_win_ids: HashSet<String> = HashSet::new();
 
-            // A) Pinned apps (grouped with any matching open windows!)
-            for pin_id in &pinned_ids {
+            // A) Pinned apps
+            for (pin_idx, pin_id) in pinned_ids.iter().enumerate() {
                 let desktop_app = { state_p.borrow().app_by_id(pin_id).cloned() };
                 let Some(desktop_app) = desktop_app else {
                     continue;
                 };
 
-                // Find open windows belonging to this pinned app
                 let matching: Vec<OpenWindow> = open_windows
                     .iter()
-                    .filter(|w| window_matches_desktop_id(w, &desktop_app.id))
+                    .filter(|w| window_matches_desktop_app(w, &desktop_app))
                     .cloned()
                     .collect();
 
@@ -327,54 +431,192 @@ pub fn build_taskbar(
                     matching.len(),
                     show_titles && is_running,
                 );
+                btn.set_tooltip_text(Some(&title_text));
 
-                let tip = if is_running {
-                    format!(
-                        "{} ({} abierta{})\nClic: enfocar/minimizar · Clic central: cerrar · Clic derecho: desfijar",
-                        title_text,
-                        matching.len(),
-                        if matching.len() > 1 { "s" } else { "" }
-                    )
-                } else {
-                    format!("{}\nClic: abrir · Clic derecho: desfijar", desktop_app.name)
-                };
-                btn.set_tooltip_text(Some(&tip));
-
-                // Left click: if open -> focus/minimize; else -> launch app!
+                // Left click: focus/minimize if running, else launch
                 {
-                    let st_c = state_p.clone();
+                    let st_l = state_p.clone();
                     let app_l = desktop_app.clone();
                     let win_id = matching.first().map(|w| w.id.clone());
+                    let menu_h = menu_c.clone();
                     btn.connect_clicked(move |_| {
+                        menu_h.hide();
                         if let Some(wid) = &win_id {
-                            st_c.borrow().window_tracker.toggle_or_activate(wid);
+                            st_l.borrow().window_tracker.toggle_or_activate(wid);
                         } else {
                             app_l.launch();
                         }
                     });
                 }
 
-                // Middle click: close running window (or launch new instance if not running)
-                if let Some(first_w) = matching.first() {
+                // Middle click: close if running, else launch new window
+                {
                     let mid = gtk4::GestureClick::new();
                     mid.set_button(2);
                     let st_m = state_p.clone();
-                    let wid = first_w.id.clone();
-                    mid.connect_pressed(move |_, _, _, _| {
-                        st_m.borrow().window_tracker.close(&wid);
+                    let app_m = desktop_app.clone();
+                    let first_wid = matching.first().map(|w| w.id.clone());
+                    mid.connect_pressed(move |g, _, _, _| {
+                        g.set_state(gtk4::EventSequenceState::Claimed);
+                        if let Some(wid) = &first_wid {
+                            st_m.borrow().window_tracker.close(wid);
+                        } else {
+                            app_m.launch();
+                        }
                     });
                     btn.add_controller(mid);
                 }
 
-                // Right click: unpin
+                // Right click: PlasmaShell-style Liquid Glass Context Menu!
                 {
                     let rc = gtk4::GestureClick::new();
                     rc.set_button(3);
-                    let st_u = state_p.clone();
-                    let id_u = desktop_app.id.clone();
-                    rc.connect_pressed(move |_, _, _, _| {
-                        st_u.borrow_mut().toggle_pin(&id_u);
-                        notify_pins_change(&st_u);
+                    let st_r = state_p.clone();
+                    let menu_r = menu_c.clone();
+                    let win_r = win_c.clone();
+                    let btn_r = btn.clone();
+                    let app_r = desktop_app.clone();
+                    let matching_r = matching.clone();
+                    let total_pins = pinned_ids.len();
+                    rc.connect_pressed(move |g, _, _, _| {
+                        g.set_state(gtk4::EventSequenceState::Claimed);
+                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &btn_r);
+                        let mut entries = Vec::new();
+                        let sub = if matching_r.is_empty() {
+                            Some("Fijada en la barra".to_string())
+                        } else {
+                            Some(format!(
+                                "{} ventana{} abierta{}",
+                                matching_r.len(),
+                                if matching_r.len() > 1 { "s" } else { "" },
+                                if matching_r.len() > 1 { "s" } else { "" }
+                            ))
+                        };
+                        entries.push(ContextMenuEntry::Header {
+                            icon: app_r.icon.clone(),
+                            title: app_r.name.clone(),
+                            subtitle: sub,
+                        });
+                        entries.push(ContextMenuEntry::Separator);
+
+                        if let Some(first_w) = matching_r.first() {
+                            let wid = first_w.id.clone();
+                            let active_now = first_w.active && !first_w.minimized;
+                            let st_act = st_r.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: if active_now {
+                                    "window-minimize".into()
+                                } else {
+                                    "window-restore".into()
+                                },
+                                label: if active_now {
+                                    "Minimizar".into()
+                                } else {
+                                    "Activar ventana".into()
+                                },
+                                destructive: false,
+                                on_click: Box::new(move || {
+                                    st_act.borrow().window_tracker.toggle_or_activate(&wid);
+                                }),
+                            });
+                        }
+
+                        {
+                            let app_open = app_r.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: "window-new".into(),
+                                label: if matching_r.is_empty() {
+                                    format!("Abrir {}", app_r.name)
+                                } else {
+                                    "Abrir nueva ventana".into()
+                                },
+                                destructive: false,
+                                on_click: Box::new(move || app_open.launch()),
+                            });
+                        }
+
+                        if pin_idx > 0 {
+                            let st_mv = st_r.clone();
+                            let id_mv = app_r.id.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: "go-previous".into(),
+                                label: "Mover a la izquierda".into(),
+                                destructive: false,
+                                on_click: Box::new(move || {
+                                    st_mv.borrow_mut().move_pinned(&id_mv, -1);
+                                    notify_pins_change(&st_mv);
+                                }),
+                            });
+                        }
+                        if pin_idx + 1 < total_pins {
+                            let st_mv = st_r.clone();
+                            let id_mv = app_r.id.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: "go-next".into(),
+                                label: "Mover a la derecha".into(),
+                                destructive: false,
+                                on_click: Box::new(move || {
+                                    st_mv.borrow_mut().move_pinned(&id_mv, 1);
+                                    notify_pins_change(&st_mv);
+                                }),
+                            });
+                        }
+
+                        {
+                            let st_d = st_r.clone();
+                            let id_d = app_r.id.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: "user-desktop".into(),
+                                label: "Agregar al escritorio".into(),
+                                destructive: false,
+                                on_click: Box::new(move || {
+                                    st_d.borrow_mut().add_desktop_widget(
+                                        DesktopWidgetKind::AppShortcut { app_id: id_d.clone() },
+                                        112,
+                                        118,
+                                    );
+                                    notify_widgets_change(&st_d);
+                                }),
+                            });
+                        }
+
+                        entries.push(ContextMenuEntry::Separator);
+
+                        {
+                            let st_u = st_r.clone();
+                            let id_u = app_r.id.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: "window-unpin".into(),
+                                label: "Desfijar de la barra".into(),
+                                destructive: false,
+                                on_click: Box::new(move || {
+                                    st_u.borrow_mut().toggle_pin(&id_u);
+                                    notify_pins_change(&st_u);
+                                }),
+                            });
+                        }
+
+                        if !matching_r.is_empty() {
+                            let st_cl = st_r.clone();
+                            let wids: Vec<String> = matching_r.iter().map(|w| w.id.clone()).collect();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: "window-close".into(),
+                                label: if wids.len() > 1 {
+                                    format!("Cerrar todas ({})", wids.len())
+                                } else {
+                                    "Cerrar ventana".into()
+                                },
+                                destructive: true,
+                                on_click: Box::new(move || {
+                                    let st = st_cl.borrow();
+                                    for wid in &wids {
+                                        st.window_tracker.close(wid);
+                                    }
+                                }),
+                            });
+                        }
+
+                        menu_r.show_at(sx, sy, true, entries);
                     });
                     btn.add_controller(rc);
                 }
@@ -382,7 +624,7 @@ pub fn build_taskbar(
                 strip_c.append(&btn);
             }
 
-            // B) Unpinned open windows (just like PlasmaShell & Windows!)
+            // B) Unpinned open windows
             let unpinned_open: Vec<OpenWindow> = open_windows
                 .into_iter()
                 .filter(|w| !matched_win_ids.contains(&w.id))
@@ -395,10 +637,10 @@ pub fn build_taskbar(
             }
 
             for w in unpinned_open {
-                let (icon_name, matched_desktop_id) = {
+                let (icon_name, matched_app) = {
                     let st = state_p.borrow();
                     if let Some(app_entry) = st.find_app_for_window(&w.app_id) {
-                        (app_entry.icon.clone(), Some(app_entry.id.clone()))
+                        (app_entry.icon.clone(), Some(app_entry.clone()))
                     } else if !w.icon_name.is_empty() {
                         (w.icon_name.clone(), None)
                     } else if !w.app_id.is_empty() {
@@ -426,18 +668,15 @@ pub fn build_taskbar(
                     1,
                     show_titles,
                 );
-                let tip = if matched_desktop_id.is_some() {
-                    format!("{label}\nClic: enfocar/minimizar · Clic central: cerrar · Clic derecho: fijar")
-                } else {
-                    format!("{label}\nClic: enfocar/minimizar · Clic central: cerrar")
-                };
-                btn.set_tooltip_text(Some(&tip));
+                btn.set_tooltip_text(Some(&label));
 
                 // Left click: focus / minimize
                 {
                     let st_c = state_p.clone();
                     let wid = w.id.clone();
+                    let menu_h = menu_c.clone();
                     btn.connect_clicked(move |_| {
+                        menu_h.hide();
                         st_c.borrow().window_tracker.toggle_or_activate(&wid);
                     });
                 }
@@ -448,20 +687,124 @@ pub fn build_taskbar(
                     mid.set_button(2);
                     let st_m = state_p.clone();
                     let wid = w.id.clone();
-                    mid.connect_pressed(move |_, _, _, _| {
+                    mid.connect_pressed(move |g, _, _, _| {
+                        g.set_state(gtk4::EventSequenceState::Claimed);
                         st_m.borrow().window_tracker.close(&wid);
                     });
                     btn.add_controller(mid);
                 }
 
-                // Right click: pin to taskbar if matched to a .desktop app
-                if let Some(desk_id) = matched_desktop_id {
+                // Right click: PlasmaShell-style Liquid Glass context menu (with Fijar en la barra!)
+                {
                     let rc = gtk4::GestureClick::new();
                     rc.set_button(3);
-                    let st_pin = state_p.clone();
-                    rc.connect_pressed(move |_, _, _, _| {
-                        st_pin.borrow_mut().toggle_pin(&desk_id);
-                        notify_pins_change(&st_pin);
+                    let st_r = state_p.clone();
+                    let menu_r = menu_c.clone();
+                    let win_r = win_c.clone();
+                    let btn_r = btn.clone();
+                    let w_r = w.clone();
+                    let icon_r = icon_name.clone();
+                    let matched_r = matched_app.clone();
+                    rc.connect_pressed(move |g, _, _, _| {
+                        g.set_state(gtk4::EventSequenceState::Claimed);
+                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &btn_r);
+                        let mut entries = Vec::new();
+
+                        let header_title = matched_r
+                            .as_ref()
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| label.clone());
+                        let header_sub = if w_r.title != header_title && !w_r.title.is_empty() {
+                            Some(w_r.title.clone())
+                        } else {
+                            Some("Ventana abierta".to_string())
+                        };
+                        entries.push(ContextMenuEntry::Header {
+                            icon: icon_r.clone(),
+                            title: header_title,
+                            subtitle: header_sub,
+                        });
+                        entries.push(ContextMenuEntry::Separator);
+
+                        let active_now = w_r.active && !w_r.minimized;
+                        {
+                            let st_act = st_r.clone();
+                            let wid = w_r.id.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: if active_now {
+                                    "window-minimize".into()
+                                } else {
+                                    "window-restore".into()
+                                },
+                                label: if active_now {
+                                    "Minimizar".into()
+                                } else {
+                                    "Activar ventana".into()
+                                },
+                                destructive: false,
+                                on_click: Box::new(move || {
+                                    st_act.borrow().window_tracker.toggle_or_activate(&wid);
+                                }),
+                            });
+                        }
+
+                        if let Some(app_entry) = matched_r.clone() {
+                            {
+                                let a_open = app_entry.clone();
+                                entries.push(ContextMenuEntry::Action {
+                                    icon: "window-new".into(),
+                                    label: "Abrir nueva ventana".into(),
+                                    destructive: false,
+                                    on_click: Box::new(move || a_open.launch()),
+                                });
+                            }
+                            {
+                                let st_pin = st_r.clone();
+                                let id_pin = app_entry.id.clone();
+                                entries.push(ContextMenuEntry::Action {
+                                    icon: "window-pin".into(),
+                                    label: "Fijar en la barra de tareas".into(),
+                                    destructive: false,
+                                    on_click: Box::new(move || {
+                                        st_pin.borrow_mut().toggle_pin(&id_pin);
+                                        notify_pins_change(&st_pin);
+                                    }),
+                                });
+                            }
+                            {
+                                let st_d = st_r.clone();
+                                let id_d = app_entry.id.clone();
+                                entries.push(ContextMenuEntry::Action {
+                                    icon: "user-desktop".into(),
+                                    label: "Agregar al escritorio".into(),
+                                    destructive: false,
+                                    on_click: Box::new(move || {
+                                        st_d.borrow_mut().add_desktop_widget(
+                                            DesktopWidgetKind::AppShortcut { app_id: id_d.clone() },
+                                            112,
+                                            118,
+                                        );
+                                        notify_widgets_change(&st_d);
+                                    }),
+                                });
+                            }
+                        }
+
+                        entries.push(ContextMenuEntry::Separator);
+                        {
+                            let st_cl = st_r.clone();
+                            let wid = w_r.id.clone();
+                            entries.push(ContextMenuEntry::Action {
+                                icon: "window-close".into(),
+                                label: "Cerrar ventana".into(),
+                                destructive: true,
+                                on_click: Box::new(move || {
+                                    st_cl.borrow().window_tracker.close(&wid);
+                                }),
+                            });
+                        }
+
+                        menu_r.show_at(sx, sy, true, entries);
                     });
                     btn.add_controller(rc);
                 }
@@ -509,6 +852,31 @@ pub fn build_taskbar(
     win
 }
 
+fn compute_dock_anchor(
+    state: &SharedState,
+    win: &gtk4::ApplicationWindow,
+    btn: &gtk4::Button,
+) -> (i32, i32) {
+    let (sw, sh, mb) = {
+        let st = state.borrow();
+        (
+            st.screen_w as i32,
+            st.screen_h as i32,
+            st.config.dock_margin_bottom,
+        )
+    };
+    let dock_w = win.width().max(300);
+    let dock_h = win.height().max(52);
+    let dock_left = (sw - dock_w) / 2;
+    let btn_x = btn
+        .compute_bounds(win)
+        .map(|r| r.x() as i32 + (r.width() as i32 / 2))
+        .unwrap_or(dock_w / 2);
+    let sx = dock_left + btn_x - 130;
+    let sy = sh - mb - dock_h - 10;
+    (sx, sy)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_task_button(
     icon_name: &str,
@@ -554,7 +922,6 @@ fn make_task_button(
 
     vbox.append(&row);
 
-    // Running / active indicator dot/pill underneath (like Windows 11 & Plasma 6!)
     let dots = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
     dots.set_halign(gtk4::Align::Center);
     dots.set_size_request(-1, 4);
@@ -576,20 +943,37 @@ fn make_task_button(
     btn
 }
 
-fn window_matches_desktop_id(w: &OpenWindow, desktop_id: &str) -> bool {
+fn window_matches_desktop_app(w: &OpenWindow, app: &crate::apps::DesktopApp) -> bool {
     if w.app_id.is_empty() {
         return false;
     }
-    let desk = desktop_id
+    let desk = app
+        .id
         .to_lowercase()
         .strip_suffix(".desktop")
-        .unwrap_or(&desktop_id.to_lowercase())
+        .unwrap_or(&app.id.to_lowercase())
         .to_string();
-    let app = w.app_id.to_lowercase();
-    if app == desk {
+    let app_l = w.app_id.to_lowercase();
+    if app_l == desk {
+        return true;
+    }
+    let wm_l = app.wm_class.to_lowercase();
+    if !wm_l.is_empty() && wm_l == app_l {
         return true;
     }
     let desk_short = desk.rsplit('.').next().unwrap_or(&desk);
-    let app_short = app.rsplit('.').next().unwrap_or(&app);
-    desk_short == app_short
+    let app_short = app_l.rsplit('.').next().unwrap_or(&app_l);
+    if desk_short == app_short {
+        return true;
+    }
+    let exec_bin = app
+        .exec
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    !exec_bin.is_empty() && (exec_bin == app_l || exec_bin == app_short)
 }

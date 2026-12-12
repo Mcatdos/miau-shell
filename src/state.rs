@@ -84,7 +84,8 @@ impl AppState {
         self.apps.iter().find(|a| a.id == id)
     }
 
-    /// Matches a Wayland `app_id` (e.g. `org.kde.dolphin` or `firefox`) to a `.desktop` entry.
+    /// Matches a Wayland `app_id` (and optional window title) to a `.desktop` entry
+    /// using desktop ID, `StartupWMClass`, executable basename, or app name.
     pub fn find_app_for_window(&self, app_id: &str) -> Option<&DesktopApp> {
         if app_id.is_empty() {
             return None;
@@ -92,13 +93,45 @@ impl AppState {
         let needle = app_id.to_lowercase();
         let with_desktop = format!("{needle}.desktop");
         let short = needle.rsplit('.').next().unwrap_or(&needle);
-        self.apps.iter().find(|a| {
+
+        // 1. Exact ID or StartupWMClass match
+        if let Some(a) = self.apps.iter().find(|a| {
             let id_l = a.id.to_lowercase();
+            let wm_l = a.wm_class.to_lowercase();
             id_l == with_desktop
                 || id_l == needle
-                || id_l == format!("{short}.desktop")
+                || (!wm_l.is_empty() && (wm_l == needle || wm_l == short))
+        }) {
+            return Some(a);
+        }
+
+        // 2. Short ID or Exec binary basename match
+        if let Some(a) = self.apps.iter().find(|a| {
+            let id_l = a.id.to_lowercase();
+            let exec_bin = a
+                .exec
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_lowercase();
+            id_l == format!("{short}.desktop")
                 || id_l.ends_with(&format!(".{short}.desktop"))
-        })
+                || (!exec_bin.is_empty() && (exec_bin == needle || exec_bin == short))
+        }) {
+            return Some(a);
+        }
+
+        // 3. Name match fallback
+        self.apps
+            .iter()
+            .find(|a| a.name.to_lowercase() == short || a.name.to_lowercase() == needle)
+    }
+
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.config.pinned_apps.iter().any(|p| p == id)
     }
 
     pub fn toggle_pin(&mut self, id: &str) -> bool {
@@ -110,6 +143,19 @@ impl AppState {
             self.config.pinned_apps.push(id.to_string());
             self.config.save();
             true
+        }
+    }
+
+    pub fn move_pinned(&mut self, id: &str, delta: isize) {
+        if let Some(pos) = self.config.pinned_apps.iter().position(|p| p == id) {
+            let target = (pos as isize + delta)
+                .clamp(0, (self.config.pinned_apps.len().saturating_sub(1)) as isize)
+                as usize;
+            if target != pos {
+                let item = self.config.pinned_apps.remove(pos);
+                self.config.pinned_apps.insert(target, item);
+                self.config.save();
+            }
         }
     }
 

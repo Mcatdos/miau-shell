@@ -1,5 +1,8 @@
-use crate::liquid_glass::{render_liquid_panel, GlassMaterial, Surface};
-use crate::state::{image_buf_to_texture, make_app_icon, notify_pins_change, SharedState};
+use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::liquid_glass::{render_liquid_panel, DesktopWidgetKind, GlassMaterial, Surface};
+use crate::state::{
+    image_buf_to_texture, make_app_icon, notify_pins_change, notify_widgets_change, SharedState,
+};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -13,6 +16,7 @@ const LAUNCHER_MARGIN_BOTTOM: i32 = 86;
 pub fn build_launcher(
     app: &gtk4::Application,
     state: SharedState,
+    ctx_menu: GlassContextMenu,
     on_open_settings: Rc<dyn Fn()>,
 ) -> gtk4::Window {
     let win = gtk4::Window::builder()
@@ -101,7 +105,9 @@ pub fn build_launcher(
     {
         let cb = on_open_settings.clone();
         let win_c = win.clone();
+        let menu_h = ctx_menu.clone();
         settings_btn.connect_clicked(move |_| {
+            menu_h.hide();
             win_c.set_visible(false);
             cb();
         });
@@ -112,14 +118,18 @@ pub fn build_launcher(
     close_btn.add_css_class("launcher-pill-btn");
     {
         let win_c = win.clone();
-        close_btn.connect_clicked(move |_| win_c.set_visible(false));
+        let menu_h = ctx_menu.clone();
+        close_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            win_c.set_visible(false);
+        });
     }
     header.append(&close_btn);
     vbox.append(&header);
 
     // Hint label
     let hint = gtk4::Label::new(Some(
-        "Clic para abrir · Clic derecho para fijar/desfijar en la barra",
+        "Clic para abrir · Clic derecho para menú contextual (fijar en barra / escritorio)",
     ));
     hint.add_css_class("launcher-hint");
     hint.set_halign(gtk4::Align::Start);
@@ -151,6 +161,7 @@ pub fn build_launcher(
         let state_p = state.clone();
         let flow_c = flow.clone();
         let win_c = win.clone();
+        let menu_c = ctx_menu.clone();
         let q_ref = current_query.clone();
         Rc::new(move || {
             while let Some(child) = flow_c.first_child() {
@@ -210,19 +221,99 @@ pub fn build_launcher(
                 // Left click: launch app and hide launcher
                 let app_to_run = app_entry.clone();
                 let win_hide = win_c.clone();
+                let menu_h = menu_c.clone();
                 tile.connect_clicked(move |_| {
+                    menu_h.hide();
                     app_to_run.launch();
                     win_hide.set_visible(false);
                 });
 
-                // Right click: toggle pin on taskbar
+                // Right click: PlasmaShell-style Liquid Glass Context Menu!
                 let right_click = gtk4::GestureClick::new();
                 right_click.set_button(3);
-                let st_pin = state_p.clone();
-                let id_pin = app_entry.id.clone();
-                right_click.connect_pressed(move |_, _, _, _| {
-                    st_pin.borrow_mut().toggle_pin(&id_pin);
-                    notify_pins_change(&st_pin);
+                let st_r = state_p.clone();
+                let menu_r = menu_c.clone();
+                let win_r = win_c.clone();
+                let tile_r = tile.clone();
+                let app_r = app_entry.clone();
+                right_click.connect_pressed(move |g, _, x, y| {
+                    g.set_state(gtk4::EventSequenceState::Claimed);
+                    let (sw, sh) = {
+                        let st = st_r.borrow();
+                        (st.screen_w as i32, st.screen_h as i32)
+                    };
+                    let l_left = (sw - LAUNCHER_W) / 2;
+                    let l_top = sh - LAUNCHER_H - LAUNCHER_MARGIN_BOTTOM;
+                    let (tx, ty) = tile_r
+                        .compute_bounds(&win_r)
+                        .map(|r| (r.x() as i32 + x as i32, r.y() as i32 + y as i32))
+                        .unwrap_or((LAUNCHER_W / 2, LAUNCHER_H / 2));
+
+                    let pinned_now = st_r.borrow().is_pinned(&app_r.id);
+                    let entries = vec![
+                        ContextMenuEntry::Header {
+                            icon: app_r.icon.clone(),
+                            title: app_r.name.clone(),
+                            subtitle: if app_r.generic_name.is_empty() {
+                                None
+                            } else {
+                                Some(app_r.generic_name.clone())
+                            },
+                        },
+                        ContextMenuEntry::Separator,
+                        ContextMenuEntry::Action {
+                            icon: "system-run".into(),
+                            label: "Abrir aplicación".into(),
+                            destructive: false,
+                            on_click: {
+                                let a = app_r.clone();
+                                let w = win_r.clone();
+                                Box::new(move || {
+                                    a.launch();
+                                    w.set_visible(false);
+                                })
+                            },
+                        },
+                        ContextMenuEntry::Action {
+                            icon: if pinned_now {
+                                "window-unpin".into()
+                            } else {
+                                "window-pin".into()
+                            },
+                            label: if pinned_now {
+                                "Desfijar de la barra de tareas".into()
+                            } else {
+                                "Fijar en la barra de tareas".into()
+                            },
+                            destructive: false,
+                            on_click: {
+                                let st = st_r.clone();
+                                let id = app_r.id.clone();
+                                Box::new(move || {
+                                    st.borrow_mut().toggle_pin(&id);
+                                    notify_pins_change(&st);
+                                })
+                            },
+                        },
+                        ContextMenuEntry::Action {
+                            icon: "user-desktop".into(),
+                            label: "Agregar acceso directo al escritorio".into(),
+                            destructive: false,
+                            on_click: {
+                                let st = st_r.clone();
+                                let id = app_r.id.clone();
+                                Box::new(move || {
+                                    st.borrow_mut().add_desktop_widget(
+                                        DesktopWidgetKind::AppShortcut { app_id: id.clone() },
+                                        112,
+                                        118,
+                                    );
+                                    notify_widgets_change(&st);
+                                })
+                            },
+                        },
+                    ];
+                    menu_r.show_at(l_left + tx, l_top + ty, false, entries);
                 });
                 tile.add_controller(right_click);
 
@@ -267,8 +358,10 @@ pub fn build_launcher(
     let key_ctrl = gtk4::EventControllerKey::new();
     {
         let win_k = win.clone();
+        let menu_k = ctx_menu.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::Escape {
+                menu_k.hide();
                 win_k.set_visible(false);
                 return gtk4::glib::Propagation::Stop;
             }
@@ -307,8 +400,10 @@ pub fn build_launcher(
             glass_c.queue_draw();
         });
         on_vis();
-        state.borrow_mut().on_change.push(on_vis);
-        state.borrow_mut().on_pins_change.push(populate);
+        let mut st = state.borrow_mut();
+        st.on_change.push(on_vis);
+        st.on_pins_change.push(populate.clone());
+        st.on_layout_change.push(populate);
     }
 
     win

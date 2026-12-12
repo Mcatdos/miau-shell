@@ -1,3 +1,4 @@
+use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::liquid_glass::{
     render_liquid_panel, DesktopWidgetConfig, DesktopWidgetKind, GlassMaterial, Surface,
 };
@@ -15,10 +16,12 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 
 /// Fullscreen Wayland Background desktop surface: renders the wallpaper + draggable
-/// Liquid Glass widgets, KDE Plasmoids, and app shortcuts + right-click desktop menu.
+/// Liquid Glass widgets, KDE Plasmoids, and app shortcuts + Liquid Glass right-click menu.
 pub fn build_desktop(
     app: &gtk4::Application,
     state: SharedState,
+    ctx_menu: GlassContextMenu,
+    on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
 ) -> gtk4::Window {
@@ -71,96 +74,110 @@ pub fn build_desktop(
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
 
-    // 3. Right-click desktop context menu
-    let menu_pop = gtk4::Popover::new();
-    menu_pop.set_parent(&canvas);
-    menu_pop.set_has_arrow(false);
-    let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    menu_box.set_margin_top(6);
-    menu_box.set_margin_bottom(6);
-    menu_box.set_margin_start(6);
-    menu_box.set_margin_end(6);
-
-    let add_w_btn = gtk4::Button::with_label("＋ Agregar widgets (KDE / Apps / Cristal)");
-    add_w_btn.add_css_class("flat");
+    // 3. Left-click on wallpaper dismisses any open context menu
     {
-        let pop = menu_pop.clone();
-        let cb = on_open_widgets.clone();
-        add_w_btn.connect_clicked(move |_| {
-            pop.popdown();
-            cb();
+        let left_click = gtk4::GestureClick::new();
+        left_click.set_button(1);
+        let menu_h = ctx_menu.clone();
+        left_click.connect_pressed(move |_, _, _, _| {
+            menu_h.hide();
         });
+        wall_area.add_controller(left_click);
     }
-    menu_box.append(&add_w_btn);
 
-    let pick_bg_btn = gtk4::Button::with_label("🖼 Cambiar fondo de pantalla...");
-    pick_bg_btn.add_css_class("flat");
+    // 4. Right-click desktop context menu (PlasmaShell style + Liquid Glass!)
     {
-        let pop = menu_pop.clone();
+        let right_click = gtk4::GestureClick::new();
+        right_click.set_button(3);
+        let menu_d = ctx_menu.clone();
         let win_p = win.clone();
         let st_p = state.clone();
-        pick_bg_btn.connect_clicked(move |_| {
-            pop.popdown();
-            let dialog = gtk4::FileDialog::builder()
-                .title("Elegir fondo de pantalla")
-                .build();
-            let st2 = st_p.clone();
-            dialog.open(Some(&win_p), gtk4::gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res {
-                    if let Some(path) = file.path() {
-                        {
-                            let mut s = st2.borrow_mut();
-                            s.config.custom_wallpaper =
-                                Some(path.to_string_lossy().to_string());
-                            s.config.save();
-                            s.reload_wallpaper();
-                        }
-                        notify_visual_change(&st2);
-                    }
-                }
-            });
-        });
-    }
-    menu_box.append(&pick_bg_btn);
-
-    let cfg_btn = gtk4::Button::with_label("⚙ Configurar Cristal Líquido y Barra");
-    cfg_btn.add_css_class("flat");
-    {
-        let pop = menu_pop.clone();
-        let cb = on_open_settings.clone();
-        cfg_btn.connect_clicked(move |_| {
-            pop.popdown();
-            cb();
-        });
-    }
-    menu_box.append(&cfg_btn);
-
-    let reload_icons_btn = gtk4::Button::with_label("🔄 Recargar tema de iconos KDE");
-    reload_icons_btn.add_css_class("flat");
-    {
-        let pop = menu_pop.clone();
-        let st_r = state.clone();
-        reload_icons_btn.connect_clicked(move |_| {
-            pop.popdown();
-            st_r.borrow_mut().reload_kde_icons();
-            notify_layout_change(&st_r);
-            notify_widgets_change(&st_r);
-        });
-    }
-    menu_box.append(&reload_icons_btn);
-
-    menu_pop.set_child(Some(&menu_box));
-
-    let right_click = gtk4::GestureClick::new();
-    right_click.set_button(3);
-    {
-        let pop = menu_pop.clone();
+        let cb_widgets = on_open_widgets.clone();
+        let cb_settings = on_open_settings.clone();
+        let cb_launcher = on_toggle_launcher.clone();
         right_click.connect_pressed(move |_, _, x, y| {
-            pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            pop.popup();
+            let entries = vec![
+                ContextMenuEntry::Header {
+                    icon: "user-desktop".into(),
+                    title: "Escritorio".into(),
+                    subtitle: Some("MiauShell Liquid Glass".into()),
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "list-add".into(),
+                    label: "Agregar widgets (KDE / Apps / Cristal)...".into(),
+                    destructive: false,
+                    on_click: {
+                        let cb = cb_widgets.clone();
+                        Box::new(move || cb())
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: "preferences-desktop-wallpaper".into(),
+                    label: "Cambiar fondo de pantalla...".into(),
+                    destructive: false,
+                    on_click: {
+                        let win_f = win_p.clone();
+                        let st_f = st_p.clone();
+                        Box::new(move || {
+                            let dialog = gtk4::FileDialog::builder()
+                                .title("Elegir fondo de pantalla")
+                                .build();
+                            let st2 = st_f.clone();
+                            dialog.open(Some(&win_f), gtk4::gio::Cancellable::NONE, move |res| {
+                                if let Ok(file) = res {
+                                    if let Some(path) = file.path() {
+                                        {
+                                            let mut s = st2.borrow_mut();
+                                            s.config.custom_wallpaper =
+                                                Some(path.to_string_lossy().to_string());
+                                            s.config.save();
+                                            s.reload_wallpaper();
+                                        }
+                                        notify_visual_change(&st2);
+                                    }
+                                }
+                            });
+                        })
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: "start-here-kde".into(),
+                    label: "Abrir aplicaciones".into(),
+                    destructive: false,
+                    on_click: {
+                        let cb = cb_launcher.clone();
+                        Box::new(move || cb())
+                    },
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "configure".into(),
+                    label: "Configurar Cristal Líquido y Barra...".into(),
+                    destructive: false,
+                    on_click: {
+                        let cb = cb_settings.clone();
+                        Box::new(move || cb())
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: "view-refresh".into(),
+                    label: "Recargar tema de iconos KDE".into(),
+                    destructive: false,
+                    on_click: {
+                        let st_r = st_p.clone();
+                        Box::new(move || {
+                            st_r.borrow_mut().reload_kde_icons();
+                            notify_layout_change(&st_r);
+                            notify_widgets_change(&st_r);
+                        })
+                    },
+                },
+            ];
+            menu_d.show_at(x as i32, y as i32, false, entries);
         });
+        wall_area.add_controller(right_click);
     }
-    wall_area.add_controller(right_click);
 
     // Rebuild all desktop widgets on canvas
     let widget_draw_areas: Rc<RefCell<Vec<gtk4::DrawingArea>>> = Rc::new(RefCell::new(Vec::new()));
@@ -171,16 +188,7 @@ pub fn build_desktop(
         let areas_c = widget_draw_areas.clone();
         Rc::new(move || {
             while let Some(child) = canvas_c.first_child() {
-                // Keep our popover child attached
-                if child.is::<gtk4::Popover>() {
-                    if let Some(next) = child.next_sibling() {
-                        canvas_c.remove(&next);
-                    } else {
-                        break;
-                    }
-                } else {
-                    canvas_c.remove(&child);
-                }
+                canvas_c.remove(&child);
             }
             areas_c.borrow_mut().clear();
 

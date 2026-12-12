@@ -52,7 +52,6 @@ pub fn apply_kde_icon_theme() -> String {
 
     if let Some(display) = gdk::Display::default() {
         let icon_theme = gtk4::IconTheme::for_display(&display);
-        icon_theme.set_theme_name(Some(&theme));
 
         // Make sure KDE/user icon directories and pixmaps are searched
         let mut extra_paths: Vec<PathBuf> = Vec::new();

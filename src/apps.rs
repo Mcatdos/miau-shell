@@ -11,6 +11,7 @@ pub struct DesktopApp {
     pub comment: String,
     pub exec: String,
     pub icon: String,
+    pub wm_class: String,
     pub terminal: bool,
     pub categories: String,
 }
@@ -168,6 +169,11 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
         .cloned()
         .unwrap_or_else(|| "application-x-executable".to_string());
 
+    let wm_class = fields
+        .get("StartupWMClass")
+        .cloned()
+        .unwrap_or_default();
+
     let terminal = fields.get("Terminal").map(|s| s == "true").unwrap_or(false);
     let categories = fields.get("Categories").cloned().unwrap_or_default();
 
@@ -178,6 +184,7 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
         comment,
         exec,
         icon,
+        wm_class,
         terminal,
         categories,
     })

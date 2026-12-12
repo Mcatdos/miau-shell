@@ -1,4 +1,5 @@
 mod apps;
+mod context_menu;
 mod desktop;
 mod icons;
 mod launcher;
@@ -300,6 +301,66 @@ window.transparent-window {
     color: #FF453A;
     border-radius: 12px;
 }
+
+.glass-ctx-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.96);
+}
+
+.glass-ctx-subtitle {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.68);
+}
+
+.glass-ctx-sep {
+    background: rgba(255, 255, 255, 0.20);
+    min-height: 1px;
+}
+
+.glass-ctx-item {
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    padding: 7px 10px;
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 13px;
+    transition: all 100ms ease;
+}
+
+.glass-ctx-item:hover {
+    background: rgba(255, 255, 255, 0.20);
+}
+
+.glass-ctx-destructive {
+    color: #FF6961;
+}
+
+.glass-ctx-destructive:hover {
+    background: rgba(255, 69, 58, 0.28);
+    color: white;
+}
+
+.light-glass-text .glass-ctx-title,
+.light-glass-text .glass-ctx-item {
+    color: rgba(20, 20, 24, 0.94);
+}
+
+.light-glass-text .glass-ctx-subtitle {
+    color: rgba(20, 20, 24, 0.64);
+}
+
+.light-glass-text .glass-ctx-sep {
+    background: rgba(0, 0, 0, 0.14);
+}
+
+.light-glass-text .glass-ctx-item:hover {
+    background: rgba(0, 0, 0, 0.10);
+}
+
+.light-glass-text .glass-ctx-destructive {
+    color: #D70015;
+}
 "#;
 
 fn detect_primary_screen_size() -> (u32, u32) {
@@ -333,6 +394,7 @@ fn main() {
 
         let (sw, sh) = detect_primary_screen_size();
         let shared = state::AppState::new(sw, sh);
+        let ctx_menu = context_menu::GlassContextMenu::new(app, shared.clone());
 
         let settings_win = settings::build_settings_window(app, shared.clone());
         let on_open_settings: Rc<dyn Fn()> = {
@@ -346,8 +408,12 @@ fn main() {
             Rc::new(move || w_win.present())
         };
 
-        let launcher_win =
-            launcher::build_launcher(app, shared.clone(), on_open_settings.clone());
+        let launcher_win = launcher::build_launcher(
+            app,
+            shared.clone(),
+            ctx_menu.clone(),
+            on_open_settings.clone(),
+        );
         let on_toggle_launcher: Rc<dyn Fn()> = {
             let l_win = launcher_win.clone();
             Rc::new(move || {
@@ -362,6 +428,8 @@ fn main() {
         let desktop_win = desktop::build_desktop(
             app,
             shared.clone(),
+            ctx_menu.clone(),
+            on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
         );
@@ -372,6 +440,7 @@ fn main() {
         let taskbar_win = taskbar::build_taskbar(
             app,
             shared.clone(),
+            ctx_menu,
             on_toggle_launcher,
             on_open_widgets,
             on_open_settings,
