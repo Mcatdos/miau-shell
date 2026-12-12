@@ -31,26 +31,40 @@ window.transparent-window {
 
 .live-blur-dock {
     background: transparent;
-    backdrop-filter: blur(18px);
+    backdrop-filter: blur(2px);
     border-radius: 9999px;
 }
 
 .live-blur-dock-flat {
     background: transparent;
-    backdrop-filter: blur(18px);
+    backdrop-filter: blur(2px);
     border-radius: 0px;
 }
 
 .live-blur-launcher {
     background: transparent;
-    backdrop-filter: blur(22px);
+    backdrop-filter: blur(2px);
     border-radius: 26px;
 }
 
 .live-blur-menu {
     background: transparent;
-    backdrop-filter: blur(18px);
+    backdrop-filter: blur(2px);
     border-radius: 18px;
+}
+
+gridview.launcher-grid {
+    background: transparent;
+}
+
+gridview.launcher-grid > child {
+    background: transparent;
+    padding: 4px;
+}
+
+gridview.launcher-grid > child:hover,
+gridview.launcher-grid > child:selected {
+    background: transparent;
 }
 
 .tray-box {
