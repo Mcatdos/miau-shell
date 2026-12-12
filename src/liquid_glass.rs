@@ -937,15 +937,10 @@ pub fn render_liquid_panel_scaled(
         let u_tint_rgb = [veil_rgba[0], veil_rgba[1], veil_rgba[2]];
         let u_tint_a = (veil_rgba[3] * t.tint).clamp(0.0, 1.0);
 
-        let live_window_mode = interior_a < 0.985;
-
-        // Fresnel base reflectivity from Index of Refraction (1.0 = air, 1.5 = glass, 2.4 = diamond)
-        let ior_ratio = ((t.ior - 1.0) / (t.ior + 1.0)).clamp(0.0, 0.95);
-        let f0 = (ior_ratio * ior_ratio).clamp(0.0, 0.9);
-        // Normalized refraction lens power (-1.0 concave .. +1.0 convex)
-        let ref_power = (t.refraction / 120.0).clamp(-1.2, 1.8);
-        let thick_boost = (t.thickness / 2.2).clamp(0.15, 2.2);
-
+        // FULL MiauLauncher Liquid Glass optical refraction shader!
+        // Samples the REAL captured live windows (via KWin ScreenShot2) or wallpaper,
+        // bending, magnifying, frosting, and chromatically splitting every pixel behind
+        // the curved glass lens according to ALL 13 sliders!
         for y in 0..rh {
             let sy = panel_y + (y as f32 + 0.5) * inv_sc;
             let row = (y * rw) as usize;
@@ -955,90 +950,13 @@ pub fn render_liquid_panel_scaled(
                     continue;
                 }
                 let aa = cell.aa_q as f32 * (1.0 / 255.0);
+                let sx = panel_x + (x as f32 + 0.5) * inv_sc;
                 let dx = cell.dx_q as f32 * (1.0 / 2048.0);
                 let dy = cell.dy_q as f32 * (1.0 / 2048.0);
                 let spec_map = cell.spec_q as f32 * (1.0 / 255.0);
                 let e = ((dx * dx + dy * dy).sqrt() * 1.2).clamp(0.0, 1.0);
                 let spec = (spec_map * u_specular).clamp(0.0, 1.0);
 
-                if live_window_mode {
-                    // TRUE LIVE-WINDOW LIQUID GLASS over KWin's real-time GPU-blurred windows!
-                    // NEVER paints wallpaper pixels over real windows: 100% of what is behind
-                    // shines through KWin's GPU blur, while ALL 13 sliders physically transform
-                    // the optical lens bevel, caustic curvature, IOR Fresnel sparkle, prismatic
-                    // RGB dispersion, frost density, shade, saturation, tint, and light rim!
-                    let frost_veil = (0.18 + u_frost * 0.72) * (1.0 - e * u_rim_clear * 0.65);
-
-                    // Directional optical caustic from lens curvature (refraction + thickness + normal)
-                    let dir_light = (-(dx * 0.72 + dy * 0.72) * ref_power * thick_boost).clamp(-1.0, 1.0);
-                    let caustic_bright = dir_light.max(0.0);
-                    let caustic_dark = (-dir_light).max(0.0);
-
-                    // Fresnel crystal reflection scaled by IOR (air -> glass -> diamond)
-                    let fresnel = (f0 + (1.0 - f0) * e.powf(2.2)) * (0.45 + 0.85 * thick_boost.min(1.5));
-
-                    // Base glass veil color (dark or light theme)
-                    let base_luma = if u_tint_rgb[0] > 0.5 { 0.94 } else { 0.14 };
-                    let mut col = mix3([base_luma; 3], u_tint_rgb, (0.35 + u_tint_a * 0.65).clamp(0.0, 1.0));
-
-                    // Prismatic RGB chromatic aberration along the curved refractive bevel!
-                    let prism_amp = (u_chroma * e * (0.65 + ref_power.abs() * 0.55) * 1.45).clamp(-0.95, 0.95);
-                    let prism_r = (0.55 + prism_amp * (0.75 + dx * 0.8)).clamp(0.0, 1.0);
-                    let prism_g = (0.62 + prism_amp.abs() * 0.28 + dy * prism_amp * 0.35).clamp(0.0, 1.0);
-                    let prism_b = (0.55 - prism_amp * (0.75 + dx * 0.8)).clamp(0.0, 1.0);
-                    let prism_col = [prism_r, prism_g, prism_b];
-
-                    // Blend prismatic lens refraction + Fresnel reflection onto the curved bevel
-                    let lens_mix = (e * (0.32 + fresnel * 0.75)).clamp(0.0, 0.92);
-                    col = mix3(col, prism_col, lens_mix);
-
-                    // Optical caustic bright band (convex gathers light on top-left rim; concave inverts)
-                    let c_lift = caustic_bright * e * (0.35 + fresnel * 0.65);
-                    col = [
-                        (col[0] + c_lift).clamp(0.0, 1.0),
-                        (col[1] + c_lift).clamp(0.0, 1.0),
-                        (col[2] + c_lift).clamp(0.0, 1.0),
-                    ];
-
-                    // Saturation slider boosts/mutes prismatic rainbow & glass tint
-                    let luma = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
-                    col = [
-                        (luma + (col[0] - luma) * u_saturation).clamp(0.0, 1.0),
-                        (luma + (col[1] - luma) * u_saturation).clamp(0.0, 1.0),
-                        (luma + (col[2] - luma) * u_saturation).clamp(0.0, 1.0),
-                    ];
-
-                    // Inner edge shade + dark caustic lip
-                    let shade_mul = (1.0 - (u_shade * 0.48 + caustic_dark * 0.32) * e).clamp(0.25, 1.45);
-                    col = [
-                        (col[0] * shade_mul).clamp(0.0, 1.0),
-                        (col[1] * shade_mul).clamp(0.0, 1.0),
-                        (col[2] * shade_mul).clamp(0.0, 1.0),
-                    ];
-
-                    // Crisp Liquid Glass light thread / specular highlight
-                    col = [
-                        (col[0] + spec - col[0] * spec).clamp(0.0, 1.0),
-                        (col[1] + spec - col[1] * spec).clamp(0.0, 1.0),
-                        (col[2] + spec - col[2] * spec).clamp(0.0, 1.0),
-                    ];
-
-                    // Interior stays crystal-translucent so real windows behind shine through KWin blur,
-                    // while the curved refractive bevel & light thread have crisp physical presence!
-                    let center_a = (interior_a * (0.38 + frost_veil * 0.72 + u_tint_a * 0.35)).clamp(0.06, 0.82);
-                    let edge_a = (e * (0.28 + fresnel * 0.55 + caustic_bright * 0.25) + spec * 0.88).clamp(0.0, 0.96);
-                    let final_a = aa * (center_a + (1.0 - center_a) * edge_a);
-
-                    let idx = (row + x as usize) * 4;
-                    out.data[idx] = (col[0] * 255.0).round() as u8;
-                    out.data[idx + 1] = (col[1] * 255.0).round() as u8;
-                    out.data[idx + 2] = (col[2] * 255.0).round() as u8;
-                    out.data[idx + 3] = (final_a * 255.0).round() as u8;
-                    continue;
-                }
-
-                // Wallpaper-sampling mode (used for Settings Preview, Desktop Widgets, or when live blur is OFF)
-                let sx = panel_x + (x as f32 + 0.5) * inv_sc;
                 let mut col = if e < 0.03 {
                     sample_frosted(backdrop, sx, sy, soft_sx, soft_sy, blur_sx, blur_sy, u_frost)
                 } else {

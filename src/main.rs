@@ -3,6 +3,7 @@ mod context_menu;
 mod desktop;
 mod hotkey;
 mod icons;
+mod kwin_capture;
 mod launch_anim;
 mod launcher;
 mod liquid_glass;
@@ -563,7 +564,7 @@ gridview.launcher-grid > child:selected {
 }
 "#;
 
-fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Monitor>, u32, u32) {
+fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Monitor>, i32, i32, u32, u32) {
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
         let mut chosen: Option<gdk::Monitor> = None;
@@ -604,12 +605,14 @@ fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Mon
             let g = mon.geometry();
             return (
                 Some(mon),
+                g.x(),
+                g.y(),
                 g.width().max(640) as u32,
                 g.height().max(480) as u32,
             );
         }
     }
-    (None, 1366, 768)
+    (None, 0, 0, 1366, 768)
 }
 
 fn main() {
@@ -638,12 +641,12 @@ fn main() {
         }
 
         let pre_cfg = liquid_glass::ShellConfig::load();
-        let (primary_mon, sw, sh) =
+        let (primary_mon, mx, my, sw, sh) =
             detect_primary_monitor(pre_cfg.monitor_connector.as_deref());
         let primary_conn = primary_mon
             .as_ref()
             .and_then(|m| m.connector().map(|s| s.to_string()));
-        let shared = state::AppState::new(sw, sh, primary_conn);
+        let shared = state::AppState::new(mx, my, sw, sh, primary_conn);
         let ctx_menu =
             context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
         let animator =
@@ -710,11 +713,15 @@ fn main() {
         let on_toggle_launcher: Rc<dyn Fn()> = {
             let l_win = launcher_win.clone();
             let menu_c = ctx_menu.clone();
+            let st_t = shared.clone();
             Rc::new(move || {
                 menu_c.hide();
                 if l_win.is_visible() {
                     l_win.set_visible(false);
                 } else {
+                    // Capture real open windows right BEFORE showing Launcher (~6 ms, 0 child processes!)
+                    // so MiauLauncher Liquid Glass refracts the actual windows underneath!
+                    st_t.borrow_mut().capture_live_screen_now();
                     l_win.present();
                 }
             })

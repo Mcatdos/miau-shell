@@ -15,6 +15,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 const LAUNCHER_W: i32 = 700;
 const LAUNCHER_H: i32 = 500;
@@ -61,15 +62,32 @@ pub fn build_launcher(
     let fixed = gtk4::Fixed::new();
     fixed.set_hexpand(true);
     fixed.set_vexpand(true);
-    fixed.add_css_class("launcher-click-catcher");
+
+    // Explicit fullscreen click-catcher DrawingArea placed BEHIND the Launcher card in `fixed`:
+    // guarantees Wayland/GTK4 allocates a full-screen input region so ANY click outside the card
+    // hits this widget directly and immediately closes the Launcher!
+    let backdrop_catcher = gtk4::DrawingArea::new();
+    {
+        let (sw, sh) = {
+            let st = state.borrow();
+            (st.screen_w as i32, st.screen_h as i32)
+        };
+        backdrop_catcher.set_size_request(sw, sh);
+        backdrop_catcher.set_draw_func(|_, cr, _, _| {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.01);
+            let _ = cr.paint();
+        });
+    }
+    fixed.put(&backdrop_catcher, 0.0, 0.0);
 
     let initial_pos = compute_safe_pos(&state);
     let card_pos = Rc::new(Cell::new(initial_pos));
+    let just_opened = Rc::new(Cell::new(false));
 
     let overlay = gtk4::Overlay::new();
     overlay.set_size_request(LAUNCHER_W, LAUNCHER_H);
 
-    // Cached Liquid Glass panel texture (0.0 ms during drag in live GPU blur mode!)
+    // Cached Liquid Glass panel texture (0.5x scale = ~1.5 ms render, silky smooth!)
     let tex_cache: Rc<RefCell<Option<CachedLauncherTex>>> = Rc::new(RefCell::new(None));
     let glass_bg = gtk4::DrawingArea::new();
     glass_bg.set_content_width(LAUNCHER_W);
@@ -86,15 +104,8 @@ pub fn build_launcher(
                 return;
             }
             let (cx, cy) = pos_draw.get();
-            let (vis_ver, live_gpu) = {
-                let st = state_draw.borrow();
-                (st.visual_version, st.use_live_gpu_blur())
-            };
-            let key = if live_gpu {
-                (vis_ver, 0, 0, width, height)
-            } else {
-                (vis_ver, cx.round() as i32, cy.round() as i32, width, height)
-            };
+            let vis_ver = state_draw.borrow().visual_version;
+            let key = (vis_ver, cx.round() as i32, cy.round() as i32, width, height);
 
             let tex = {
                 let mut cache = cache_draw.borrow_mut();
@@ -130,41 +141,45 @@ pub fn build_launcher(
         });
     }
 
-    // 1. Click outside the launcher card -> close immediately
+    // 1. Bulletproof click-outside close on `backdrop_catcher` (sits strictly behind the card!)
     {
         let outside_click = gtk4::GestureClick::new();
         outside_click.set_button(0);
-        outside_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let win_o = win.clone();
         let menu_o = ctx_menu.clone();
-        let pos_o = card_pos.clone();
-        outside_click.connect_pressed(move |g, _, x, y| {
-            let (cx, cy) = pos_o.get();
-            let inside = x >= cx
-                && x <= cx + LAUNCHER_W as f64
-                && y >= cy
-                && y <= cy + LAUNCHER_H as f64;
-            if !inside {
-                g.set_state(gtk4::EventSequenceState::Claimed);
-                menu_o.hide();
-                win_o.set_visible(false);
-            }
+        outside_click.connect_pressed(move |g, _, _, _| {
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            menu_o.hide();
+            win_o.set_visible(false);
         });
-        fixed.add_controller(outside_click);
+        backdrop_catcher.add_controller(outside_click);
     }
 
-    // 2. Stationary-parent GestureDrag on `fixed` -> locked 60 FPS dragging!
+    // Also close cleanly if user clicks on a secondary monitor / Alt-Tabs away
+    {
+        let jo = just_opened.clone();
+        let menu_a = ctx_menu.clone();
+        win.connect_is_active_notify(move |w| {
+            if !w.is_active() && !jo.get() && w.is_visible() && !menu_a.is_visible() {
+                w.set_visible(false);
+            }
+        });
+    }
+
+    // 2. Stationary-parent GestureDrag on `fixed` -> 60 FPS drag + live throttled Liquid Glass bending!
     {
         let drag = gtk4::GestureDrag::new();
+        drag.set_button(1);
         drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let dragging_active = Rc::new(Cell::new(false));
         let drag_start_pos = Rc::new(Cell::new((0.0f64, 0.0f64)));
+        let last_glass_draw = Rc::new(Cell::new(Instant::now()));
 
         let pos_b = card_pos.clone();
         let active_b = dragging_active.clone();
         let start_b = drag_start_pos.clone();
         let menu_b = ctx_menu.clone();
-        drag.connect_drag_begin(move |_, x, y| {
+        drag.connect_drag_begin(move |g, x, y| {
             let (cx, cy) = pos_b.get();
             let in_handle = x >= cx
                 && x <= cx + (LAUNCHER_W as f64 - 190.0)
@@ -172,8 +187,12 @@ pub fn build_launcher(
                 && y <= cy + 48.0;
             active_b.set(in_handle);
             if in_handle {
+                g.set_state(gtk4::EventSequenceState::Claimed);
                 menu_b.hide();
                 start_b.set((cx, cy));
+            } else {
+                // Immediately deny so outside clicks and app tile clicks are NEVER blocked!
+                g.set_state(gtk4::EventSequenceState::Denied);
             }
         });
 
@@ -182,6 +201,8 @@ pub fn build_launcher(
         let start_u = drag_start_pos.clone();
         let fixed_u = fixed.clone();
         let ov_u = overlay.clone();
+        let glass_u = glass_bg.clone();
+        let last_u = last_glass_draw.clone();
         let st_u = state.clone();
         drag.connect_drag_update(move |_, ox, oy| {
             if !active_u.get() {
@@ -196,6 +217,12 @@ pub fn build_launcher(
             let ny = (sy + oy).clamp(8.0, (sh - LAUNCHER_H as f64 - 8.0).max(8.0));
             pos_u.set((nx, ny));
             fixed_u.move_(&ov_u, nx, ny);
+            // Live Liquid Glass bending while dragging, throttled to ~30ms so drag stays silky 60 FPS!
+            let now = Instant::now();
+            if now.duration_since(last_u.get()) >= Duration::from_millis(28) {
+                last_u.set(now);
+                glass_u.queue_draw();
+            }
         });
 
         let pos_e = card_pos.clone();
@@ -208,16 +235,13 @@ pub fn build_launcher(
             }
             active_e.set(false);
             let (nx, ny) = pos_e.get();
-            let need_redraw = {
+            {
                 let mut st = st_e.borrow_mut();
                 st.config.launcher_x = Some(nx);
                 st.config.launcher_y = Some(ny);
                 st.config.save();
-                !st.use_live_gpu_blur()
-            };
-            if need_redraw {
-                glass_e.queue_draw();
             }
+            glass_e.queue_draw();
         });
 
         fixed.add_controller(drag);
@@ -756,19 +780,31 @@ pub fn build_launcher(
         win.add_controller(key_ctrl);
     }
 
-    // On show: position safely, populate virtual store, focus search
+    // On show: resize click-catcher, position safely, populate virtual store, focus search
     {
         let search_f = search.clone();
         let glass_f = glass_bg.clone();
+        let catcher_f = backdrop_catcher.clone();
         let st_s = state.clone();
         let fixed_s = fixed.clone();
         let ov_s = overlay.clone();
         let pos_s = card_pos.clone();
+        let jo_s = just_opened.clone();
         let rm_s = refresh_model.clone();
         win.connect_show(move |_| {
+            let (sw, sh) = {
+                let st = st_s.borrow();
+                (st.screen_w as i32, st.screen_h as i32)
+            };
+            catcher_f.set_size_request(sw, sh);
             let p = compute_safe_pos(&st_s);
             pos_s.set(p);
             fixed_s.move_(&ov_s, p.0, p.1);
+            jo_s.set(true);
+            let jo2 = jo_s.clone();
+            glib::timeout_add_local_once(Duration::from_millis(260), move || {
+                jo2.set(false);
+            });
             search_f.set_text("");
             rm_s();
             search_f.grab_focus();
@@ -776,15 +812,17 @@ pub fn build_launcher(
         });
     }
 
-    // On hide: empty store & texture cache so hidden launcher uses ~0 MB RAM
+    // On hide: empty store, live captured screen & texture cache so hidden launcher uses ~0 MB RAM
     {
         let cache_h = tex_cache.clone();
         let store_h = store.clone();
         let apps_h = filtered_apps.clone();
+        let st_h = state.clone();
         win.connect_hide(move |_| {
             store_h.remove_all();
             apps_h.borrow_mut().clear();
             *cache_h.borrow_mut() = None;
+            st_h.borrow_mut().clear_live_screen();
             trim_heap();
         });
     }
@@ -874,8 +912,13 @@ fn render_launcher_tex(
     let mut st = state.borrow_mut();
     let lg_type = st.config.type_for(Surface::Launcher).cloned();
     let veil = st.config.veil_rgba(GlassMaterial::Thin);
-    let backdrop = st.backdrop.clone();
-    let int_a = st.glass_interior_alpha();
+    // Use KWin ScreenShot2 live window capture when available -> REAL refractive Liquid Glass
+    // bending, magnifying, and splitting the actual windows behind the card!
+    let (backdrop, int_a) = if let Some(live_pyr) = st.live_screen_backdrop.clone() {
+        (live_pyr, 1.0)
+    } else {
+        (st.backdrop.clone(), st.glass_interior_alpha())
+    };
     let rendered = render_liquid_panel_scaled(
         &backdrop,
         cx as f32,

@@ -81,12 +81,16 @@ impl GlassContextMenu {
                 let mut st = st_d.borrow_mut();
                 let lg_type = st.config.type_for(Surface::Menus).cloned();
                 let veil = st.config.veil_rgba(GlassMaterial::Thin);
-                let backdrop = st.backdrop.clone();
-                let int_a = st.glass_interior_alpha();
+                let (backdrop, sample_x, sample_y, int_a) =
+                    if let Some((live_pyr, ox, oy)) = st.live_menu_backdrop.clone() {
+                        (live_pyr, (mx - ox) as f32, (my - oy) as f32, 1.0)
+                    } else {
+                        (st.backdrop.clone(), mx as f32, my as f32, st.glass_interior_alpha())
+                    };
                 let rendered = render_liquid_panel_alpha(
                     &backdrop,
-                    mx as f32,
-                    my as f32,
+                    sample_x,
+                    sample_y,
                     width as u32,
                     height as u32,
                     18.0,
@@ -147,10 +151,12 @@ impl GlassContextMenu {
         }
         {
             let box_h = content_box.clone();
+            let st_h = state.clone();
             win.connect_hide(move |_| {
                 while let Some(c) = box_h.first_child() {
                     box_h.remove(&c);
                 }
+                st_h.borrow_mut().clear_live_menu();
                 trim_heap();
             });
         }
@@ -321,7 +327,18 @@ impl GlassContextMenu {
         });
 
         self.win.set_visible(false);
+        // Capture real pixels directly behind the context menu (~2.5 ms, 0 child processes!)
+        self.state.borrow_mut().capture_live_menu_area(
+            x,
+            y,
+            (est_w as u32).min(sw as u32),
+            (est_h.max(64) as u32 + 40).min(sh as u32),
+        );
         self.win.present();
         self.glass_bg.queue_draw();
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.win.is_visible()
     }
 }

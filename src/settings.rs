@@ -959,6 +959,8 @@ pub fn build_settings_window(
                         btn.connect_clicked(move |_| {
                             let mg = mon_c.geometry();
                             st_m.borrow_mut().set_monitor_geometry(
+                                mg.x(),
+                                mg.y(),
                                 mg.width().max(640) as u32,
                                 mg.height().max(480) as u32,
                                 Some(conn_c.clone()),
