@@ -242,6 +242,21 @@ pub fn build_desktop(
         let mut st = state.borrow_mut();
         st.on_change.push(on_vis);
         st.on_widgets_change.push(rebuild_widgets);
+
+        let win_m = win.clone();
+        let wall_m = wall_area.clone();
+        let st_m = state.clone();
+        st.on_monitor_change.push(Rc::new(move |mon| {
+            if gtk4_layer_shell::is_supported() {
+                let enabled = st_m.borrow().config.desktop_enabled;
+                win_m.set_visible(false);
+                win_m.set_monitor(Some(mon));
+                if enabled {
+                    win_m.present();
+                    wall_m.queue_draw();
+                }
+            }
+        }));
     }
 
     win

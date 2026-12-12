@@ -16,6 +16,7 @@ pub struct LiveBackdropWorker {
     pub enabled: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub request_now: Arc<AtomicBool>,
+    monitor_rect: Arc<Mutex<(i32, i32, u32, u32)>>,
     dock_band_px: Arc<Mutex<u32>>,
     wallpaper_fallback: Arc<Mutex<ImageBuf>>,
 }
@@ -34,6 +35,7 @@ impl LiveBackdropWorker {
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let paused = Arc::new(AtomicBool::new(false));
         let request_now = Arc::new(AtomicBool::new(initial_enabled));
+        let monitor_rect = Arc::new(Mutex::new((mon_x, mon_y, screen_w, screen_h)));
         let dock_band_px = Arc::new(Mutex::new(76u32));
         let wallpaper_fallback = Arc::new(Mutex::new(initial_wallpaper));
 
@@ -42,6 +44,7 @@ impl LiveBackdropWorker {
         let e_c = enabled.clone();
         let p_c = paused.clone();
         let r_c = request_now.clone();
+        let m_c = monitor_rect.clone();
         let d_c = dock_band_px.clone();
         let w_c = wallpaper_fallback.clone();
 
@@ -65,9 +68,8 @@ impl LiveBackdropWorker {
                 }
                 last_cap = Instant::now();
 
-                if let Some(mut sharp) =
-                    capture_monitor_exact(mon_x, mon_y, screen_w, screen_h, is_hyprland)
-                {
+                let (mx, my, sw, sh) = *m_c.lock().unwrap();
+                if let Some(mut sharp) = capture_monitor_exact(mx, my, sw, sh, is_hyprland) {
                     let band = *d_c.lock().unwrap();
                     let wall_ref = w_c.lock().unwrap().clone();
                     patch_dock_band(&mut sharp, &wall_ref, band);
@@ -88,9 +90,15 @@ impl LiveBackdropWorker {
             enabled,
             paused,
             request_now,
+            monitor_rect,
             dock_band_px,
             wallpaper_fallback,
         }
+    }
+
+    pub fn update_monitor_rect(&self, mon_x: i32, mon_y: i32, screen_w: u32, screen_h: u32) {
+        *self.monitor_rect.lock().unwrap() = (mon_x, mon_y, screen_w, screen_h);
+        self.request_now.store(true, Ordering::Relaxed);
     }
 
     pub fn set_enabled(&self, on: bool) {

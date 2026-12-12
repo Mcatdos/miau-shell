@@ -12,8 +12,10 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 pub fn build_taskbar(
     app: &gtk4::Application,
@@ -230,9 +232,14 @@ pub fn build_taskbar(
     sep1.add_css_class("dock-sep");
     bar.append(&sep1);
 
-    // 2. Scrollable strip for Pinned Apps + Open Windows (scroll with mouse wheel!)
+    // 2. Scrollable carousel strip for Pinned Apps + Open Windows (smooth mouse wheel + pop-up!)
     let tasks_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
     tasks_strip.set_valign(gtk4::Align::Center);
+    // Breathing room above & below so pop-up scale/lift animations never clip!
+    tasks_strip.set_margin_top(6);
+    tasks_strip.set_margin_bottom(3);
+    tasks_strip.set_margin_start(4);
+    tasks_strip.set_margin_end(4);
 
     let tasks_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::External)
@@ -244,22 +251,119 @@ pub fn build_taskbar(
         .build();
     tasks_scroll.add_css_class("dock-scroll");
 
+    // Smooth 60 FPS inertia mouse-wheel carousel + pop-up wave when scrolling over apps!
+    let target_scroll_x = Rc::new(Cell::new(0.0f64));
+    let scroll_anim_running = Rc::new(Cell::new(false));
+    let scroll_pop_gen = Rc::new(Cell::new(0u32));
+
+    let trigger_smooth_scroll: Rc<dyn Fn(f64)> = {
+        let sc = tasks_scroll.clone();
+        let strip_pop = tasks_strip.clone();
+        let target = target_scroll_x.clone();
+        let running = scroll_anim_running.clone();
+        let pop_gen = scroll_pop_gen.clone();
+        Rc::new(move |delta_px: f64| {
+            let hadj = sc.hadjustment();
+            let max_v = (hadj.upper() - hadj.page_size()).max(hadj.lower());
+            let base = if running.get() {
+                target.get()
+            } else {
+                hadj.value()
+            };
+            let next_target = (base + delta_px).clamp(hadj.lower(), max_v);
+            target.set(next_target);
+
+            // Trigger a subtle pop-up animation wave on the scrolling icons
+            let my_gen = pop_gen.get().wrapping_add(1);
+            pop_gen.set(my_gen);
+            strip_pop.add_css_class("dock-scrolling-pop");
+            {
+                let strip_end = strip_pop.clone();
+                let gen_end = pop_gen.clone();
+                glib::timeout_add_local_once(Duration::from_millis(210), move || {
+                    if gen_end.get() == my_gen {
+                        strip_end.remove_css_class("dock-scrolling-pop");
+                    }
+                });
+            }
+
+            if !running.get() {
+                running.set(true);
+                let sc_a = sc.clone();
+                let tgt_a = target.clone();
+                let run_a = running.clone();
+                glib::timeout_add_local(Duration::from_millis(16), move || {
+                    let hadj = sc_a.hadjustment();
+                    let cur = hadj.value();
+                    let goal = tgt_a.get();
+                    let diff = goal - cur;
+                    if diff.abs() < 0.8 {
+                        hadj.set_value(goal);
+                        run_a.set(false);
+                        glib::ControlFlow::Break
+                    } else {
+                        // Smooth ease-out glide
+                        hadj.set_value(cur + diff * 0.28);
+                        glib::ControlFlow::Continue
+                    }
+                });
+            }
+        })
+    };
+
+    // Capture phase ensures hovering directly over ANY app button still scrolls horizontally!
     let wheel = gtk4::EventControllerScroll::new(
         gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::HORIZONTAL,
     );
+    wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
-        let sc = tasks_scroll.clone();
+        let glide = trigger_smooth_scroll.clone();
         wheel.connect_scroll(move |_, dx, dy| {
-            let hadj = sc.hadjustment();
             let delta = if dy.abs() > dx.abs() { dy } else { dx };
-            let next = (hadj.value() + delta * 54.0)
-                .clamp(hadj.lower(), (hadj.upper() - hadj.page_size()).max(hadj.lower()));
-            hadj.set_value(next);
+            glide(delta * 92.0);
             glib::Propagation::Stop
         });
     }
     tasks_scroll.add_controller(wheel);
+
+    // Subtle left/right carousel buttons (auto-visible when there are more apps to scroll)
+    let left_arrow = gtk4::Button::with_label("‹");
+    left_arrow.add_css_class("dock-scroll-arrow");
+    left_arrow.set_tooltip_text(Some("Desplazar apps a la izquierda (o usa la rueda del ratón)"));
+    {
+        let glide = trigger_smooth_scroll.clone();
+        left_arrow.connect_clicked(move |_| glide(-180.0));
+    }
+    let right_arrow = gtk4::Button::with_label("›");
+    right_arrow.add_css_class("dock-scroll-arrow");
+    right_arrow.set_tooltip_text(Some("Desplazar apps a la derecha (o usa la rueda del ratón)"));
+    {
+        let glide = trigger_smooth_scroll.clone();
+        right_arrow.connect_clicked(move |_| glide(180.0));
+    }
+
+    let update_arrows: Rc<dyn Fn()> = {
+        let sc = tasks_scroll.clone();
+        let la = left_arrow.clone();
+        let ra = right_arrow.clone();
+        Rc::new(move || {
+            let hadj = sc.hadjustment();
+            let overflow = hadj.upper() - hadj.page_size() > 4.0;
+            la.set_visible(overflow && hadj.value() > hadj.lower() + 2.0);
+            ra.set_visible(overflow && hadj.value() < (hadj.upper() - hadj.page_size() - 2.0));
+        })
+    };
+    {
+        let hadj = tasks_scroll.hadjustment();
+        let ua1 = update_arrows.clone();
+        hadj.connect_value_changed(move |_| ua1());
+        let ua2 = update_arrows.clone();
+        hadj.connect_changed(move |_| ua2());
+    }
+
+    bar.append(&left_arrow);
     bar.append(&tasks_scroll);
+    bar.append(&right_arrow);
 
     let sep2 = gtk4::Separator::new(gtk4::Orientation::Vertical);
     sep2.add_css_class("dock-sep");
@@ -381,17 +485,20 @@ pub fn build_taskbar(
 
             let max_w = (screen_w - 16).max(320);
             if dock_w <= 0 {
+                // Compact auto mode: keeps the taskbar sleek (~9-10 icons visible) so you can
+                // smoothly wheel-scroll through 30+ pinned apps without stretching the dock!
+                let compact_viewport = ((icon_sz + 18) * 10).clamp(320, (max_w - 250).max(220));
                 bar_l.set_size_request(-1, -1);
                 scroll_l.set_propagate_natural_width(true);
-                scroll_l.set_max_content_width((max_w - 230).max(160));
+                scroll_l.set_max_content_width(compact_viewport);
                 scroll_l.set_min_content_width(-1);
                 win_l.set_default_size(-1, -1);
             } else {
                 let target = dock_w.clamp(280, screen_w);
                 bar_l.set_size_request(target, -1);
                 scroll_l.set_propagate_natural_width(false);
-                scroll_l.set_min_content_width((target - 240).max(120));
-                scroll_l.set_max_content_width((target - 220).max(140));
+                scroll_l.set_min_content_width((target - 260).max(120));
+                scroll_l.set_max_content_width((target - 240).max(140));
                 win_l.set_default_size(target, -1);
             }
         })
@@ -934,6 +1041,18 @@ pub fn build_taskbar(
             })
         };
         st.on_layout_change.push(apply_and_rebuild);
+
+        // Live monitor switching without restarting!
+        let win_m = win.clone();
+        let glass_m = glass_bg.clone();
+        st.on_monitor_change.push(Rc::new(move |mon| {
+            if gtk4_layer_shell::is_supported() {
+                win_m.set_visible(false);
+                win_m.set_monitor(Some(mon));
+                win_m.present();
+                glass_m.queue_draw();
+            }
+        }));
     }
 
     win

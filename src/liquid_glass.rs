@@ -389,6 +389,8 @@ pub struct ShellConfig {
     pub launcher_y: Option<f64>,
     #[serde(default)]
     pub launcher_sort: LauncherSort,
+    #[serde(default)]
+    pub monitor_connector: Option<String>,
 }
 
 impl Default for ShellConfig {
@@ -418,6 +420,7 @@ impl Default for ShellConfig {
             launcher_x: None,
             launcher_y: None,
             launcher_sort: LauncherSort::NameAsc,
+            monitor_connector: None,
         }
     }
 }

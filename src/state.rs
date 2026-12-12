@@ -32,6 +32,7 @@ pub struct AppState {
     pub on_layout_change: Vec<Rc<dyn Fn()>>,
     pub on_widgets_change: Vec<Rc<dyn Fn()>>,
     pub on_windows_change: Vec<Rc<dyn Fn()>>,
+    pub on_monitor_change: Vec<Rc<dyn Fn(&gdk::Monitor)>>,
 }
 
 impl AppState {
@@ -83,7 +84,26 @@ impl AppState {
             on_layout_change: Vec::new(),
             on_widgets_change: Vec::new(),
             on_windows_change: Vec::new(),
+            on_monitor_change: Vec::new(),
         }))
+    }
+
+    /// Switches the active monitor geometry, reloads wallpaper & live capture crop rect.
+    pub fn set_monitor_geometry(&mut self, mon_x: i32, mon_y: i32, w: u32, h: u32, connector: Option<String>) {
+        self.screen_w = w.max(640);
+        self.screen_h = h.max(480);
+        self.config.monitor_connector = connector;
+        self.config.save();
+        self.backdrop = BackdropPyramid::load_for_screen(
+            self.screen_w,
+            self.screen_h,
+            self.config.custom_wallpaper.as_deref(),
+        );
+        self.live_backdrop = None;
+        self.live_worker
+            .update_wallpaper_fallback(self.backdrop.sharp.clone());
+        self.live_worker
+            .update_monitor_rect(mon_x, mon_y, self.screen_w, self.screen_h);
     }
 
     pub fn reload_wallpaper(&mut self) {
@@ -319,6 +339,14 @@ pub fn notify_windows_change(state: &SharedState) {
     for cb in callbacks {
         cb();
     }
+}
+
+pub fn notify_monitor_change(state: &SharedState, mon: &gdk::Monitor) {
+    let callbacks: Vec<Rc<dyn Fn(&gdk::Monitor)>> = state.borrow().on_monitor_change.clone();
+    for cb in callbacks {
+        cb(mon);
+    }
+    notify_layout_change(state);
 }
 
 /// Converts an RGBA8 `ImageBuf` into a `gdk::MemoryTexture` for crisp GTK4 rendering.

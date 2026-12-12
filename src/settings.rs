@@ -7,10 +7,11 @@ use crate::plasma_import::{
     is_natsuki_pet_running, read_plasma_pinned_apps, trigger_natsuki_pirouette,
 };
 use crate::state::{
-    image_buf_to_texture, notify_layout_change, notify_pins_change, notify_visual_change,
-    notify_widgets_change, SharedState,
+    image_buf_to_texture, notify_layout_change, notify_monitor_change, notify_pins_change,
+    notify_visual_change, notify_widgets_change, SharedState,
 };
 use crate::wallpaper::{paint_grid, paint_waves, scale_buf, BackdropPyramid};
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -925,6 +926,64 @@ pub fn build_settings_window(
             };
 
             col_c.append(&make_section_label("Barra de tareas y Escritorio"));
+
+            // Monitor selector: choose which display shows the taskbar & shell!
+            if let Some(display) = gdk::Display::default() {
+                let monitors = display.monitors();
+                let n_mon = monitors.n_items();
+                if n_mon > 0 {
+                    col_c.append(&make_sub_label("Pantalla donde se muestra la barra"));
+                    let mon_box = gtk4::FlowBox::new();
+                    mon_box.set_selection_mode(gtk4::SelectionMode::None);
+                    mon_box.set_row_spacing(6);
+                    mon_box.set_column_spacing(6);
+                    let cur_conn = state_c.borrow().config.monitor_connector.clone();
+                    let cur_w = state_c.borrow().screen_w as i32;
+                    let cur_h = state_c.borrow().screen_h as i32;
+
+                    for i in 0..n_mon {
+                        let Some(obj) = monitors.item(i) else {
+                            continue;
+                        };
+                        let Ok(mon) = obj.downcast::<gdk::Monitor>() else {
+                            continue;
+                        };
+                        let g = mon.geometry();
+                        let conn = mon
+                            .connector()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("Monitor {}", i + 1));
+                        let lbl = format!("{} ({}×{})", conn, g.width(), g.height());
+                        let is_selected = match &cur_conn {
+                            Some(saved) => saved == &conn,
+                            None => g.width() == cur_w && g.height() == cur_h && i == 0,
+                        };
+                        let btn = gtk4::Button::with_label(&lbl);
+                        btn.add_css_class("chip-btn");
+                        if is_selected {
+                            btn.add_css_class("chip-selected");
+                        }
+                        let st_m = state_c.clone();
+                        let reb = trigger_rebuild.clone();
+                        let mon_c = mon.clone();
+                        let conn_c = conn.clone();
+                        btn.connect_clicked(move |_| {
+                            let mg = mon_c.geometry();
+                            st_m.borrow_mut().set_monitor_geometry(
+                                mg.x(),
+                                mg.y(),
+                                mg.width().max(640) as u32,
+                                mg.height().max(480) as u32,
+                                Some(conn_c.clone()),
+                            );
+                            notify_monitor_change(&st_m, &mon_c);
+                            reb();
+                        });
+                        mon_box.insert(&btn, -1);
+                    }
+                    col_c.append(&mon_box);
+                }
+            }
 
             col_c.append(&make_switch_row(
                 "Activar escritorio (fondo de pantalla y widgets)",

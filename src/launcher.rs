@@ -587,6 +587,18 @@ pub fn build_launcher(
         st.on_change.push(on_vis);
         st.on_pins_change.push(populate.clone());
         st.on_layout_change.push(populate);
+
+        let win_m = win.clone();
+        st.on_monitor_change.push(Rc::new(move |mon| {
+            if gtk4_layer_shell::is_supported() {
+                let was_vis = win_m.is_visible();
+                win_m.set_visible(false);
+                win_m.set_monitor(Some(mon));
+                if was_vis {
+                    win_m.present();
+                }
+            }
+        }));
     }
 
     win

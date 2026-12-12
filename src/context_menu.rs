@@ -173,7 +173,15 @@ impl GlassContextMenu {
                 }
             });
             on_vis();
-            state.borrow_mut().on_change.push(on_vis);
+            let mut st = state.borrow_mut();
+            st.on_change.push(on_vis);
+            let w_m = win.clone();
+            st.on_monitor_change.push(Rc::new(move |mon| {
+                if gtk4_layer_shell::is_supported() {
+                    w_m.set_visible(false);
+                    w_m.set_monitor(Some(mon));
+                }
+            }));
         }
 
         Self {

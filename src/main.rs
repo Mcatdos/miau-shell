@@ -38,11 +38,52 @@ window.transparent-window {
     border-radius: 12px;
     padding: 4px 6px;
     color: rgba(255, 255, 255, 0.95);
-    transition: all 140ms ease;
+    transition: transform 180ms cubic-bezier(0.22, 1.0, 0.36, 1.0), background 140ms ease;
 }
 
 .dock-btn:hover {
-    background: rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.20);
+}
+
+.task-btn {
+    transition: transform 190ms cubic-bezier(0.22, 1.0, 0.36, 1.0), background 140ms ease, box-shadow 160ms ease;
+}
+
+.task-btn:hover {
+    transform: translateY(-5px) scale(1.22);
+    background: rgba(255, 255, 255, 0.24);
+    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28);
+}
+
+.dock-scrolling-pop .task-btn {
+    transform: translateY(-3px) scale(1.08);
+}
+
+.dock-scrolling-pop .task-btn:hover {
+    transform: translateY(-7px) scale(1.26);
+}
+
+.dock-scroll-arrow {
+    background: rgba(255, 255, 255, 0.14);
+    border: none;
+    border-radius: 10px;
+    min-width: 22px;
+    min-height: 28px;
+    padding: 0 4px;
+    font-size: 16px;
+    font-weight: 800;
+    color: rgba(255, 255, 255, 0.92);
+    transition: all 120ms ease;
+}
+
+.dock-scroll-arrow:hover {
+    background: rgba(255, 255, 255, 0.28);
+    transform: scale(1.12);
+}
+
+.light-glass-text .dock-scroll-arrow {
+    background: rgba(0, 0, 0, 0.08);
+    color: rgba(20, 20, 24, 0.90);
 }
 
 .dock-btn:active {
@@ -432,24 +473,43 @@ window.transparent-window {
 }
 "#;
 
-fn detect_primary_monitor() -> (Option<gdk::Monitor>, i32, i32, u32, u32) {
+fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Monitor>, i32, i32, u32, u32) {
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
         let mut chosen: Option<gdk::Monitor> = None;
-        for i in 0..monitors.n_items() {
-            if let Some(obj) = monitors.item(i) {
-                if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
-                    let g = mon.geometry();
-                    if g.x() == 0 && g.y() == 0 && g.width() > 0 && g.height() > 0 {
-                        chosen = Some(mon);
-                        break;
-                    }
-                    if chosen.is_none() && g.width() > 0 && g.height() > 0 {
-                        chosen = Some(mon);
+
+        // 1. Honor user's saved monitor preference from Settings
+        if let Some(pref) = preferred_connector {
+            for i in 0..monitors.n_items() {
+                if let Some(obj) = monitors.item(i) {
+                    if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
+                        if mon.connector().map(|c| c == pref).unwrap_or(false) {
+                            chosen = Some(mon);
+                            break;
+                        }
                     }
                 }
             }
         }
+
+        // 2. Fallback to monitor at (0,0) or first valid monitor
+        if chosen.is_none() {
+            for i in 0..monitors.n_items() {
+                if let Some(obj) = monitors.item(i) {
+                    if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
+                        let g = mon.geometry();
+                        if g.x() == 0 && g.y() == 0 && g.width() > 0 && g.height() > 0 {
+                            chosen = Some(mon);
+                            break;
+                        }
+                        if chosen.is_none() && g.width() > 0 && g.height() > 0 {
+                            chosen = Some(mon);
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(mon) = chosen {
             let g = mon.geometry();
             return (
@@ -478,7 +538,9 @@ fn main() {
             );
         }
 
-        let (primary_mon, mx, my, sw, sh) = detect_primary_monitor();
+        let pre_cfg = liquid_glass::ShellConfig::load();
+        let (primary_mon, mx, my, sw, sh) =
+            detect_primary_monitor(pre_cfg.monitor_connector.as_deref());
         let shared = state::AppState::new(mx, my, sw, sh);
         let ctx_menu =
             context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
