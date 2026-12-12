@@ -1,4 +1,5 @@
 use crate::wallpaper::{center_crop, BackdropPyramid, ImageBuf};
+use image::GenericImageView;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -8,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Background live screen capture worker so Liquid Glass surfaces (Taskbar, Launcher, Context Menus)
-/// refract and blur the REAL open windows behind them, not just the static wallpaper!
+/// refract and blur the REAL open windows behind them with 1:1 monitor-exact pixel alignment!
 pub struct LiveBackdropWorker {
     pub latest: Arc<Mutex<Option<BackdropPyramid>>>,
     pub version: Arc<Mutex<u64>>,
@@ -21,6 +22,8 @@ pub struct LiveBackdropWorker {
 
 impl LiveBackdropWorker {
     pub fn start(
+        mon_x: i32,
+        mon_y: i32,
         screen_w: u32,
         screen_h: u32,
         initial_enabled: bool,
@@ -31,7 +34,7 @@ impl LiveBackdropWorker {
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let paused = Arc::new(AtomicBool::new(false));
         let request_now = Arc::new(AtomicBool::new(initial_enabled));
-        let dock_band_px = Arc::new(Mutex::new(82u32));
+        let dock_band_px = Arc::new(Mutex::new(76u32));
         let wallpaper_fallback = Arc::new(Mutex::new(initial_wallpaper));
 
         let l_c = latest.clone();
@@ -46,9 +49,9 @@ impl LiveBackdropWorker {
             let mut last_cap = Instant::now() - Duration::from_secs(10);
             let is_hyprland = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok();
             let interval = if is_hyprland {
-                Duration::from_millis(600)
+                Duration::from_millis(650)
             } else {
-                Duration::from_millis(2400)
+                Duration::from_millis(2600)
             };
 
             loop {
@@ -62,14 +65,13 @@ impl LiveBackdropWorker {
                 }
                 last_cap = Instant::now();
 
-                if let Some(mut sharp) = capture_screen(screen_w, screen_h, is_hyprland) {
-                    // Prevent infinite mirror feedback inside the bottom dock band by smoothly
-                    // extending the real window pixels right above the taskbar into the dock strip.
+                if let Some(mut sharp) =
+                    capture_monitor_exact(mon_x, mon_y, screen_w, screen_h, is_hyprland)
+                {
                     let band = *d_c.lock().unwrap();
                     let wall_ref = w_c.lock().unwrap().clone();
                     patch_dock_band(&mut sharp, &wall_ref, band);
 
-                    // Skip storing if a popup opened while spectacle was capturing
                     if p_c.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -123,11 +125,24 @@ impl LiveBackdropWorker {
     }
 }
 
-fn capture_screen(target_w: u32, target_h: u32, is_hyprland: bool) -> Option<ImageBuf> {
+/// Captures the full workspace and crops the exact rectangle `(mon_x, mon_y, target_w, target_h)`
+/// so dual-monitor setups NEVER stretch or mix monitors into the Liquid Glass backdrop.
+fn capture_monitor_exact(
+    mon_x: i32,
+    mon_y: i32,
+    target_w: u32,
+    target_h: u32,
+    is_hyprland: bool,
+) -> Option<ImageBuf> {
     let tmp_path = temp_capture_path();
+    let _ = fs::remove_file(&tmp_path);
 
     let ok = if is_hyprland {
         Command::new("grim")
+            .args([
+                "-g",
+                &format!("{mon_x},{mon_y} {target_w}x{target_h}"),
+            ])
             .arg(&tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -136,9 +151,9 @@ fn capture_screen(target_w: u32, target_h: u32, is_hyprland: bool) -> Option<Ima
             .map(|s| s.success())
             .unwrap_or(false)
     } else {
-        // KWin Wayland: silent active-monitor screenshot via authorized spectacle
+        // KWin Wayland: capture full virtual desktop silently, then crop exact monitor rect!
         Command::new("spectacle")
-            .args(["-b", "-n", "-m", "-o"])
+            .args(["-b", "-n", "-f", "-o"])
             .arg(&tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -148,12 +163,22 @@ fn capture_screen(target_w: u32, target_h: u32, is_hyprland: bool) -> Option<Ima
             .unwrap_or(false)
     };
 
-    if !ok {
+    if !ok || !tmp_path.is_file() {
         return None;
     }
 
     let img = image::open(&tmp_path).ok()?;
     let _ = fs::remove_file(&tmp_path);
+    let (iw, ih) = img.dimensions();
+
+    // Exact monitor crop when workspace image contains our monitor rectangle
+    let cx = mon_x.max(0) as u32;
+    let cy = mon_y.max(0) as u32;
+    if cx + target_w <= iw && cy + target_h <= ih {
+        let cropped = img.crop_imm(cx, cy, target_w, target_h);
+        return Some(ImageBuf::from_rgba_image(cropped.to_rgba8()));
+    }
+
     Some(center_crop(&img, target_w, target_h))
 }
 
@@ -162,49 +187,55 @@ fn temp_capture_path() -> PathBuf {
     PathBuf::from(format!("/tmp/miau-shell-live-{uid}.png"))
 }
 
-/// Replaces the bottom strip where our own taskbar sits with a clean downward mirror/blend of the
-/// real window content immediately above the taskbar + subtle wallpaper blend, avoiding self-capture
-/// recursion while keeping the taskbar's Liquid Glass reflecting the live windows right above/behind it.
+/// Cleanly fills the bottom strip where our taskbar sits using a gentle vertical continuation
+/// of the real window row immediately above the dock (blended softly with the wallpaper),
+/// avoiding both self-capture loops and ugly upside-down mirrors.
 fn patch_dock_band(img: &mut ImageBuf, wallpaper: &ImageBuf, band_px: u32) {
     let h = img.h;
     let w = img.w;
-    let band = band_px.clamp(36, h / 3);
-    if h <= band + 8 {
+    let band = band_px.clamp(32, h / 3);
+    if h <= band + 10 {
         return;
     }
     let seam_y = h - band;
-    let src_row_base = seam_y.saturating_sub(4);
+    let sample_top = seam_y.saturating_sub(6);
+    let sample_bot = seam_y.saturating_sub(2);
+    let has_wall = wallpaper.w == w && wallpaper.h == h;
+
+    // Average 5 clean rows right above the taskbar per column to get a smooth ambient window color
+    let mut col_rgb = vec![[0.0f32; 3]; w as usize];
+    let rows = (sample_bot - sample_top + 1) as f32;
+    for y in sample_top..=sample_bot {
+        for x in 0..w {
+            let si = ((y * w + x) * 4) as usize;
+            col_rgb[x as usize][0] += img.data[si] as f32 / rows;
+            col_rgb[x as usize][1] += img.data[si + 1] as f32 / rows;
+            col_rgb[x as usize][2] += img.data[si + 2] as f32 / rows;
+        }
+    }
 
     for y in seam_y..h {
         let dy = y - seam_y;
-        // Sample mirrored row just above the dock (gives real window colors & shapes under the glass)
-        let mirror_y = src_row_base.saturating_sub((dy / 2).min(src_row_base));
         let t = (dy as f32 / band as f32).clamp(0.0, 1.0);
-        // Keep mostly live window color near top of dock, gently blending toward wallpaper near bottom edge
-        let wall_w = t * 0.30;
+        let wall_w = if has_wall { t * 0.45 } else { 0.0 };
         let win_w = 1.0 - wall_w;
 
         for x in 0..w {
-            let si = ((mirror_y * w + x) * 4) as usize;
             let di = ((y * w + x) * 4) as usize;
-            let wi = if wallpaper.w == w && wallpaper.h == h {
-                di
-            } else {
-                0
-            };
-            let (wr, wg, wb) = if wallpaper.w == w && wallpaper.h == h {
+            let [sr, sg, sb] = col_rgb[x as usize];
+            let (wr, wg, wb) = if has_wall {
                 (
-                    wallpaper.data[wi] as f32,
-                    wallpaper.data[wi + 1] as f32,
-                    wallpaper.data[wi + 2] as f32,
+                    wallpaper.data[di] as f32,
+                    wallpaper.data[di + 1] as f32,
+                    wallpaper.data[di + 2] as f32,
                 )
             } else {
-                (img.data[si] as f32, img.data[si + 1] as f32, img.data[si + 2] as f32)
+                (sr, sg, sb)
             };
 
-            img.data[di] = (img.data[si] as f32 * win_w + wr * wall_w).round() as u8;
-            img.data[di + 1] = (img.data[si + 1] as f32 * win_w + wg * wall_w).round() as u8;
-            img.data[di + 2] = (img.data[si + 2] as f32 * win_w + wb * wall_w).round() as u8;
+            img.data[di] = (sr * win_w + wr * wall_w).round() as u8;
+            img.data[di + 1] = (sg * win_w + wg * wall_w).round() as u8;
+            img.data[di + 2] = (sb * win_w + wb * wall_w).round() as u8;
             img.data[di + 3] = 255;
         }
     }

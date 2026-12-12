@@ -1,28 +1,34 @@
+use crate::apps::{AppCategory, DesktopApp};
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::launch_anim::LaunchAnimator;
-use crate::liquid_glass::{render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, Surface};
+use crate::liquid_glass::{
+    render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, LauncherSort, Surface,
+};
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_pins_change, notify_widgets_change, SharedState,
 };
 use gtk4::gdk;
+use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-const LAUNCHER_W: i32 = 680;
-const LAUNCHER_H: i32 = 470;
-const LAUNCHER_MARGIN_BOTTOM: i32 = 86;
+const LAUNCHER_W: i32 = 720;
+const LAUNCHER_H: i32 = 520;
 
 pub fn build_launcher(
     app: &gtk4::Application,
     state: SharedState,
+    monitor: Option<&gdk::Monitor>,
     ctx_menu: GlassContextMenu,
     animator: LaunchAnimator,
     on_open_settings: Rc<dyn Fn()>,
 ) -> gtk4::Window {
-    // Fullscreen transparent Overlay layer so clicking ANYWHERE outside the launcher card
-    // reliably dismisses it on both KWin Wayland and Hyprland!
+    // Fullscreen transparent Overlay layer + gtk4::Fixed so the Launcher card:
+    //  1) ALWAYS opens centered (or at the user's saved dragged position, never stuck in a corner!)
+    //  2) Can be dragged freely anywhere on screen with live 1:1 Liquid Glass refraction
+    //  3) Closes reliably when clicking anywhere outside the card
     let win = gtk4::Window::builder()
         .application(app)
         .title("Aplicaciones — MiauShell")
@@ -33,6 +39,9 @@ pub fn build_launcher(
 
     if gtk4_layer_shell::is_supported() {
         win.init_layer_shell();
+        if let Some(m) = monitor {
+            win.set_monitor(Some(m));
+        }
         win.set_namespace(Some("miau-shell-launcher"));
         win.set_layer(Layer::Overlay);
         win.set_anchor(Edge::Top, true);
@@ -43,102 +52,145 @@ pub fn build_launcher(
         win.set_keyboard_mode(KeyboardMode::OnDemand);
     }
 
-    // Fullscreen transparent backdrop container that catches outside clicks
-    let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    backdrop_catcher.set_hexpand(true);
-    backdrop_catcher.set_vexpand(true);
+    let fixed = gtk4::Fixed::new();
+    fixed.set_hexpand(true);
+    fixed.set_vexpand(true);
+
+    // Compute initial centered (or saved) position safely clamped inside the monitor
+    let initial_pos = {
+        let st = state.borrow();
+        let sw = st.screen_w as f64;
+        let sh = st.screen_h as f64;
+        let max_x = (sw - LAUNCHER_W as f64 - 12.0).max(12.0);
+        let max_y = (sh - LAUNCHER_H as f64 - 12.0).max(12.0);
+        let def_x = ((sw - LAUNCHER_W as f64) * 0.5).clamp(12.0, max_x);
+        let def_y = ((sh - LAUNCHER_H as f64 - 48.0) * 0.5).clamp(12.0, max_y);
+        let cx = st.config.launcher_x.unwrap_or(def_x).clamp(12.0, max_x);
+        let cy = st.config.launcher_y.unwrap_or(def_y).clamp(12.0, max_y);
+        (cx, cy)
+    };
+    let card_pos = Rc::new(Cell::new(initial_pos));
 
     let overlay = gtk4::Overlay::new();
-    overlay.set_halign(gtk4::Align::Center);
-    overlay.set_valign(gtk4::Align::End);
-    overlay.set_margin_bottom(LAUNCHER_MARGIN_BOTTOM);
     overlay.set_size_request(LAUNCHER_W, LAUNCHER_H);
-    overlay.set_vexpand(true);
 
-    // Click anywhere outside the launcher card -> close launcher (and any context menu)
+    // Click anywhere outside the launcher card -> immediately close launcher & context menu
     {
         let outside_click = gtk4::GestureClick::new();
         outside_click.set_button(0);
         let win_o = win.clone();
         let menu_o = ctx_menu.clone();
-        let card_o = overlay.clone();
+        let pos_o = card_pos.clone();
         outside_click.connect_pressed(move |_, _, x, y| {
-            let inside_card = card_o
-                .compute_bounds(&win_o)
-                .map(|r| {
-                    let xf = x as f32;
-                    let yf = y as f32;
-                    xf >= r.x() && xf <= r.x() + r.width() && yf >= r.y() && yf <= r.y() + r.height()
-                })
-                .unwrap_or(false);
-            if !inside_card {
+            let (cx, cy) = pos_o.get();
+            let inside = x >= cx
+                && x <= cx + LAUNCHER_W as f64
+                && y >= cy
+                && y <= cy + LAUNCHER_H as f64;
+            if !inside {
                 menu_o.hide();
                 win_o.set_visible(false);
             }
         });
-        backdrop_catcher.add_controller(outside_click);
+        fixed.add_controller(outside_click);
     }
 
-    // Liquid Glass background panel (samples REAL live windows behind the launcher!)
+    // Liquid Glass background panel — uses EXACT live `(cx, cy)` so glass aligns 1:1 pixel-perfect!
     let glass_bg = gtk4::DrawingArea::new();
     glass_bg.set_content_width(LAUNCHER_W);
     glass_bg.set_content_height(LAUNCHER_H);
     glass_bg.set_hexpand(true);
     glass_bg.set_vexpand(true);
 
-    let state_draw = state.clone();
-    glass_bg.set_draw_func(move |_area, cr, width, height| {
-        if width < 4 || height < 4 {
-            return;
-        }
-        let mut st = state_draw.borrow_mut();
-        let w = width as u32;
-        let h = height as u32;
-        let panel_x = ((st.screen_w as f32) - (w as f32)) * 0.5;
-        let panel_y = (st.screen_h as f32) - (h as f32) - (LAUNCHER_MARGIN_BOTTOM as f32);
-        let lg_type = st.config.type_for(Surface::Launcher).cloned();
-        let veil = st.config.veil_rgba(GlassMaterial::Thin);
-        let backdrop = st.active_glass_backdrop();
-        let int_a = st.glass_interior_alpha();
-        let rendered = render_liquid_panel_alpha(
-            &backdrop,
-            panel_x,
-            panel_y,
-            w,
-            h,
-            26.0,
-            lg_type.as_ref(),
-            veil,
-            int_a,
-            &mut st.disp_cache,
-        );
-        drop(st);
+    {
+        let state_draw = state.clone();
+        let pos_draw = card_pos.clone();
+        glass_bg.set_draw_func(move |_area, cr, width, height| {
+            if width < 4 || height < 4 {
+                return;
+            }
+            let (cx, cy) = pos_draw.get();
+            let mut st = state_draw.borrow_mut();
+            let w = width as u32;
+            let h = height as u32;
+            let lg_type = st.config.type_for(Surface::Launcher).cloned();
+            let veil = st.config.veil_rgba(GlassMaterial::Thin);
+            let backdrop = st.active_glass_backdrop();
+            let int_a = st.glass_interior_alpha();
+            let rendered = render_liquid_panel_alpha(
+                &backdrop,
+                cx as f32,
+                cy as f32,
+                w,
+                h,
+                26.0,
+                lg_type.as_ref(),
+                veil,
+                int_a,
+                &mut st.disp_cache,
+            );
+            drop(st);
 
-        let texture = image_buf_to_texture(&rendered);
-        let snapshot = gtk4::Snapshot::new();
-        snapshot.append_texture(
-            &texture,
-            &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-        );
-        if let Some(node) = snapshot.to_node() {
-            node.draw(cr);
-        }
-    });
+            let texture = image_buf_to_texture(&rendered);
+            let snapshot = gtk4::Snapshot::new();
+            snapshot.append_texture(
+                &texture,
+                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
+            );
+            if let Some(node) = snapshot.to_node() {
+                node.draw(cr);
+            }
+        });
+    }
 
     // Foreground launcher UI
-    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    vbox.set_margin_start(20);
-    vbox.set_margin_end(20);
-    vbox.set_margin_top(18);
-    vbox.set_margin_bottom(18);
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
+    vbox.set_margin_top(12);
+    vbox.set_margin_bottom(16);
 
-    // Header row: SearchEntry + Settings shortcut + Close button
-    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let search = gtk4::SearchEntry::new();
-    search.set_hexpand(true);
-    search.set_placeholder_text(Some("Buscar aplicaciones..."));
-    search.add_css_class("launcher-search");
-    header.append(&search);
+    // 1. Draggable Title Handle Bar ("⋮⋮ Aplicaciones — arrastra para mover")
+    let drag_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    drag_bar.add_css_class("launcher-drag-bar");
+    let title_lbl = gtk4::Label::new(Some("⋮⋮ Aplicaciones"));
+    title_lbl.add_css_class("launcher-title");
+    title_lbl.set_halign(gtk4::Align::Start);
+    drag_bar.append(&title_lbl);
+
+    let drag_hint = gtk4::Label::new(Some("Arrastra aquí para mover"));
+    drag_hint.add_css_class("launcher-hint");
+    drag_hint.set_halign(gtk4::Align::Start);
+    drag_hint.set_hexpand(true);
+    drag_bar.append(&drag_hint);
+
+    let center_btn = gtk4::Button::with_label("Centrar");
+    center_btn.add_css_class("launcher-pill-btn");
+    center_btn.set_tooltip_text(Some("Volver al centro de la pantalla"));
+    {
+        let st_c = state.clone();
+        let pos_c = card_pos.clone();
+        let fixed_c = fixed.clone();
+        let ov_c = overlay.clone();
+        let glass_c = glass_bg.clone();
+        center_btn.connect_clicked(move |_| {
+            let (nx, ny) = {
+                let mut st = st_c.borrow_mut();
+                let sw = st.screen_w as f64;
+                let sh = st.screen_h as f64;
+                let nx = ((sw - LAUNCHER_W as f64) * 0.5).max(12.0);
+                let ny = ((sh - LAUNCHER_H as f64 - 48.0) * 0.5).max(12.0);
+                st.config.launcher_x = None;
+                st.config.launcher_y = None;
+                st.config.save();
+                (nx, ny)
+            };
+            pos_c.set((nx, ny));
+            fixed_c.move_(&ov_c, nx, ny);
+            glass_c.queue_draw();
+        });
+    }
+    drag_bar.append(&center_btn);
 
     let settings_btn = gtk4::Button::with_label("Cristal");
     settings_btn.add_css_class("launcher-pill-btn");
@@ -153,7 +205,7 @@ pub fn build_launcher(
             cb();
         });
     }
-    header.append(&settings_btn);
+    drag_bar.append(&settings_btn);
 
     let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
     close_btn.add_css_class("launcher-pill-btn");
@@ -165,215 +217,265 @@ pub fn build_launcher(
             win_c.set_visible(false);
         });
     }
-    header.append(&close_btn);
-    vbox.append(&header);
+    drag_bar.append(&close_btn);
 
-    // Hint label
-    let hint = gtk4::Label::new(Some(
-        "Clic para abrir · Clic derecho para fijar · Clic fuera o Esc para cerrar",
-    ));
-    hint.add_css_class("launcher-hint");
-    hint.set_halign(gtk4::Align::Start);
-    vbox.append(&hint);
+    // Drag gesture on the title bar to move the entire App Launcher anywhere on screen!
+    let drag = gtk4::GestureDrag::new();
+    let drag_start = Rc::new(Cell::new((0.0f64, 0.0f64)));
+    {
+        let pos_b = card_pos.clone();
+        let ds_b = drag_start.clone();
+        let menu_b = ctx_menu.clone();
+        drag.connect_drag_begin(move |_, _, _| {
+            menu_b.hide();
+            ds_b.set(pos_b.get());
+        });
+    }
+    {
+        let pos_u = card_pos.clone();
+        let ds_u = drag_start.clone();
+        let fixed_u = fixed.clone();
+        let ov_u = overlay.clone();
+        let glass_u = glass_bg.clone();
+        let st_u = state.clone();
+        drag.connect_drag_update(move |_, ox, oy| {
+            let (sx, sy) = ds_u.get();
+            let (sw, sh) = {
+                let st = st_u.borrow();
+                (st.screen_w as f64, st.screen_h as f64)
+            };
+            let nx = (sx + ox).clamp(8.0, (sw - LAUNCHER_W as f64 - 8.0).max(8.0));
+            let ny = (sy + oy).clamp(8.0, (sh - LAUNCHER_H as f64 - 8.0).max(8.0));
+            pos_u.set((nx, ny));
+            fixed_u.move_(&ov_u, nx, ny);
+            glass_u.queue_draw();
+        });
+    }
+    {
+        let pos_e = card_pos.clone();
+        let st_e = state.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            let (nx, ny) = pos_e.get();
+            let mut st = st_e.borrow_mut();
+            st.config.launcher_x = Some(nx);
+            st.config.launcher_y = Some(ny);
+            st.config.save();
+        });
+    }
+    drag_bar.add_controller(drag);
+    vbox.append(&drag_bar);
 
-    // Scrollable FlowBox grid of installed applications
-    let flow = gtk4::FlowBox::new();
-    flow.set_valign(gtk4::Align::Start);
-    flow.set_max_children_per_line(5);
-    flow.set_min_children_per_line(4);
-    flow.set_homogeneous(true);
-    flow.set_row_spacing(10);
-    flow.set_column_spacing(10);
-    flow.set_selection_mode(gtk4::SelectionMode::None);
+    // 2. Search bar + Sort mode chips (A–Z, Z–A, Recientes, Categorías)
+    let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let search = gtk4::SearchEntry::new();
+    search.set_hexpand(true);
+    search.set_placeholder_text(Some("Buscar aplicaciones..."));
+    search.add_css_class("launcher-search");
+    search_row.append(&search);
+
+    let sort_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    search_row.append(&sort_box);
+    vbox.append(&search_row);
+
+    // 3. Category filter chips (horizontally scrollable with mouse wheel)
+    let cat_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    let cat_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::External)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_height(true)
+        .child(&cat_box)
+        .build();
+    cat_scroll.add_css_class("launcher-scroll");
+    {
+        let wheel = gtk4::EventControllerScroll::new(
+            gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::HORIZONTAL,
+        );
+        let sc = cat_scroll.clone();
+        wheel.connect_scroll(move |_, dx, dy| {
+            let hadj = sc.hadjustment();
+            let delta = if dy.abs() > dx.abs() { dy } else { dx };
+            let next = (hadj.value() + delta * 44.0)
+                .clamp(hadj.lower(), (hadj.upper() - hadj.page_size()).max(hadj.lower()));
+            hadj.set_value(next);
+            glib::Propagation::Stop
+        });
+        cat_scroll.add_controller(wheel);
+    }
+    vbox.append(&cat_scroll);
+
+    // 4. Scrollable apps content container (supports flat grid OR grouped category sections!)
+    let apps_container = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    apps_container.set_valign(gtk4::Align::Start);
 
     let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .vexpand(true)
         .hexpand(true)
-        .child(&flow)
+        .child(&apps_container)
         .build();
     scroll.add_css_class("launcher-scroll");
     vbox.append(&scroll);
 
     let current_query = Rc::new(RefCell::new(String::new()));
+    let current_cat = Rc::new(Cell::new(AppCategory::All));
 
+    // Recursive populate closure (rebuilds sort chips, category chips, and app tiles/sections)
+    let populate_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let populate: Rc<dyn Fn()> = {
         let state_p = state.clone();
-        let flow_c = flow.clone();
+        let sort_box_c = sort_box.clone();
+        let cat_box_c = cat_box.clone();
+        let container_c = apps_container.clone();
         let win_c = win.clone();
         let menu_c = ctx_menu.clone();
         let anim_c = animator.clone();
         let q_ref = current_query.clone();
+        let cat_ref = current_cat.clone();
+        let slot_c = populate_slot.clone();
+
         Rc::new(move || {
-            while let Some(child) = flow_c.first_child() {
-                flow_c.remove(&child);
+            let trigger_pop = {
+                let s = slot_c.clone();
+                move || {
+                    if let Some(f) = s.borrow().as_ref().cloned() {
+                        f();
+                    }
+                }
+            };
+
+            let active_sort = state_p.borrow().config.launcher_sort;
+            let active_cat = cat_ref.get();
+
+            // Rebuild sort buttons
+            while let Some(ch) = sort_box_c.first_child() {
+                sort_box_c.remove(&ch);
             }
+            for mode in LauncherSort::ALL {
+                let b = gtk4::Button::with_label(mode.label());
+                b.add_css_class("launcher-chip");
+                if mode == active_sort {
+                    b.add_css_class("launcher-chip-active");
+                }
+                let st = state_p.clone();
+                let tp = trigger_pop.clone();
+                b.connect_clicked(move |_| {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.config.launcher_sort = mode;
+                        s.config.save();
+                    }
+                    tp();
+                });
+                sort_box_c.append(&b);
+            }
+
+            // Rebuild category filter chips
+            while let Some(ch) = cat_box_c.first_child() {
+                cat_box_c.remove(&ch);
+            }
+            for cat in AppCategory::FILTER_ALL {
+                let b = gtk4::Button::with_label(cat.short_label());
+                b.add_css_class("launcher-chip");
+                if cat == active_cat {
+                    b.add_css_class("launcher-chip-active");
+                }
+                let cr = cat_ref.clone();
+                let tp = trigger_pop.clone();
+                b.connect_clicked(move |_| {
+                    cr.set(cat);
+                    tp();
+                });
+                cat_box_c.append(&b);
+            }
+
+            // Filter & sort apps
+            while let Some(ch) = container_c.first_child() {
+                container_c.remove(&ch);
+            }
+
             let query = q_ref.borrow().clone();
-            let (apps, pinned_set) = {
+            let (mut apps, pinned_set) = {
                 let st = state_p.borrow();
                 let list = st
                     .apps
                     .iter()
-                    .filter(|a| a.matches_query(&query))
+                    .filter(|a| {
+                        a.matches_query(&query)
+                            && (active_cat == AppCategory::All || a.category == active_cat)
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 (list, st.config.pinned_apps.clone())
             };
 
-            for app_entry in apps {
-                let is_pinned = pinned_set.iter().any(|p| p == &app_entry.id);
-                let tile = gtk4::Button::new();
-                tile.add_css_class("app-tile");
-                if is_pinned {
-                    tile.add_css_class("app-tile-pinned");
+            match active_sort {
+                LauncherSort::NameAsc => {
+                    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 }
-                let tip = if app_entry.comment.is_empty() {
-                    app_entry.name.clone()
-                } else {
-                    format!("{}\n{}", app_entry.name, app_entry.comment)
-                };
-                tile.set_tooltip_text(Some(&tip));
+                LauncherSort::NameDesc => {
+                    apps.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase()));
+                }
+                LauncherSort::Recent => {
+                    apps.sort_by(|a, b| {
+                        b.modified_secs
+                            .cmp(&a.modified_secs)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    });
+                }
+                LauncherSort::Category => {
+                    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                }
+            }
 
-                let tile_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                tile_box.set_halign(gtk4::Align::Center);
-                tile_box.set_valign(gtk4::Align::Center);
-                tile_box.set_margin_top(8);
-                tile_box.set_margin_bottom(8);
-                tile_box.set_margin_start(6);
-                tile_box.set_margin_end(6);
+            if active_sort == LauncherSort::Category && active_cat == AppCategory::All {
+                // Grouped view with category section headers!
+                for group in AppCategory::GROUPS {
+                    let group_apps: Vec<DesktopApp> = apps
+                        .iter()
+                        .filter(|a| a.category == group)
+                        .cloned()
+                        .collect();
+                    if group_apps.is_empty() {
+                        continue;
+                    }
+                    let hdr = gtk4::Label::new(Some(&format!(
+                        "{} ({})",
+                        group.section_label(),
+                        group_apps.len()
+                    )));
+                    hdr.add_css_class("launcher-cat-header");
+                    hdr.set_halign(gtk4::Align::Start);
+                    container_c.append(&hdr);
 
-                let icon = make_app_icon(&app_entry.icon, 42);
-                tile_box.append(&icon);
-
-                let label_text = if is_pinned {
-                    format!("★ {}", app_entry.name)
-                } else {
-                    app_entry.name.clone()
-                };
-                let lbl = gtk4::Label::new(Some(&label_text));
-                lbl.add_css_class("app-tile-label");
-                lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                lbl.set_max_width_chars(12);
-                lbl.set_lines(1);
-                tile_box.append(&lbl);
-
-                tile.set_child(Some(&tile_box));
-
-                // Left click: launch app with custom curve/color animation and hide launcher
-                let app_to_run = app_entry.clone();
-                let win_hide = win_c.clone();
-                let menu_h = menu_c.clone();
-                let anim_l = anim_c.clone();
-                let st_l = state_p.clone();
-                let tile_l = tile.clone();
-                tile.connect_clicked(move |_| {
-                    menu_h.hide();
-                    let (sw, sh) = {
-                        let st = st_l.borrow();
-                        (st.screen_w as f64, st.screen_h as f64)
-                    };
-                    let (ox, oy) = tile_l
-                        .compute_bounds(&win_hide)
-                        .map(|r| {
-                            (
-                                r.x() as f64 + r.width() as f64 * 0.5,
-                                r.y() as f64 + r.height() as f64 * 0.5,
-                            )
-                        })
-                        .unwrap_or((sw * 0.5, sh * 0.5));
-                    win_hide.set_visible(false);
-                    anim_l.launch_app(app_to_run.clone(), ox, oy, 46.0);
-                });
-
-                // Right click: PlasmaShell-style Liquid Glass Context Menu!
-                let right_click = gtk4::GestureClick::new();
-                right_click.set_button(3);
-                let st_r = state_p.clone();
-                let menu_r = menu_c.clone();
-                let win_r = win_c.clone();
-                let tile_r = tile.clone();
-                let app_r = app_entry.clone();
-                right_click.connect_pressed(move |g, _, x, y| {
-                    g.set_state(gtk4::EventSequenceState::Claimed);
-                    let (tx, ty) = tile_r
-                        .compute_bounds(&win_r)
-                        .map(|r| (r.x() as i32 + x as i32, r.y() as i32 + y as i32))
-                        .unwrap_or((340, 240));
-
-                    let pinned_now = st_r.borrow().is_pinned(&app_r.id);
-                    let entries = vec![
-                        ContextMenuEntry::Header {
-                            icon: app_r.icon.clone(),
-                            title: app_r.name.clone(),
-                            subtitle: if app_r.generic_name.is_empty() {
-                                None
-                            } else {
-                                Some(app_r.generic_name.clone())
-                            },
-                        },
-                        ContextMenuEntry::Separator,
-                        ContextMenuEntry::Action {
-                            icon: "system-run".into(),
-                            label: "Abrir aplicación".into(),
-                            destructive: false,
-                            on_click: {
-                                let a = app_r.clone();
-                                let w = win_r.clone();
-                                Box::new(move || {
-                                    a.launch();
-                                    w.set_visible(false);
-                                })
-                            },
-                        },
-                        ContextMenuEntry::Action {
-                            icon: if pinned_now {
-                                "window-unpin".into()
-                            } else {
-                                "window-pin".into()
-                            },
-                            label: if pinned_now {
-                                "Desfijar de la barra de tareas".into()
-                            } else {
-                                "Fijar en la barra de tareas".into()
-                            },
-                            destructive: false,
-                            on_click: {
-                                let st = st_r.clone();
-                                let id = app_r.id.clone();
-                                Box::new(move || {
-                                    st.borrow_mut().toggle_pin(&id);
-                                    notify_pins_change(&st);
-                                })
-                            },
-                        },
-                        ContextMenuEntry::Action {
-                            icon: "user-desktop".into(),
-                            label: "Agregar acceso directo al escritorio".into(),
-                            destructive: false,
-                            on_click: {
-                                let st = st_r.clone();
-                                let id = app_r.id.clone();
-                                Box::new(move || {
-                                    st.borrow_mut().add_desktop_widget(
-                                        DesktopWidgetKind::AppShortcut { app_id: id.clone() },
-                                        112,
-                                        118,
-                                    );
-                                    notify_widgets_change(&st);
-                                })
-                            },
-                        },
-                    ];
-                    menu_r.show_at(tx, ty, false, entries);
-                });
-                tile.add_controller(right_click);
-
-                flow_c.insert(&tile, -1);
+                    let flow = make_apps_flow(
+                        &group_apps,
+                        &pinned_set,
+                        false,
+                        &state_p,
+                        &win_c,
+                        &menu_c,
+                        &anim_c,
+                    );
+                    container_c.append(&flow);
+                }
+            } else {
+                let show_dates = active_sort == LauncherSort::Recent;
+                let flow = make_apps_flow(
+                    &apps,
+                    &pinned_set,
+                    show_dates,
+                    &state_p,
+                    &win_c,
+                    &menu_c,
+                    &anim_c,
+                );
+                container_c.append(&flow);
             }
         })
     };
 
+    *populate_slot.borrow_mut() = Some(populate.clone());
     populate();
 
     // Live search filtering
@@ -390,22 +492,31 @@ pub fn build_launcher(
     {
         let state_e = state.clone();
         let q_ref = current_query.clone();
+        let cat_ref = current_cat.clone();
         let win_e = win.clone();
         let anim_e = animator.clone();
+        let pos_e = card_pos.clone();
         search.connect_activate(move |_| {
             let query = q_ref.borrow().clone();
-            let (first, sw, sh) = {
-                let st = state_e.borrow();
-                let a = st
-                    .apps
-                    .iter()
-                    .find(|a| a.matches_query(&query))
-                    .cloned();
-                (a, st.screen_w as f64, st.screen_h as f64)
-            };
+            let active_cat = cat_ref.get();
+            let first = state_e
+                .borrow()
+                .apps
+                .iter()
+                .find(|a| {
+                    a.matches_query(&query)
+                        && (active_cat == AppCategory::All || a.category == active_cat)
+                })
+                .cloned();
             if let Some(a) = first {
+                let (cx, cy) = pos_e.get();
                 win_e.set_visible(false);
-                anim_e.launch_app(a, sw * 0.5, sh * 0.5, 48.0);
+                anim_e.launch_app(
+                    a,
+                    cx + LAUNCHER_W as f64 * 0.5,
+                    cy + LAUNCHER_H as f64 * 0.5,
+                    48.0,
+                );
             }
         });
     }
@@ -419,9 +530,9 @@ pub fn build_launcher(
             if key == gdk::Key::Escape {
                 menu_k.hide();
                 win_k.set_visible(false);
-                return gtk4::glib::Propagation::Stop;
+                return glib::Propagation::Stop;
             }
-            gtk4::glib::Propagation::Proceed
+            glib::Propagation::Proceed
         });
     }
     win.add_controller(key_ctrl);
@@ -431,7 +542,12 @@ pub fn build_launcher(
         let search_f = search.clone();
         let glass_f = glass_bg.clone();
         let st_s = state.clone();
+        let fixed_s = fixed.clone();
+        let ov_s = overlay.clone();
+        let pos_s = card_pos.clone();
         win.connect_show(move |_| {
+            let (cx, cy) = pos_s.get();
+            fixed_s.move_(&ov_s, cx, cy);
             st_s.borrow().live_worker.set_paused(true);
             search_f.set_text("");
             search_f.grab_focus();
@@ -449,8 +565,8 @@ pub fn build_launcher(
 
     overlay.set_child(Some(&glass_bg));
     overlay.add_overlay(&vbox);
-    backdrop_catcher.append(&overlay);
-    win.set_child(Some(&backdrop_catcher));
+    fixed.put(&overlay, initial_pos.0, initial_pos.1);
+    win.set_child(Some(&fixed));
 
     // React to theme/glass changes & pin changes
     {
@@ -474,4 +590,182 @@ pub fn build_launcher(
     }
 
     win
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_apps_flow(
+    apps: &[DesktopApp],
+    pinned_set: &[String],
+    show_dates: bool,
+    state_p: &SharedState,
+    win_c: &gtk4::Window,
+    menu_c: &GlassContextMenu,
+    anim_c: &LaunchAnimator,
+) -> gtk4::FlowBox {
+    let flow = gtk4::FlowBox::new();
+    flow.set_valign(gtk4::Align::Start);
+    flow.set_max_children_per_line(5);
+    flow.set_min_children_per_line(4);
+    flow.set_homogeneous(true);
+    flow.set_row_spacing(8);
+    flow.set_column_spacing(8);
+    flow.set_selection_mode(gtk4::SelectionMode::None);
+
+    for app_entry in apps {
+        let is_pinned = pinned_set.iter().any(|p| p == &app_entry.id);
+        let tile = gtk4::Button::new();
+        tile.add_css_class("app-tile");
+        if is_pinned {
+            tile.add_css_class("app-tile-pinned");
+        }
+        let date_str = app_entry.formatted_date();
+        let mut tip = app_entry.name.clone();
+        if !app_entry.comment.is_empty() {
+            tip.push('\n');
+            tip.push_str(&app_entry.comment);
+        }
+        if !date_str.is_empty() {
+            tip.push_str(&format!("\nInstalada/Act.: {date_str}"));
+        }
+        tile.set_tooltip_text(Some(&tip));
+
+        let tile_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        tile_box.set_halign(gtk4::Align::Center);
+        tile_box.set_valign(gtk4::Align::Center);
+        tile_box.set_margin_top(6);
+        tile_box.set_margin_bottom(6);
+        tile_box.set_margin_start(4);
+        tile_box.set_margin_end(4);
+
+        tile_box.append(&make_app_icon(&app_entry.icon, 40));
+
+        let label_text = if is_pinned {
+            format!("★ {}", app_entry.name)
+        } else {
+            app_entry.name.clone()
+        };
+        let lbl = gtk4::Label::new(Some(&label_text));
+        lbl.add_css_class("app-tile-label");
+        lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        lbl.set_max_width_chars(13);
+        lbl.set_lines(1);
+        tile_box.append(&lbl);
+
+        if show_dates && !date_str.is_empty() {
+            let dl = gtk4::Label::new(Some(&date_str));
+            dl.add_css_class("launcher-date-badge");
+            tile_box.append(&dl);
+        }
+
+        tile.set_child(Some(&tile_box));
+
+        // Left click: launch with animation from exact tile screen position
+        let app_to_run = app_entry.clone();
+        let win_hide = win_c.clone();
+        let menu_h = menu_c.clone();
+        let anim_l = anim_c.clone();
+        let st_l = state_p.clone();
+        let tile_l = tile.clone();
+        tile.connect_clicked(move |_| {
+            menu_h.hide();
+            let (sw, sh) = {
+                let st = st_l.borrow();
+                (st.screen_w as f64, st.screen_h as f64)
+            };
+            let (ox, oy) = tile_l
+                .compute_bounds(&win_hide)
+                .map(|r| {
+                    (
+                        r.x() as f64 + r.width() as f64 * 0.5,
+                        r.y() as f64 + r.height() as f64 * 0.5,
+                    )
+                })
+                .unwrap_or((sw * 0.5, sh * 0.5));
+            win_hide.set_visible(false);
+            anim_l.launch_app(app_to_run.clone(), ox, oy, 46.0);
+        });
+
+        // Right click: Liquid Glass context menu
+        let right_click = gtk4::GestureClick::new();
+        right_click.set_button(3);
+        let st_r = state_p.clone();
+        let menu_r = menu_c.clone();
+        let win_r = win_c.clone();
+        let tile_r = tile.clone();
+        let app_r = app_entry.clone();
+        right_click.connect_pressed(move |g, _, x, y| {
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            let (tx, ty) = tile_r
+                .compute_bounds(&win_r)
+                .map(|r| (r.x() as i32 + x as i32, r.y() as i32 + y as i32))
+                .unwrap_or((340, 240));
+
+            let pinned_now = st_r.borrow().is_pinned(&app_r.id);
+            let entries = vec![
+                ContextMenuEntry::Header {
+                    icon: app_r.icon.clone(),
+                    title: app_r.name.clone(),
+                    subtitle: Some(app_r.category.section_label().to_string()),
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "system-run".into(),
+                    label: "Abrir aplicación".into(),
+                    destructive: false,
+                    on_click: {
+                        let a = app_r.clone();
+                        let w = win_r.clone();
+                        Box::new(move || {
+                            a.launch();
+                            w.set_visible(false);
+                        })
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: if pinned_now {
+                        "window-unpin".into()
+                    } else {
+                        "window-pin".into()
+                    },
+                    label: if pinned_now {
+                        "Desfijar de la barra de tareas".into()
+                    } else {
+                        "Fijar en la barra de tareas".into()
+                    },
+                    destructive: false,
+                    on_click: {
+                        let st = st_r.clone();
+                        let id = app_r.id.clone();
+                        Box::new(move || {
+                            st.borrow_mut().toggle_pin(&id);
+                            notify_pins_change(&st);
+                        })
+                    },
+                },
+                ContextMenuEntry::Action {
+                    icon: "user-desktop".into(),
+                    label: "Agregar acceso directo al escritorio".into(),
+                    destructive: false,
+                    on_click: {
+                        let st = st_r.clone();
+                        let id = app_r.id.clone();
+                        Box::new(move || {
+                            st.borrow_mut().add_desktop_widget(
+                                DesktopWidgetKind::AppShortcut { app_id: id.clone() },
+                                112,
+                                118,
+                            );
+                            notify_widgets_change(&st);
+                        })
+                    },
+                },
+            ];
+            menu_r.show_at(tx, ty, false, entries);
+        });
+        tile.add_controller(right_click);
+
+        flow.insert(&tile, -1);
+    }
+
+    flow
 }

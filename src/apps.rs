@@ -1,7 +1,110 @@
+use chrono::{DateTime, Local};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::UNIX_EPOCH;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppCategory {
+    All,
+    Internet,
+    Graphics,
+    Multimedia,
+    Games,
+    Development,
+    Office,
+    System,
+    Other,
+}
+
+impl AppCategory {
+    pub const FILTER_ALL: [AppCategory; 9] = [
+        AppCategory::All,
+        AppCategory::Internet,
+        AppCategory::Graphics,
+        AppCategory::Multimedia,
+        AppCategory::Games,
+        AppCategory::Development,
+        AppCategory::Office,
+        AppCategory::System,
+        AppCategory::Other,
+    ];
+
+    pub const GROUPS: [AppCategory; 8] = [
+        AppCategory::Internet,
+        AppCategory::Graphics,
+        AppCategory::Multimedia,
+        AppCategory::Games,
+        AppCategory::Development,
+        AppCategory::Office,
+        AppCategory::System,
+        AppCategory::Other,
+    ];
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            AppCategory::All => "Todas",
+            AppCategory::Internet => "Internet",
+            AppCategory::Graphics => "Gráficos",
+            AppCategory::Multimedia => "Multimedia",
+            AppCategory::Games => "Juegos",
+            AppCategory::Development => "Desarrollo",
+            AppCategory::Office => "Oficina",
+            AppCategory::System => "Sistema",
+            AppCategory::Other => "Otras",
+        }
+    }
+
+    pub fn section_label(&self) -> &'static str {
+        match self {
+            AppCategory::All => "Todas las aplicaciones",
+            AppCategory::Internet => "Internet y Red",
+            AppCategory::Graphics => "Gráficos y Diseño",
+            AppCategory::Multimedia => "Multimedia y Audio",
+            AppCategory::Games => "Juegos",
+            AppCategory::Development => "Desarrollo",
+            AppCategory::Office => "Oficina y Productividad",
+            AppCategory::System => "Sistema y Utilidades",
+            AppCategory::Other => "Otras aplicaciones",
+        }
+    }
+
+    pub fn from_freedesktop(cats: &str) -> Self {
+        let lower = cats.to_lowercase();
+        let tokens: Vec<&str> = lower.split(';').map(|s| s.trim()).collect();
+        let has = |k: &str| tokens.contains(&k);
+
+        if has("game") {
+            AppCategory::Games
+        } else if has("graphics") || has("2dgraphics") || has("3dgraphics") || has("photography") {
+            AppCategory::Graphics
+        } else if has("audiovideo") || has("audio") || has("video") || has("music") || has("player")
+        {
+            AppCategory::Multimedia
+        } else if has("development") || has("ide") || has("debugger") || has("programming") {
+            AppCategory::Development
+        } else if has("network")
+            || has("webbrowser")
+            || has("email")
+            || has("chat")
+            || has("instantmessaging")
+        {
+            AppCategory::Internet
+        } else if has("office") || has("wordprocessor") || has("spreadsheet") || has("education") {
+            AppCategory::Office
+        } else if has("system")
+            || has("settings")
+            || has("utility")
+            || has("filemanager")
+            || has("terminalemulator")
+        {
+            AppCategory::System
+        } else {
+            AppCategory::Other
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DesktopApp {
@@ -14,6 +117,10 @@ pub struct DesktopApp {
     pub wm_class: String,
     pub terminal: bool,
     pub categories: String,
+    pub category: AppCategory,
+    /// Unix timestamp (seconds) of the newest modification between the `.desktop` file
+    /// and its target executable (tracks install / update date).
+    pub modified_secs: u64,
 }
 
 impl DesktopApp {
@@ -49,6 +156,15 @@ impl DesktopApp {
             || self.comment.to_lowercase().contains(&q)
             || self.exec.to_lowercase().contains(&q)
             || self.categories.to_lowercase().contains(&q)
+            || self.category.section_label().to_lowercase().contains(&q)
+    }
+
+    pub fn formatted_date(&self) -> String {
+        if self.modified_secs == 0 {
+            return String::new();
+        }
+        let dt: DateTime<Local> = (UNIX_EPOCH + std::time::Duration::from_secs(self.modified_secs)).into();
+        dt.format("%d/%m/%Y").to_string()
     }
 }
 
@@ -127,7 +243,9 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            fields.entry(k.trim().to_string()).or_insert_with(|| v.trim().to_string());
+            fields
+                .entry(k.trim().to_string())
+                .or_insert_with(|| v.trim().to_string());
         }
     }
 
@@ -176,6 +294,12 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
 
     let terminal = fields.get("Terminal").map(|s| s == "true").unwrap_or(false);
     let categories = fields.get("Categories").cloned().unwrap_or_default();
+    let category = AppCategory::from_freedesktop(&categories);
+
+    // Compute install/update timestamp from `.desktop` mtime and executable mtime
+    let desktop_mtime = file_mtime_secs(path);
+    let bin_mtime = exec_binary_mtime(&exec);
+    let modified_secs = desktop_mtime.max(bin_mtime);
 
     Some(DesktopApp {
         id,
@@ -187,7 +311,40 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
         wm_class,
         terminal,
         categories,
+        category,
+        modified_secs,
     })
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn exec_binary_mtime(exec: &str) -> u64 {
+    let first = exec
+        .split_whitespace()
+        .find(|tok| !tok.contains('=') && *tok != "env")
+        .unwrap_or("")
+        .trim_matches('"');
+    if first.is_empty() {
+        return 0;
+    }
+    let p = Path::new(first);
+    if p.is_absolute() {
+        return file_mtime_secs(p);
+    }
+    for dir in ["/usr/bin", "/usr/local/bin"] {
+        let cand = Path::new(dir).join(first);
+        if cand.is_file() {
+            return file_mtime_secs(&cand);
+        }
+    }
+    0
 }
 
 /// Picks smart default pinned apps from whatever is actually installed on the user's PC.

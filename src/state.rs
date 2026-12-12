@@ -35,7 +35,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(screen_w: u32, screen_h: u32) -> SharedState {
+    pub fn new(mon_x: i32, mon_y: i32, screen_w: u32, screen_h: u32) -> SharedState {
         let kde_icon_theme = apply_kde_icon_theme();
         let mut config = ShellConfig::load();
         let apps = scan_applications();
@@ -55,6 +55,8 @@ impl AppState {
             config.custom_wallpaper.as_deref(),
         );
         let live_worker = LiveBackdropWorker::start(
+            mon_x,
+            mon_y,
             screen_w,
             screen_h,
             config.live_backdrop_enabled,

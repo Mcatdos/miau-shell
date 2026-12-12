@@ -175,6 +175,67 @@ window.transparent-window {
     color: rgba(255, 255, 255, 0.70);
 }
 
+.launcher-drag-bar {
+    padding: 2px 4px;
+}
+
+.launcher-title {
+    font-size: 15px;
+    font-weight: 800;
+    color: rgba(255, 255, 255, 0.96);
+}
+
+.launcher-chip {
+    background: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 14px;
+    padding: 3px 10px;
+    font-size: 12px;
+}
+
+.launcher-chip:hover {
+    background: rgba(255, 255, 255, 0.22);
+}
+
+.launcher-chip-active {
+    background: #0A84FF;
+    color: white;
+    border-color: #38BDF8;
+}
+
+.launcher-cat-header {
+    font-size: 13px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.88);
+    margin-top: 6px;
+}
+
+.launcher-date-badge {
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.65);
+}
+
+.light-glass-text .launcher-title,
+.light-glass-text .launcher-cat-header {
+    color: rgba(20, 20, 24, 0.94);
+}
+
+.light-glass-text .launcher-chip {
+    background: rgba(0, 0, 0, 0.08);
+    color: #1c1c1e;
+    border-color: rgba(0, 0, 0, 0.14);
+}
+
+.light-glass-text .launcher-chip-active {
+    background: #0A84FF;
+    color: white;
+}
+
+.light-glass-text .launcher-date-badge {
+    color: rgba(20, 20, 24, 0.62);
+}
+
 .launcher-scroll {
     background: transparent;
 }
@@ -371,19 +432,36 @@ window.transparent-window {
 }
 "#;
 
-fn detect_primary_screen_size() -> (u32, u32) {
+fn detect_primary_monitor() -> (Option<gdk::Monitor>, i32, i32, u32, u32) {
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
-        if let Some(obj) = monitors.item(0) {
-            if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
-                let geom = mon.geometry();
-                if geom.width() > 0 && geom.height() > 0 {
-                    return (geom.width() as u32, geom.height() as u32);
+        let mut chosen: Option<gdk::Monitor> = None;
+        for i in 0..monitors.n_items() {
+            if let Some(obj) = monitors.item(i) {
+                if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
+                    let g = mon.geometry();
+                    if g.x() == 0 && g.y() == 0 && g.width() > 0 && g.height() > 0 {
+                        chosen = Some(mon);
+                        break;
+                    }
+                    if chosen.is_none() && g.width() > 0 && g.height() > 0 {
+                        chosen = Some(mon);
+                    }
                 }
             }
         }
+        if let Some(mon) = chosen {
+            let g = mon.geometry();
+            return (
+                Some(mon),
+                g.x(),
+                g.y(),
+                g.width().max(640) as u32,
+                g.height().max(480) as u32,
+            );
+        }
     }
-    (1366, 768)
+    (None, 0, 0, 1366, 768)
 }
 
 fn main() {
@@ -400,10 +478,12 @@ fn main() {
             );
         }
 
-        let (sw, sh) = detect_primary_screen_size();
-        let shared = state::AppState::new(sw, sh);
-        let ctx_menu = context_menu::GlassContextMenu::new(app, shared.clone());
-        let animator = launch_anim::LaunchAnimator::new(app, shared.clone());
+        let (primary_mon, mx, my, sw, sh) = detect_primary_monitor();
+        let shared = state::AppState::new(mx, my, sw, sh);
+        let ctx_menu =
+            context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
+        let animator =
+            launch_anim::LaunchAnimator::new(app, shared.clone(), primary_mon.as_ref());
 
         let settings_win =
             settings::build_settings_window(app, shared.clone(), animator.clone());
@@ -421,6 +501,7 @@ fn main() {
         let launcher_win = launcher::build_launcher(
             app,
             shared.clone(),
+            primary_mon.as_ref(),
             ctx_menu.clone(),
             animator.clone(),
             on_open_settings.clone(),
@@ -439,6 +520,7 @@ fn main() {
         let desktop_win = desktop::build_desktop(
             app,
             shared.clone(),
+            primary_mon.as_ref(),
             ctx_menu.clone(),
             animator.clone(),
             on_toggle_launcher.clone(),
@@ -452,6 +534,7 @@ fn main() {
         let taskbar_win = taskbar::build_taskbar(
             app,
             shared.clone(),
+            primary_mon.as_ref(),
             ctx_menu,
             animator,
             on_toggle_launcher,

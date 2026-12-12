@@ -37,7 +37,11 @@ pub struct GlassContextMenu {
 }
 
 impl GlassContextMenu {
-    pub fn new(app: &gtk4::Application, state: SharedState) -> Self {
+    pub fn new(
+        app: &gtk4::Application,
+        state: SharedState,
+        monitor: Option<&gdk::Monitor>,
+    ) -> Self {
         let win = gtk4::Window::builder()
             .application(app)
             .title("MiauShell Menu")
@@ -48,6 +52,9 @@ impl GlassContextMenu {
 
         if gtk4_layer_shell::is_supported() {
             win.init_layer_shell();
+            if let Some(m) = monitor {
+                win.set_monitor(Some(m));
+            }
             win.set_namespace(Some("miau-shell-menu"));
             win.set_layer(Layer::Overlay);
             win.set_anchor(Edge::Left, true);

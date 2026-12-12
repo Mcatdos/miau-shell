@@ -18,6 +18,7 @@ use std::rc::Rc;
 pub fn build_taskbar(
     app: &gtk4::Application,
     state: SharedState,
+    monitor: Option<&gdk::Monitor>,
     ctx_menu: GlassContextMenu,
     animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
@@ -34,6 +35,9 @@ pub fn build_taskbar(
 
     if gtk4_layer_shell::is_supported() {
         win.init_layer_shell();
+        if let Some(m) = monitor {
+            win.set_monitor(Some(m));
+        }
         // KWin 6 classifies layer-shell namespace "dock" as WindowType::Dock (w.dock == true),
         // enabling automatic panel collision with Natsuki Pet and Plasma/KWin tools!
         win.set_namespace(Some("dock"));

@@ -317,8 +317,40 @@ impl Default for AnimationConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LauncherSort {
+    NameAsc,
+    NameDesc,
+    Recent,
+    Category,
+}
+
+impl Default for LauncherSort {
+    fn default() -> Self {
+        LauncherSort::NameAsc
+    }
+}
+
+impl LauncherSort {
+    pub const ALL: [LauncherSort; 4] = [
+        LauncherSort::NameAsc,
+        LauncherSort::NameDesc,
+        LauncherSort::Recent,
+        LauncherSort::Category,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LauncherSort::NameAsc => "A–Z",
+            LauncherSort::NameDesc => "Z–A",
+            LauncherSort::Recent => "Recientes",
+            LauncherSort::Category => "Categorías",
+        }
+    }
+}
+
 fn default_live_passthrough() -> f32 {
-    0.86
+    1.0
 }
 
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
@@ -351,6 +383,12 @@ pub struct ShellConfig {
     pub live_backdrop_enabled: bool,
     #[serde(default = "default_live_passthrough")]
     pub live_passthrough_alpha: f32,
+    #[serde(default)]
+    pub launcher_x: Option<f64>,
+    #[serde(default)]
+    pub launcher_y: Option<f64>,
+    #[serde(default)]
+    pub launcher_sort: LauncherSort,
 }
 
 impl Default for ShellConfig {
@@ -377,6 +415,9 @@ impl Default for ShellConfig {
             animation: AnimationConfig::default(),
             live_backdrop_enabled: true,
             live_passthrough_alpha: default_live_passthrough(),
+            launcher_x: None,
+            launcher_y: None,
+            launcher_sort: LauncherSort::NameAsc,
         }
     }
 }

@@ -21,6 +21,7 @@ use std::rc::Rc;
 pub fn build_desktop(
     app: &gtk4::Application,
     state: SharedState,
+    monitor: Option<&gtk4::gdk::Monitor>,
     ctx_menu: GlassContextMenu,
     animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
@@ -36,6 +37,9 @@ pub fn build_desktop(
 
     if gtk4_layer_shell::is_supported() {
         win.init_layer_shell();
+        if let Some(m) = monitor {
+            win.set_monitor(Some(m));
+        }
         // KWin 6 classifies layer-shell namespace "desktop" as WindowType::Desktop
         win.set_namespace(Some("desktop"));
         win.set_layer(Layer::Background);
