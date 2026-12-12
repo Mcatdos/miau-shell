@@ -3,7 +3,6 @@ use crate::icons::{apply_kde_icon_theme, make_themed_icon};
 use crate::liquid_glass::{DesktopWidgetConfig, DesktopWidgetKind, DispMapCache, ShellConfig};
 use crate::plasma_import::read_plasma_pinned_apps;
 use crate::wallpaper::{BackdropPyramid, ImageBuf, RgbBuf};
-use crate::wayland_blur::WaylandBlur;
 use crate::windows::{OpenWindow, WindowTracker};
 use gtk4::gdk;
 use gtk4::glib;
@@ -42,7 +41,6 @@ pub type SharedState = Rc<RefCell<AppState>>;
 pub struct AppState {
     pub config: ShellConfig,
     pub backdrop: Arc<BackdropPyramid>,
-    pub wayland_blur: WaylandBlur,
     pub visual_version: u64,
     pub screen_w: u32,
     pub screen_h: u32,
@@ -78,7 +76,6 @@ impl AppState {
             screen_h,
             config.custom_wallpaper.as_deref(),
         ));
-        let wayland_blur = WaylandBlur::init();
         let window_tracker = WindowTracker::start();
         let (_, open_windows) = window_tracker.snapshot();
 
@@ -87,7 +84,6 @@ impl AppState {
         Rc::new(RefCell::new(Self {
             config,
             backdrop,
-            wayland_blur,
             visual_version: 1,
             screen_w,
             screen_h,
@@ -135,8 +131,9 @@ impl AppState {
         trim_heap();
     }
 
+    /// Whether live KWin GPU blur (via GTK 4.24 CSS `backdrop-filter` -> `ext_background_effect_v1`) is active.
     pub fn use_live_gpu_blur(&self) -> bool {
-        self.config.live_backdrop_enabled && self.wayland_blur.is_supported()
+        self.config.live_backdrop_enabled
     }
 
     pub fn glass_interior_alpha(&self) -> f32 {

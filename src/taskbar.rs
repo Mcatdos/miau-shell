@@ -61,7 +61,6 @@ pub fn build_taskbar(
     let dock_tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
         Rc::new(RefCell::new(None));
     let state_draw = state.clone();
-    let win_blur = win.clone();
     glass_bg.set_draw_func(move |_area, cr, width, height| {
         if width < 4 || height < 4 {
             return;
@@ -75,12 +74,12 @@ pub fn build_taskbar(
                 if *k == cache_key {
                     t.clone()
                 } else {
-                    let t = render_dock_tex(&state_draw, &win_blur, width, height);
+                    let t = render_dock_tex(&state_draw, width, height);
                     *cache = Some((cache_key, t.clone()));
                     t
                 }
             } else {
-                let t = render_dock_tex(&state_draw, &win_blur, width, height);
+                let t = render_dock_tex(&state_draw, width, height);
                 *cache = Some((cache_key, t.clone()));
                 t
             }
@@ -1013,16 +1012,39 @@ pub fn build_taskbar(
     {
         let glass_c = glass_bg.clone();
         let win_c = win.clone();
+        let ov_c = overlay.clone();
         let state_c = state.clone();
-        let on_vis = Rc::new(move || {
-            let dark = state_c.borrow().config.dark;
-            if dark {
-                win_c.remove_css_class("light-glass-text");
-            } else {
-                win_c.add_css_class("light-glass-text");
-            }
-            glass_c.queue_draw();
-        });
+        let update_blur_css = {
+            let ov = ov_c.clone();
+            let st = state_c.clone();
+            Rc::new(move || {
+                let s = st.borrow();
+                let is_flat = s.config.dock_width >= (s.screen_w as i32 - 8)
+                    && s.config.dock_margin_bottom == 0;
+                ov.remove_css_class("live-blur-dock");
+                ov.remove_css_class("live-blur-dock-flat");
+                if s.use_live_gpu_blur() {
+                    ov.add_css_class(if is_flat {
+                        "live-blur-dock-flat"
+                    } else {
+                        "live-blur-dock"
+                    });
+                }
+            })
+        };
+        let on_vis = {
+            let ub = update_blur_css.clone();
+            Rc::new(move || {
+                let dark = state_c.borrow().config.dark;
+                if dark {
+                    win_c.remove_css_class("light-glass-text");
+                } else {
+                    win_c.add_css_class("light-glass-text");
+                }
+                ub();
+                glass_c.queue_draw();
+            })
+        };
         on_vis();
         let mut st = state.borrow_mut();
         st.on_change.push(on_vis);
@@ -1032,9 +1054,11 @@ pub fn build_taskbar(
             let al = apply_layout.clone();
             let rt = rebuild_tasks.clone();
             let g = glass_bg.clone();
+            let ub = update_blur_css;
             Rc::new(move || {
                 al();
                 rt();
+                ub();
                 g.queue_draw();
             })
         };
@@ -1058,7 +1082,6 @@ pub fn build_taskbar(
 
 fn render_dock_tex(
     state: &SharedState,
-    win: &gtk4::ApplicationWindow,
     width: i32,
     height: i32,
 ) -> gdk::MemoryTexture {
@@ -1071,12 +1094,6 @@ fn render_dock_tex(
     let is_flat =
         st.config.dock_width >= (st.screen_w as i32 - 8) && st.config.dock_margin_bottom == 0;
     let radius = if is_flat { 0.0 } else { -1.0 };
-    let blur_r = if is_flat { 0 } else { height / 2 };
-
-    // Apply real-time 60 FPS KWin GPU compositor blur behind the rounded dock (0 MB RAM!)
-    let blur_on = st.use_live_gpu_blur();
-    st.wayland_blur
-        .set_rounded_blur(win, blur_on, 0, 0, width, height, blur_r);
 
     let lg_type = st.config.type_for(Surface::Taskbar).cloned();
     let veil = st.config.veil_rgba(GlassMaterial::Thin);

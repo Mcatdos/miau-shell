@@ -73,16 +73,12 @@ impl GlassContextMenu {
         {
             let st_d = state.clone();
             let pos_d = pos.clone();
-            let win_b = win.clone();
             glass_bg.set_draw_func(move |_area, cr, width, height| {
                 if width < 4 || height < 4 {
                     return;
                 }
                 let (mx, my) = *pos_d.borrow();
                 let mut st = st_d.borrow_mut();
-                let blur_on = st.use_live_gpu_blur();
-                st.wayland_blur
-                    .set_rounded_blur(&win_b, blur_on, 0, 0, width, height, 18);
                 let lg_type = st.config.type_for(Surface::Menus).cloned();
                 let veil = st.config.veil_rgba(GlassMaterial::Thin);
                 let backdrop = st.backdrop.clone();
@@ -150,29 +146,35 @@ impl GlassContextMenu {
             });
         }
         {
-            let st_h = state.clone();
-            let win_h = win.clone();
             let box_h = content_box.clone();
             win.connect_hide(move |_| {
                 while let Some(c) = box_h.first_child() {
                     box_h.remove(&c);
                 }
-                st_h.borrow().wayland_blur.clear_surface(&win_h);
                 trim_heap();
             });
         }
 
-        // Theme listener
+        // Theme + live GPU blur listener
         {
             let w_c = win.clone();
+            let ov_c = overlay.clone();
             let g_c = glass_bg.clone();
             let st_c = state.clone();
             let on_vis = Rc::new(move || {
-                let dark = st_c.borrow().config.dark;
+                let (dark, blur_on) = {
+                    let s = st_c.borrow();
+                    (s.config.dark, s.use_live_gpu_blur())
+                };
                 if dark {
                     w_c.remove_css_class("light-glass-text");
                 } else {
                     w_c.add_css_class("light-glass-text");
+                }
+                if blur_on {
+                    ov_c.add_css_class("live-blur-menu");
+                } else {
+                    ov_c.remove_css_class("live-blur-menu");
                 }
                 if w_c.is_visible() {
                     g_c.queue_draw();

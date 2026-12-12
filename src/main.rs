@@ -12,7 +12,6 @@ mod settings;
 mod state;
 mod taskbar;
 mod wallpaper;
-mod wayland_blur;
 mod windows;
 
 use gtk4::gdk;
@@ -27,6 +26,30 @@ const APP_ID: &str = "dev.obed.MiauShell";
 const APP_CSS: &str = r#"
 window.transparent-window {
     background: transparent;
+}
+
+.live-blur-dock {
+    background: transparent;
+    backdrop-filter: blur(22px);
+    border-radius: 9999px;
+}
+
+.live-blur-dock-flat {
+    background: transparent;
+    backdrop-filter: blur(22px);
+    border-radius: 0px;
+}
+
+.live-blur-launcher {
+    background: transparent;
+    backdrop-filter: blur(26px);
+    border-radius: 26px;
+}
+
+.live-blur-menu {
+    background: transparent;
+    backdrop-filter: blur(22px);
+    border-radius: 18px;
 }
 
 .dock-scroll {

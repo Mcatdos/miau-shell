@@ -81,7 +81,6 @@ pub fn build_launcher(
         let state_draw = state.clone();
         let pos_draw = card_pos.clone();
         let cache_draw = tex_cache.clone();
-        let win_blur = win.clone();
         glass_bg.set_draw_func(move |_area, cr, width, height| {
             if width < 4 || height < 4 {
                 return;
@@ -97,7 +96,7 @@ pub fn build_launcher(
                         entry.tex.clone()
                     } else {
                         let new_tex =
-                            render_launcher_tex(&state_draw, &win_blur, cx, cy, width, height);
+                            render_launcher_tex(&state_draw, cx, cy, width, height);
                         *cache = Some(CachedLauncherTex {
                             key,
                             tex: new_tex.clone(),
@@ -106,7 +105,7 @@ pub fn build_launcher(
                     }
                 } else {
                     let new_tex =
-                        render_launcher_tex(&state_draw, &win_blur, cx, cy, width, height);
+                        render_launcher_tex(&state_draw, cx, cy, width, height);
                     *cache = Some(CachedLauncherTex {
                         key,
                         tex: new_tex.clone(),
@@ -592,19 +591,16 @@ pub fn build_launcher(
         });
     }
     {
-        let st_h = state.clone();
         let cache_h = tex_cache.clone();
         let container_h = apps_container.clone();
         let dirty_h = dirty_populate.clone();
-        let win_h = win.clone();
         win.connect_hide(move |_| {
-            // Free ALL 150+ app tile widgets, cached texture, and GPU blur region on hide -> ~0 MB idle!
+            // Free ALL 150+ app tile widgets & cached texture on hide -> ~0 MB idle!
             while let Some(ch) = container_h.first_child() {
                 container_h.remove(&ch);
             }
             dirty_h.set(true);
             *cache_h.borrow_mut() = None;
-            st_h.borrow().wayland_blur.clear_surface(&win_h);
             trim_heap();
         });
     }
@@ -614,17 +610,26 @@ pub fn build_launcher(
     fixed.put(&overlay, initial_pos.0, initial_pos.1);
     win.set_child(Some(&fixed));
 
-    // React to theme/glass, pins, layout, and monitor changes
+    // React to theme/glass, live GPU blur, pins, layout, and monitor changes
     {
         let glass_c = glass_bg.clone();
         let win_c = win.clone();
+        let ov_c = overlay.clone();
         let st_c = state.clone();
         let on_vis = Rc::new(move || {
-            let dark = st_c.borrow().config.dark;
+            let (dark, blur_on) = {
+                let s = st_c.borrow();
+                (s.config.dark, s.use_live_gpu_blur())
+            };
             if dark {
                 win_c.remove_css_class("light-glass-text");
             } else {
                 win_c.add_css_class("light-glass-text");
+            }
+            if blur_on {
+                ov_c.add_css_class("live-blur-launcher");
+            } else {
+                ov_c.remove_css_class("live-blur-launcher");
             }
             if win_c.is_visible() {
                 glass_c.queue_draw();
@@ -667,25 +672,12 @@ fn compute_safe_pos(state: &SharedState) -> (f64, f64) {
 
 fn render_launcher_tex(
     state: &SharedState,
-    win: &gtk4::Window,
     cx: f64,
     cy: f64,
     width: i32,
     height: i32,
 ) -> gdk::MemoryTexture {
     let mut st = state.borrow_mut();
-    let blur_on = st.use_live_gpu_blur();
-    // Apply real-time KWin GPU blur ONLY inside the rounded Launcher card rectangle (cx, cy, W, H)!
-    st.wayland_blur.set_rounded_blur(
-        win,
-        blur_on,
-        cx.round() as i32,
-        cy.round() as i32,
-        width,
-        height,
-        26,
-    );
-
     let lg_type = st.config.type_for(Surface::Launcher).cloned();
     let veil = st.config.veil_rgba(GlassMaterial::Thin);
     let backdrop = st.backdrop.clone();
