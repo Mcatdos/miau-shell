@@ -1,0 +1,22 @@
+# MiauShell (Prototipo en Rust + Liquid Glass)
+
+Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland**) escrito en **Rust** con `gtk4` + `gtk4-layer-shell`, portando el motor de **Cristal Líquido** de **MiauLauncher 0.7.2** (`liquid_glass.agsl`, `LiquidGlass.kt`, `Glass.kt`, `LiquidPreview.kt` y `LiquidGlassActivity.kt`).
+
+## Qué incluye
+- **Barra de tareas flotante (`gtk4-layer-shell`)** con refracción real de Cristal Líquido sobre tu fondo de pantalla actual (detecta el wallpaper de KDE Plasma o Hyprland automáticamente).
+- **Lanzador de aplicaciones** que lee tus `.desktop` instalados (`/usr/share/applications`, `~/.local/share/applications`, Flatpak) con búsqueda instantánea, lanzamiento independiente (`setsid`) y fijado/desfijado en la barra con clic derecho.
+- **Menú de configuración de Cristal Líquido** portado de `LiquidGlassActivity.kt`:
+  - Vista previa interactiva con 3 figuras arrastrables (`Mi fondo`, `Rejilla`, `Ondas`).
+  - Tipos de fábrica (`Líquido`, `Escarchado`, `Burbuja`) + crear, renombrar, restablecer y eliminar.
+  - Los 13 sliders ópticos y de material (refracción, ancho del canto, forma, grosor, hilo de luz, IOR, escarcha, canto nítido, arcoíris, brillo, sombra interior, saturación y tinte) con actualización en vivo en la barra y el lanzador.
+  - Asignación de tipo por superficie (`Barra de tareas`, `Menú de aplicaciones`, `Botones`, o `Clásico`).
+- **Compilación en la nube (GitHub Actions)** usando `container: archlinux:latest` para generar binarios compatibles con CachyOS/Arch Linux sin gastar RAM ni disco local.
+
+## Compilar en GitHub Actions y descargar
+1. Sube este repositorio a GitHub (`git push -u origin main`).
+2. GitHub Actions compilará automáticamente el binario en `archlinux:latest` y subirá el artefacto `miau-shell-linux-x86_64`.
+3. Descarga el artefacto desde la pestaña **Actions** en GitHub (o con `./scripts/download-build.sh`) y ejecútalo:
+   ```bash
+   ./miau-shell
+   ```
+   (Puedes probarlo encima de tu sesión actual de Plasma o Hyprland sin cerrar sesión.)

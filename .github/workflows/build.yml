@@ -1,0 +1,53 @@
+name: Build MiauShell (Arch / CachyOS)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-arch-x86_64:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build dependencies (Arch / CachyOS ABI)
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git pkgconf rust cargo \
+            gtk4 gtk4-layer-shell wayland wayland-protocols
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-arch-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-arch-cargo-
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package binary
+        run: |
+          mkdir -p dist
+          cp target/release/miau-shell dist/miau-shell
+          tar -czf miau-shell-linux-x86_64.tar.gz -C dist miau-shell
+          ls -lh miau-shell-linux-x86_64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: miau-shell-linux-x86_64
+          path: miau-shell-linux-x86_64.tar.gz
+          retention-days: 30

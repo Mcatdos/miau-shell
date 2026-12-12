@@ -1,0 +1,686 @@
+use crate::wallpaper::{BackdropPyramid, ImageBuf};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const CLASSIC_ID: &str = "classic";
+const DISP_RANGE: f32 = 8.0;
+
+/// Exact port of MiauLauncher's `LgType` (`LiquidGlass.kt`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LgType {
+    pub id: String,
+    pub name: String,
+    pub bevel: f32,
+    pub profile: f32,
+    pub thickness: f32,
+    pub rim: f32,
+    pub refraction: f32,
+    pub frost: f32,
+    pub rim_clear: f32,
+    pub chroma: f32,
+    pub specular: f32,
+    pub shade: f32,
+    pub saturation: f32,
+    pub tint: f32,
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+}
+
+fn default_ior() -> f32 {
+    1.5
+}
+
+impl LgType {
+    pub fn is_builtin(&self) -> bool {
+        matches!(self.id.as_str(), "liquid" | "frosted" | "bubble")
+    }
+
+    /// Factory presets identical to MiauLauncher's `LgType.defaults()`.
+    pub fn defaults() -> Vec<LgType> {
+        vec![
+            LgType {
+                id: "liquid".into(),
+                name: "Líquido".into(),
+                bevel: 16.0,
+                profile: 2.2,
+                thickness: 1.2,
+                rim: 1.1,
+                refraction: 18.0,
+                frost: 0.12,
+                rim_clear: 1.0,
+                chroma: 0.12,
+                specular: 0.9,
+                shade: 0.25,
+                saturation: 1.15,
+                tint: 0.55,
+                ior: 1.5,
+            },
+            LgType {
+                id: "frosted".into(),
+                name: "Escarchado".into(),
+                bevel: 10.0,
+                profile: 3.0,
+                thickness: 0.9,
+                rim: 1.0,
+                refraction: 10.0,
+                frost: 0.85,
+                rim_clear: 0.8,
+                chroma: 0.06,
+                specular: 0.8,
+                shade: 0.1,
+                saturation: 1.1,
+                tint: 1.0,
+                ior: 1.5,
+            },
+            LgType {
+                id: "bubble".into(),
+                name: "Burbuja".into(),
+                bevel: 30.0,
+                profile: 1.6,
+                thickness: 1.6,
+                rim: 1.3,
+                refraction: 34.0,
+                frost: 0.05,
+                rim_clear: 1.0,
+                chroma: 0.18,
+                specular: 1.0,
+                shade: 0.35,
+                saturation: 1.2,
+                tint: 0.4,
+                ior: 1.5,
+            },
+        ]
+    }
+}
+
+/// Surfaces in MiauShell where Liquid Glass is applied (adapted from MiauLauncher's `Surface`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Surface {
+    Taskbar,
+    Launcher,
+    Buttons,
+}
+
+impl Surface {
+    pub const ALL: [Surface; 3] = [Surface::Taskbar, Surface::Launcher, Surface::Buttons];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Surface::Taskbar => "Barra de tareas / Dock",
+            Surface::Launcher => "Menú de aplicaciones",
+            Surface::Buttons => "Botones y cápsulas",
+        }
+    }
+
+    pub fn default_type_id(&self) -> &'static str {
+        match self {
+            Surface::Taskbar => "liquid",
+            Surface::Launcher => "frosted",
+            Surface::Buttons => "liquid",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassMaterial {
+    Thin,
+    Chrome,
+    Regular,
+}
+
+/// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShellConfig {
+    pub enabled: bool,
+    pub dark: bool,
+    pub intensity: f32,
+    pub custom_wallpaper: Option<String>,
+    pub types: Vec<LgType>,
+    pub surfaces: HashMap<Surface, String>,
+    pub pinned_apps: Vec<String>,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        let mut surfaces = HashMap::new();
+        for s in Surface::ALL {
+            surfaces.insert(s, s.default_type_id().to_string());
+        }
+        Self {
+            enabled: true,
+            dark: true,
+            intensity: 1.0,
+            custom_wallpaper: None,
+            types: LgType::defaults(),
+            surfaces,
+            pinned_apps: Vec::new(),
+        }
+    }
+}
+
+impl ShellConfig {
+    pub fn config_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("miau-shell")
+            .join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        let mut cfg = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ShellConfig>(&s).ok())
+            .unwrap_or_default();
+
+        // Ensure all built-in types and surfaces exist
+        for d in LgType::defaults() {
+            if !cfg.types.iter().any(|t| t.id == d.id) {
+                cfg.types.push(d);
+            }
+        }
+        for s in Surface::ALL {
+            cfg.surfaces
+                .entry(s)
+                .or_insert_with(|| s.default_type_id().to_string());
+        }
+        cfg
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn type_of(&self, id: &str) -> Option<&LgType> {
+        self.types.iter().find(|t| t.id == id)
+    }
+
+    pub fn type_of_mut(&mut self, id: &str) -> Option<&mut LgType> {
+        self.types.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn id_for(&self, s: Surface) -> &str {
+        self.surfaces
+            .get(&s)
+            .map(|s| s.as_str())
+            .unwrap_or_else(|| s.default_type_id())
+    }
+
+    pub fn type_for(&self, s: Surface) -> Option<&LgType> {
+        if !self.enabled {
+            return None;
+        }
+        let id = self.id_for(s);
+        if id == CLASSIC_ID {
+            None
+        } else {
+            self.type_of(id)
+        }
+    }
+
+    pub fn duplicate_type(&mut self, from: &LgType) -> LgType {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut copy = from.clone();
+        copy.id = format!("t{:x}", ts);
+        copy.name = format!("{} (copia)", from.name);
+        self.types.push(copy.clone());
+        self.save();
+        copy
+    }
+
+    pub fn remove_type(&mut self, id: &str) {
+        if let Some(pos) = self.types.iter().position(|t| t.id == id && !t.is_builtin()) {
+            self.types.remove(pos);
+            for s in Surface::ALL {
+                if self.surfaces.get(&s).map(|v| v == id).unwrap_or(false) {
+                    self.surfaces.insert(s, s.default_type_id().to_string());
+                }
+            }
+            self.save();
+        }
+    }
+
+    pub fn reset_type(&mut self, id: &str) {
+        if let Some(def) = LgType::defaults().into_iter().find(|d| d.id == id) {
+            if let Some(slot) = self.types.iter_mut().find(|t| t.id == id) {
+                *slot = def;
+                self.save();
+            }
+        }
+    }
+
+    /// Veil tint RGBA (`0.0..=1.0`) matching `Glass.veil(material)`.
+    pub fn veil_rgba(&self, material: GlassMaterial) -> [f32; 4] {
+        let k = self.intensity;
+        match material {
+            GlassMaterial::Thin => {
+                if self.dark {
+                    [0.0, 0.0, 0.0, (0.24 * k).clamp(0.0, 1.0)]
+                } else {
+                    [1.0, 1.0, 1.0, (0.16 * k).clamp(0.0, 1.0)]
+                }
+            }
+            GlassMaterial::Chrome => {
+                if self.dark {
+                    [0.0, 0.0, 0.0, (0.30 * k).clamp(0.0, 1.0)]
+                } else {
+                    [1.0, 1.0, 1.0, (0.24 * k).clamp(0.0, 1.0)]
+                }
+            }
+            GlassMaterial::Regular => {
+                if self.dark {
+                    [28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 0.68]
+                } else {
+                    [246.0 / 255.0, 246.0 / 255.0, 248.0 / 255.0, 0.62]
+                }
+            }
+        }
+    }
+}
+
+/// Precomputed per-pixel optical displacement & specular map for a rounded panel.
+/// Exact port of `DispMap.build` in MiauLauncher's `LiquidGlass.kt`, stored in full f32 precision.
+pub struct DispMap {
+    /// `(dx, dy, spec, aa_alpha)` per pixel.
+    pub cells: Vec<[f32; 4]>,
+}
+
+impl DispMap {
+    pub fn cache_key(w: u32, h: u32, radius: f32, t: &LgType) -> String {
+        format!(
+            "{w}|{h}|{}|{:.2}|{:.3}|{:.3}|{:.2}|{:.3}",
+            radius.round() as i32,
+            t.bevel,
+            t.profile,
+            t.thickness,
+            t.rim,
+            t.ior
+        )
+    }
+
+    pub fn build(w: u32, h: u32, radius: f32, t: &LgType) -> Self {
+        let w = w.max(2);
+        let h = h.max(2);
+        let min_dim = (w.min(h) as f32) * 0.5;
+        let bevel = t.bevel.min(min_dim).max(1.0);
+        let rim_w = t.rim.max(0.15);
+        let r = if radius < 0.0 {
+            (h as f32) * 0.5
+        } else {
+            radius.clamp(0.0, min_dim)
+        };
+        let hx = w as f32 * 0.5;
+        let hy = h as f32 * 0.5;
+        let ix = hx - r;
+        let iy = hy - r;
+
+        // 1D bevel height profile LUT -> Snell's law refraction
+        let n = t.profile.max(1.05);
+        let eta = 1.0 / t.ior.max(1.0);
+        let height = |u: f32| -> f32 {
+            let c = (1.0 - u).clamp(0.0, 1.0);
+            (1.0 - c.powf(n)).max(0.0).powf(1.0 / n)
+        };
+        let mut lut = [0.0f32; 257];
+        let du = 1.0 / 256.0;
+        for i in 0..=256 {
+            let u = i as f32 * du;
+            let slope = ((height((u + du).min(1.0)) - height((u - du).max(0.0))) / (2.0 * du))
+                * t.thickness
+                * 0.5;
+            let nl = (slope * slope + 1.0).sqrt();
+            let nx = slope / nl;
+            let nz = 1.0 / nl;
+            let cos_i = nz;
+            let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+            if k < 0.0 {
+                lut[i] = 0.0;
+                continue;
+            }
+            let coef = eta * cos_i - k.sqrt();
+            let rx = coef * nx;
+            let rz = -eta + coef * nz;
+            lut[i] = (rx.abs() / (-rz).max(0.08)).min(DISP_RANGE);
+        }
+
+        // Upper-left light source matching MiauLauncher
+        let lx = -0.7071f32;
+        let ly = -0.7071f32;
+        let reach = bevel + rim_w * 4.0 + 2.0;
+
+        let mut cells = vec![[0.0f32, 0.0, 0.0, 1.0]; (w * h) as usize];
+
+        for y in 0..h {
+            let py = y as f32 + 0.5 - hy;
+            let qy = py.abs() - iy;
+            let row_off = (y * w) as usize;
+            let in_middle = qy < -reach;
+            let x_ranges = if in_middle {
+                let edge = (reach as u32 + 2).min(w);
+                [(0, edge), (w.saturating_sub(edge), w)]
+            } else {
+                [(0, w), (w, w)]
+            };
+
+            for &(x_start, x_end) in &x_ranges {
+                for x in x_start..x_end {
+                    let pxl = x as f32 + 0.5 - hx;
+                    let qx = pxl.abs() - ix;
+                    let ox = qx.max(0.0);
+                    let oy = qy.max(0.0);
+                    let out_len = (ox * ox + oy * oy).sqrt();
+                    let sd = out_len + qx.max(qy).min(0.0) - r;
+
+                    let aa = (0.5 - sd).clamp(0.0, 1.0);
+                    if aa <= 0.001 {
+                        cells[row_off + x as usize] = [0.0, 0.0, 0.0, 0.0];
+                        continue;
+                    }
+                    if -sd > reach {
+                        continue;
+                    }
+
+                    let (mut nxo, mut nyo) = if qx > 0.0 && qy > 0.0 {
+                        (qx / out_len, qy / out_len)
+                    } else if qx > qy {
+                        (1.0, 0.0)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    if pxl < 0.0 {
+                        nxo = -nxo;
+                    }
+                    if py < 0.0 {
+                        nyo = -nyo;
+                    }
+
+                    let depth = (-sd).max(0.0);
+                    let u = (depth / bevel).clamp(0.0, 1.0);
+                    let m = lut[(u * 256.0) as usize];
+                    let dx = -nxo * m;
+                    let dy = -nyo * m;
+
+                    let dir = (nxo * lx + nyo * ly).abs();
+                    let line = (-depth / rim_w).exp();
+                    let glow = (1.0 - u) * (1.0 - u) * 0.22;
+                    let spec = (line * (0.3 + 0.7 * dir * dir) + glow * dir).clamp(0.0, 1.0);
+                    cells[row_off + x as usize] = [dx, dy, spec, aa];
+                }
+            }
+        }
+
+        Self { cells }
+    }
+}
+
+/// Simple LRU-ish cache of precomputed displacement maps.
+#[derive(Default)]
+pub struct DispMapCache {
+    maps: HashMap<String, DispMap>,
+}
+
+impl DispMapCache {
+    pub fn get_or_build(&mut self, w: u32, h: u32, radius: f32, t: &LgType) -> &DispMap {
+        let r = if radius < 0.0 {
+            (h as f32) * 0.5
+        } else {
+            radius.clamp(0.0, (w.min(h) as f32) * 0.5)
+        };
+        let key = DispMap::cache_key(w, h, r, t);
+        if self.maps.len() > 24 && !self.maps.contains_key(&key) {
+            self.maps.clear();
+        }
+        self.maps
+            .entry(key)
+            .or_insert_with(|| DispMap::build(w, h, r, t))
+    }
+
+    pub fn clear(&mut self) {
+        self.maps.clear();
+    }
+}
+
+#[inline(always)]
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline(always)]
+fn sample_frosted(
+    backdrop: &BackdropPyramid,
+    sx: f32,
+    sy: f32,
+    soft_sx: f32,
+    soft_sy: f32,
+    blur_sx: f32,
+    blur_sy: f32,
+    f: f32,
+) -> [f32; 3] {
+    if f <= 0.001 {
+        backdrop.sharp.sample_rgb(sx, sy)
+    } else if f < 0.5 {
+        let a = backdrop.sharp.sample_rgb(sx, sy);
+        let b = backdrop.soft.sample_rgb(sx * soft_sx, sy * soft_sy);
+        mix3(a, b, f * 2.0)
+    } else if f >= 0.999 {
+        backdrop.blur.sample_rgb(sx * blur_sx, sy * blur_sy)
+    } else {
+        let a = backdrop.soft.sample_rgb(sx * soft_sx, sy * soft_sy);
+        let b = backdrop.blur.sample_rgb(sx * blur_sx, sy * blur_sy);
+        mix3(a, b, f * 2.0 - 1.0)
+    }
+}
+
+/// Renders a rounded panel of size `(w, h)` positioned at `(panel_x, panel_y)` over `backdrop`.
+/// Implements the exact `liquid_glass.agsl` fragment shader!
+/// Output buffer is RGBA8 straight-alpha (compatible with `gdk::MemoryFormat::R8g8b8a8`).
+pub fn render_liquid_panel(
+    backdrop: &BackdropPyramid,
+    panel_x: f32,
+    panel_y: f32,
+    w: u32,
+    h: u32,
+    radius: f32,
+    lg_type: Option<&LgType>,
+    veil_rgba: [f32; 4],
+    cache: &mut DispMapCache,
+) -> ImageBuf {
+    let w = w.max(2);
+    let h = h.max(2);
+    let mut out = ImageBuf::new(w, h);
+
+    let soft_sx = backdrop.soft.w as f32 / backdrop.sharp.w as f32;
+    let soft_sy = backdrop.soft.h as f32 / backdrop.sharp.h as f32;
+    let blur_sx = backdrop.blur.w as f32 / backdrop.sharp.w as f32;
+    let blur_sy = backdrop.blur.h as f32 / backdrop.sharp.h as f32;
+
+    if let Some(t) = lg_type {
+        let map = cache.get_or_build(w, h, radius, t);
+        let u_disp = t.refraction / 2.5;
+        let u_chroma = t.chroma;
+        let u_frost = t.frost;
+        let u_rim_clear = t.rim_clear;
+        let u_specular = t.specular;
+        let u_shade = t.shade;
+        let u_saturation = t.saturation;
+        let u_tint_rgb = [veil_rgba[0], veil_rgba[1], veil_rgba[2]];
+        let u_tint_a = (veil_rgba[3] * t.tint).clamp(0.0, 1.0);
+
+        for y in 0..h {
+            let sy = panel_y + y as f32;
+            let row = (y * w) as usize;
+            for x in 0..w {
+                let cell = map.cells[row + x as usize];
+                let aa = cell[3];
+                if aa <= 0.001 {
+                    continue;
+                }
+                let sx = panel_x + x as f32;
+                let dx = cell[0];
+                let dy = cell[1];
+                let spec_map = cell[2];
+
+                let e = ((dx * dx + dy * dy).sqrt() * 1.2).clamp(0.0, 1.0);
+
+                let mut col = if e < 0.03 {
+                    sample_frosted(backdrop, sx, sy, soft_sx, soft_sy, blur_sx, blur_sy, u_frost)
+                } else {
+                    let off_x = dx * u_disp;
+                    let off_y = dy * u_disp;
+                    let cr = backdrop
+                        .sharp
+                        .sample_rgb(sx + off_x * (1.0 + u_chroma), sy + off_y * (1.0 + u_chroma))[0];
+                    let cg = backdrop.sharp.sample_rgb(sx + off_x, sy + off_y)[1];
+                    let cb = backdrop
+                        .sharp
+                        .sample_rgb(sx + off_x * (1.0 - u_chroma), sy + off_y * (1.0 - u_chroma))[2];
+                    let lens = [cr, cg, cb];
+                    let f = u_frost * (1.0 - e * u_rim_clear);
+                    if f < 0.01 {
+                        lens
+                    } else {
+                        let fr = sample_frosted(
+                            backdrop,
+                            sx + off_x,
+                            sy + off_y,
+                            soft_sx,
+                            soft_sy,
+                            blur_sx,
+                            blur_sy,
+                            f,
+                        );
+                        mix3(lens, fr, (f * 1.5).clamp(0.0, 1.0))
+                    }
+                };
+
+                // Saturation
+                let luma = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
+                col = [
+                    (luma + (col[0] - luma) * u_saturation).max(0.0),
+                    (luma + (col[1] - luma) * u_saturation).max(0.0),
+                    (luma + (col[2] - luma) * u_saturation).max(0.0),
+                ];
+
+                // Tint veil
+                col = mix3(col, u_tint_rgb, u_tint_a);
+
+                // Inner edge shade (negative shade brightens the edge)
+                let shade_mul = 1.0 - u_shade * e * 0.45;
+                col = [
+                    (col[0] * shade_mul).max(0.0),
+                    (col[1] * shade_mul).max(0.0),
+                    (col[2] * shade_mul).max(0.0),
+                ];
+
+                // Screen-blended specular highlight
+                let spec = (spec_map * u_specular).clamp(0.0, 1.0);
+                col = [
+                    (col[0] + spec - col[0] * spec).clamp(0.0, 1.0),
+                    (col[1] + spec - col[1] * spec).clamp(0.0, 1.0),
+                    (col[2] + spec - col[2] * spec).clamp(0.0, 1.0),
+                ];
+
+                let idx = (row + x as usize) * 4;
+                out.data[idx] = (col[0] * 255.0).round() as u8;
+                out.data[idx + 1] = (col[1] * 255.0).round() as u8;
+                out.data[idx + 2] = (col[2] * 255.0).round() as u8;
+                out.data[idx + 3] = (aa * 255.0).round() as u8;
+            }
+        }
+    } else {
+        // Classic glass fallback (GlassDrawable: blurred backdrop + veil + diagonal 1px border)
+        let r = if radius < 0.0 {
+            (h as f32) * 0.5
+        } else {
+            radius.clamp(0.0, (w.min(h) as f32) * 0.5)
+        };
+        let hx = w as f32 * 0.5;
+        let hy = h as f32 * 0.5;
+        let ix = hx - r;
+        let iy = hy - r;
+        let wf = w as f32;
+        let hf = h as f32;
+
+        for y in 0..h {
+            let py = y as f32 + 0.5 - hy;
+            let qy = py.abs() - iy;
+            let sy = panel_y + y as f32;
+            let row = (y * w) as usize;
+            for x in 0..w {
+                let pxl = x as f32 + 0.5 - hx;
+                let qx = pxl.abs() - ix;
+                let ox = qx.max(0.0);
+                let oy = qy.max(0.0);
+                let sd = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r;
+                let aa = (0.5 - sd).clamp(0.0, 1.0);
+                if aa <= 0.001 {
+                    continue;
+                }
+                let sx = panel_x + x as f32;
+                let bg = backdrop.blur.sample_rgb(sx * blur_sx, sy * blur_sy);
+                let mut col = mix3(bg, [veil_rgba[0], veil_rgba[1], veil_rgba[2]], veil_rgba[3]);
+
+                // 1px diagonal specular border (top-left bright -> bottom-right fades out)
+                if -sd <= 1.2 {
+                    let diag = ((x as f32 / wf) + (y as f32 / hf)) * 0.5;
+                    let border_a = (0.35 * (1.0 - diag).max(0.0)).clamp(0.0, 1.0);
+                    col = mix3(col, [1.0, 1.0, 1.0], border_a);
+                }
+
+                let idx = (row + x as usize) * 4;
+                out.data[idx] = (col[0] * 255.0).round() as u8;
+                out.data[idx + 1] = (col[1] * 255.0).round() as u8;
+                out.data[idx + 2] = (col[2] * 255.0).round() as u8;
+                out.data[idx + 3] = (aa * 255.0).round() as u8;
+            }
+        }
+    }
+
+    out
+}
+
+/// Composite `fg` (with alpha) onto `dst` at `(dst_x, dst_y)`.
+pub fn blit_over(dst: &mut ImageBuf, fg: &ImageBuf, dst_x: i32, dst_y: i32) {
+    for y in 0..fg.h as i32 {
+        let ty = dst_y + y;
+        if ty < 0 || ty >= dst.h as i32 {
+            continue;
+        }
+        for x in 0..fg.w as i32 {
+            let tx = dst_x + x;
+            if tx < 0 || tx >= dst.w as i32 {
+                continue;
+            }
+            let si = ((y as u32 * fg.w + x as u32) * 4) as usize;
+            let a = fg.data[si + 3] as f32 / 255.0;
+            if a <= 0.001 {
+                continue;
+            }
+            let di = ((ty as u32 * dst.w + tx as u32) * 4) as usize;
+            let inv = 1.0 - a;
+            dst.data[di] = (fg.data[si] as f32 * a + dst.data[di] as f32 * inv).round() as u8;
+            dst.data[di + 1] =
+                (fg.data[si + 1] as f32 * a + dst.data[di + 1] as f32 * inv).round() as u8;
+            dst.data[di + 2] =
+                (fg.data[si + 2] as f32 * a + dst.data[di + 2] as f32 * inv).round() as u8;
+            dst.data[di + 3] = 255;
+        }
+    }
+}
