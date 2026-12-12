@@ -53,18 +53,35 @@ pub fn build_desktop(
 
     let overlay = gtk4::Overlay::new();
 
-    // 1. Fullscreen Wallpaper surface
+    // 1. Fullscreen Wallpaper surface (cached texture -> 0 MB cloned on redraw!)
     let wall_area = gtk4::DrawingArea::new();
     wall_area.set_hexpand(true);
     wall_area.set_vexpand(true);
     {
         let st_c = state.clone();
+        let wall_tex_cache: Rc<RefCell<Option<(u64, gtk4::gdk::MemoryTexture)>>> =
+            Rc::new(RefCell::new(None));
         wall_area.set_draw_func(move |_area, cr, width, height| {
             if width < 4 || height < 4 {
                 return;
             }
-            let sharp = st_c.borrow().backdrop.sharp.clone();
-            let tex = image_buf_to_texture(&sharp);
+            let ver = st_c.borrow().visual_version;
+            let tex = {
+                let mut cache = wall_tex_cache.borrow_mut();
+                if let Some((k, t)) = cache.as_ref() {
+                    if *k == ver {
+                        t.clone()
+                    } else {
+                        let t = image_buf_to_texture(&st_c.borrow().backdrop.sharp);
+                        *cache = Some((ver, t.clone()));
+                        t
+                    }
+                } else {
+                    let t = image_buf_to_texture(&st_c.borrow().backdrop.sharp);
+                    *cache = Some((ver, t.clone()));
+                    t
+                }
+            };
             let snap = gtk4::Snapshot::new();
             snap.append_texture(
                 &tex,
@@ -288,29 +305,64 @@ fn build_single_desktop_widget(
         } else {
             24.0
         };
+        let wtex_cache: Rc<RefCell<Option<((u64, i32, i32), gtk4::gdk::MemoryTexture)>>> =
+            Rc::new(RefCell::new(None));
         glass.set_draw_func(move |_area, cr, width, height| {
             if width < 4 || height < 4 {
                 return;
             }
             let (px, py) = *pos_d.borrow();
-            let mut st = st_d.borrow_mut();
-            let lg_type = st.config.type_for(Surface::Widgets).cloned();
-            let veil = st.config.veil_rgba(GlassMaterial::Thin);
-            let backdrop = st.backdrop.clone();
-            let rendered = render_liquid_panel(
-                &backdrop,
-                px as f32,
-                py as f32,
-                width as u32,
-                height as u32,
-                radius,
-                lg_type.as_ref(),
-                veil,
-                &mut st.disp_cache,
-            );
-            drop(st);
+            let ver = st_d.borrow().visual_version;
+            let key = (ver, px.round() as i32, py.round() as i32);
+            let tex = {
+                let mut cache = wtex_cache.borrow_mut();
+                if let Some((k, t)) = cache.as_ref() {
+                    if *k == key {
+                        t.clone()
+                    } else {
+                        let mut st = st_d.borrow_mut();
+                        let lg_type = st.config.type_for(Surface::Widgets).cloned();
+                        let veil = st.config.veil_rgba(GlassMaterial::Thin);
+                        let backdrop = st.backdrop.clone();
+                        let rendered = render_liquid_panel(
+                            &backdrop,
+                            px as f32,
+                            py as f32,
+                            width as u32,
+                            height as u32,
+                            radius,
+                            lg_type.as_ref(),
+                            veil,
+                            &mut st.disp_cache,
+                        );
+                        drop(st);
+                        let t = image_buf_to_texture(&rendered);
+                        *cache = Some((key, t.clone()));
+                        t
+                    }
+                } else {
+                    let mut st = st_d.borrow_mut();
+                    let lg_type = st.config.type_for(Surface::Widgets).cloned();
+                    let veil = st.config.veil_rgba(GlassMaterial::Thin);
+                    let backdrop = st.backdrop.clone();
+                    let rendered = render_liquid_panel(
+                        &backdrop,
+                        px as f32,
+                        py as f32,
+                        width as u32,
+                        height as u32,
+                        radius,
+                        lg_type.as_ref(),
+                        veil,
+                        &mut st.disp_cache,
+                    );
+                    drop(st);
+                    let t = image_buf_to_texture(&rendered);
+                    *cache = Some((key, t.clone()));
+                    t
+                }
+            };
 
-            let tex = image_buf_to_texture(&rendered);
             let snap = gtk4::Snapshot::new();
             snap.append_texture(
                 &tex,
@@ -641,7 +693,7 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
         .build();
 
     win.connect_close_request(|w| {
-        w.set_visible(false);
+        w.destroy();
         glib::Propagation::Stop
     });
 

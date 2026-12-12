@@ -12,7 +12,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -53,50 +53,38 @@ pub fn build_taskbar(
 
     let overlay = gtk4::Overlay::new();
 
-    // Liquid Glass background surface
+    // Cached Liquid Glass background texture (0 CPU / 0 RAM allocations on hover or scroll!)
     let glass_bg = gtk4::DrawingArea::new();
     glass_bg.set_hexpand(true);
     glass_bg.set_vexpand(true);
 
+    let dock_tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
+        Rc::new(RefCell::new(None));
     let state_draw = state.clone();
     glass_bg.set_draw_func(move |_area, cr, width, height| {
         if width < 4 || height < 4 {
             return;
         }
-        let mut st = state_draw.borrow_mut();
-        let w = width as u32;
-        let h = height as u32;
-        let margin_b = st.config.dock_margin_bottom as f32;
-        let panel_x = ((st.screen_w as f32) - (w as f32)) * 0.5;
-        let panel_y = (st.screen_h as f32) - (h as f32) - margin_b;
-        let radius = if st.config.dock_width >= (st.screen_w as i32 - 8)
-            && st.config.dock_margin_bottom == 0
-        {
-            0.0
-        } else {
-            -1.0
-        };
-        let lg_type = st.config.type_for(Surface::Taskbar).cloned();
-        let veil = st.config.veil_rgba(GlassMaterial::Thin);
-        let backdrop = st.active_glass_backdrop();
-        let int_a = st.glass_interior_alpha();
-        st.live_worker
-            .update_dock_band((h + st.config.dock_margin_bottom.max(0) as u32 + 8).max(40));
-        let rendered = render_liquid_panel_alpha(
-            &backdrop,
-            panel_x,
-            panel_y,
-            w,
-            h,
-            radius,
-            lg_type.as_ref(),
-            veil,
-            int_a,
-            &mut st.disp_cache,
-        );
-        drop(st);
+        let vis_ver = state_draw.borrow().visual_version;
+        let cache_key = (vis_ver, width, height);
 
-        let texture = image_buf_to_texture(&rendered);
+        let texture = {
+            let mut cache = dock_tex_cache.borrow_mut();
+            if let Some((k, t)) = cache.as_ref() {
+                if *k == cache_key {
+                    t.clone()
+                } else {
+                    let t = render_dock_tex(&state_draw, width, height);
+                    *cache = Some((cache_key, t.clone()));
+                    t
+                }
+            } else {
+                let t = render_dock_tex(&state_draw, width, height);
+                *cache = Some((cache_key, t.clone()));
+                t
+            }
+        };
+
         let snapshot = gtk4::Snapshot::new();
         snapshot.append_texture(
             &texture,
@@ -214,10 +202,12 @@ pub fn build_taskbar(
         bar.add_controller(panel_rc);
     }
 
-    // 1. App Launcher button
+    // 1. App Launcher (Home) circular end-cap button nested cleanly inside Liquid Glass pill
     let apps_btn = gtk4::Button::new();
     apps_btn.add_css_class("dock-btn");
-    apps_btn.set_tooltip_text(Some("Abrir aplicaciones"));
+    apps_btn.add_css_class("dock-cap-btn");
+    apps_btn.set_valign(gtk4::Align::Center);
+    apps_btn.set_tooltip_text(Some("Abrir aplicaciones (Tecla Windows / Meta)"));
     {
         let cb = on_toggle_launcher.clone();
         let menu_h = ctx_menu.clone();
@@ -410,9 +400,11 @@ pub fn build_taskbar(
         glib::ControlFlow::Continue
     });
 
-    // 5. Settings button
+    // 5. Settings circular end-cap button nested cleanly inside Liquid Glass pill
     let settings_btn = gtk4::Button::new();
     settings_btn.add_css_class("dock-btn");
+    settings_btn.add_css_class("dock-cap-btn");
+    settings_btn.set_valign(gtk4::Align::Center);
     settings_btn.set_tooltip_text(Some("Configuración de Cristal Líquido y Barra"));
     {
         let cb = on_open_settings.clone();
@@ -450,12 +442,17 @@ pub fn build_taskbar(
                 )
             };
 
-            bar_l.set_margin_top(pad);
-            bar_l.set_margin_bottom(pad);
-            bar_l.set_margin_start((pad + 6).max(8));
-            bar_l.set_margin_end((pad + 6).max(8));
+            // Concentric end-cap padding so circular Home (left) and Settings (right) buttons
+            // sit 100% INSIDE the curved semicircular ends of the Liquid Glass capsule!
+            bar_l.set_margin_top(pad.max(4));
+            bar_l.set_margin_bottom(pad.max(4));
+            bar_l.set_margin_start((pad + 10).max(14));
+            bar_l.set_margin_end((pad + 10).max(14));
 
-            let sys_icon_sz = (icon_sz - 4).clamp(16, 40);
+            let sys_icon_sz = (icon_sz - 6).clamp(16, 36);
+            let cap_sz = (sys_icon_sz + 14).max(30);
+            apps_btn_l.set_size_request(cap_sz, cap_sz);
+            settings_btn_l.set_size_request(cap_sz, cap_sz);
             apps_btn_l.set_child(Some(&make_first_available_icon(
                 &[
                     "start-here-kde-plasma",
@@ -1056,6 +1053,42 @@ pub fn build_taskbar(
     }
 
     win
+}
+
+fn render_dock_tex(state: &SharedState, width: i32, height: i32) -> gdk::MemoryTexture {
+    let mut st = state.borrow_mut();
+    let w = width as u32;
+    let h = height as u32;
+    let margin_b = st.config.dock_margin_bottom as f32;
+    let panel_x = ((st.screen_w as f32) - (w as f32)) * 0.5;
+    let panel_y = (st.screen_h as f32) - (h as f32) - margin_b;
+    let radius = if st.config.dock_width >= (st.screen_w as i32 - 8)
+        && st.config.dock_margin_bottom == 0
+    {
+        0.0
+    } else {
+        -1.0
+    };
+    let lg_type = st.config.type_for(Surface::Taskbar).cloned();
+    let veil = st.config.veil_rgba(GlassMaterial::Thin);
+    let backdrop = st.active_glass_backdrop();
+    let int_a = st.glass_interior_alpha();
+    st.live_worker
+        .update_dock_band((h + st.config.dock_margin_bottom.max(0) as u32 + 8).max(40));
+    let rendered = render_liquid_panel_alpha(
+        &backdrop,
+        panel_x,
+        panel_y,
+        w,
+        h,
+        radius,
+        lg_type.as_ref(),
+        veil,
+        int_a,
+        &mut st.disp_cache,
+    );
+    drop(st);
+    image_buf_to_texture(&rendered)
 }
 
 fn compute_dock_icon_center(

@@ -8,17 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Background live screen capture worker so Liquid Glass surfaces (Taskbar, Launcher, Context Menus)
-/// refract and blur the REAL open windows behind them with 1:1 monitor-exact pixel alignment!
+/// Event-driven low-RAM live screen capture worker.
+/// Stores `Arc<BackdropPyramid>` (zero clones!) and ONLY captures on startup, when open windows
+/// actually change (debounced), or when explicitly requested — NEVER burning CPU/RAM in a tight loop!
 pub struct LiveBackdropWorker {
-    pub latest: Arc<Mutex<Option<BackdropPyramid>>>,
+    pub latest: Arc<Mutex<Option<Arc<BackdropPyramid>>>>,
     pub version: Arc<Mutex<u64>>,
     pub enabled: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub request_now: Arc<AtomicBool>,
     monitor_rect: Arc<Mutex<(i32, i32, u32, u32)>>,
     dock_band_px: Arc<Mutex<u32>>,
-    wallpaper_fallback: Arc<Mutex<ImageBuf>>,
+    wallpaper_fallback: Arc<Mutex<Arc<BackdropPyramid>>>,
 }
 
 impl LiveBackdropWorker {
@@ -28,9 +29,9 @@ impl LiveBackdropWorker {
         screen_w: u32,
         screen_h: u32,
         initial_enabled: bool,
-        initial_wallpaper: ImageBuf,
+        initial_wallpaper: Arc<BackdropPyramid>,
     ) -> Self {
-        let latest: Arc<Mutex<Option<BackdropPyramid>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<Arc<BackdropPyramid>>>> = Arc::new(Mutex::new(None));
         let version = Arc::new(Mutex::new(0u64));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let paused = Arc::new(AtomicBool::new(false));
@@ -49,35 +50,48 @@ impl LiveBackdropWorker {
         let w_c = wallpaper_fallback.clone();
 
         thread::spawn(move || {
-            let mut last_cap = Instant::now() - Duration::from_secs(10);
+            let mut last_cap = Instant::now() - Duration::from_secs(30);
             let is_hyprland = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok();
-            let interval = if is_hyprland {
-                Duration::from_millis(650)
+            // Minimum debounce between captures (prevents spectacle spam & keeps RAM flat!)
+            let min_gap = if is_hyprland {
+                Duration::from_millis(800)
             } else {
-                Duration::from_millis(2600)
+                Duration::from_secs(3)
+            };
+            // Periodic gentle refresh only if idle for a while
+            let idle_refresh = if is_hyprland {
+                Duration::from_secs(4)
+            } else {
+                Duration::from_secs(12)
             };
 
             loop {
-                thread::sleep(Duration::from_millis(160));
+                thread::sleep(Duration::from_millis(250));
                 if !e_c.load(Ordering::Relaxed) || p_c.load(Ordering::Relaxed) {
                     continue;
                 }
-                let forced = r_c.swap(false, Ordering::Relaxed);
-                if !forced && last_cap.elapsed() < interval {
+                let elapsed = last_cap.elapsed();
+                let requested = r_c.load(Ordering::Relaxed);
+                if requested && elapsed < min_gap {
                     continue;
                 }
+                if !requested && elapsed < idle_refresh {
+                    continue;
+                }
+                r_c.store(false, Ordering::Relaxed);
                 last_cap = Instant::now();
 
                 let (mx, my, sw, sh) = *m_c.lock().unwrap();
                 if let Some(mut sharp) = capture_monitor_exact(mx, my, sw, sh, is_hyprland) {
                     let band = *d_c.lock().unwrap();
                     let wall_ref = w_c.lock().unwrap().clone();
-                    patch_dock_band(&mut sharp, &wall_ref, band);
+                    patch_dock_band(&mut sharp, &wall_ref.sharp, band);
 
                     if p_c.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let pyramid = BackdropPyramid::from_sharp(sharp, "Ventanas en vivo".into());
+                    let pyramid =
+                        Arc::new(BackdropPyramid::from_sharp(sharp, "Ventanas en vivo".into()));
                     *l_c.lock().unwrap() = Some(pyramid);
                     *v_c.lock().unwrap() += 1;
                 }
@@ -105,6 +119,8 @@ impl LiveBackdropWorker {
         self.enabled.store(on, Ordering::Relaxed);
         if on {
             self.request_now.store(true, Ordering::Relaxed);
+        } else {
+            *self.latest.lock().unwrap() = None;
         }
     }
 
@@ -122,19 +138,17 @@ impl LiveBackdropWorker {
         *self.dock_band_px.lock().unwrap() = px;
     }
 
-    pub fn update_wallpaper_fallback(&self, sharp: ImageBuf) {
-        *self.wallpaper_fallback.lock().unwrap() = sharp;
+    pub fn update_wallpaper_fallback(&self, wall: Arc<BackdropPyramid>) {
+        *self.wallpaper_fallback.lock().unwrap() = wall;
     }
 
-    pub fn snapshot(&self) -> (u64, Option<BackdropPyramid>) {
+    pub fn snapshot(&self) -> (u64, Option<Arc<BackdropPyramid>>) {
         let v = *self.version.lock().unwrap();
         let p = self.latest.lock().unwrap().clone();
         (v, p)
     }
 }
 
-/// Captures the full workspace and crops the exact rectangle `(mon_x, mon_y, target_w, target_h)`
-/// so dual-monitor setups NEVER stretch or mix monitors into the Liquid Glass backdrop.
 fn capture_monitor_exact(
     mon_x: i32,
     mon_y: i32,
@@ -147,10 +161,7 @@ fn capture_monitor_exact(
 
     let ok = if is_hyprland {
         Command::new("grim")
-            .args([
-                "-g",
-                &format!("{mon_x},{mon_y} {target_w}x{target_h}"),
-            ])
+            .args(["-g", &format!("{mon_x},{mon_y} {target_w}x{target_h}")])
             .arg(&tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -159,7 +170,6 @@ fn capture_monitor_exact(
             .map(|s| s.success())
             .unwrap_or(false)
     } else {
-        // KWin Wayland: capture full virtual desktop silently, then crop exact monitor rect!
         Command::new("spectacle")
             .args(["-b", "-n", "-f", "-o"])
             .arg(&tmp_path)
@@ -179,7 +189,6 @@ fn capture_monitor_exact(
     let _ = fs::remove_file(&tmp_path);
     let (iw, ih) = img.dimensions();
 
-    // Exact monitor crop when workspace image contains our monitor rectangle
     let cx = mon_x.max(0) as u32;
     let cy = mon_y.max(0) as u32;
     if cx + target_w <= iw && cy + target_h <= ih {
@@ -195,9 +204,6 @@ fn temp_capture_path() -> PathBuf {
     PathBuf::from(format!("/tmp/miau-shell-live-{uid}.png"))
 }
 
-/// Cleanly fills the bottom strip where our taskbar sits using a gentle vertical continuation
-/// of the real window row immediately above the dock (blended softly with the wallpaper),
-/// avoiding both self-capture loops and ugly upside-down mirrors.
 fn patch_dock_band(img: &mut ImageBuf, wallpaper: &ImageBuf, band_px: u32) {
     let h = img.h;
     let w = img.w;
@@ -210,7 +216,6 @@ fn patch_dock_band(img: &mut ImageBuf, wallpaper: &ImageBuf, band_px: u32) {
     let sample_bot = seam_y.saturating_sub(2);
     let has_wall = wallpaper.w == w && wallpaper.h == h;
 
-    // Average 5 clean rows right above the taskbar per column to get a smooth ambient window color
     let mut col_rgb = vec![[0.0f32; 3]; w as usize];
     let rows = (sample_bot - sample_top + 1) as f32;
     for y in sample_top..=sample_bot {

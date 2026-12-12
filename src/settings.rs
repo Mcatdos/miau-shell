@@ -144,9 +144,9 @@ pub fn build_settings_window(
         .build();
     win.add_css_class("settings-window");
 
-    // Hide instead of destroy so reopening is instant
+    // Destroy on close to release all preview bitmaps and GTK widgets back to the OS!
     win.connect_close_request(|w| {
-        w.set_visible(false);
+        w.destroy();
         gtk4::glib::Propagation::Stop
     });
 

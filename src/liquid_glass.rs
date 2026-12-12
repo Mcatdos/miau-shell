@@ -554,11 +554,21 @@ impl ShellConfig {
     }
 }
 
+/// Compact precomputed optical cell: 6 bytes instead of 16 bytes (saves ~63% RAM!).
+/// `dx_q`, `dy_q`: fixed-point displacement scaled by `2048` (range ±16, precision 0.0005).
+/// `spec_q`, `aa_q`: `0..=255`.
+#[derive(Clone, Copy)]
+pub struct DispCell {
+    pub dx_q: i16,
+    pub dy_q: i16,
+    pub spec_q: u8,
+    pub aa_q: u8,
+}
+
 /// Precomputed per-pixel optical displacement & specular map for a rounded panel.
-/// Exact port of `DispMap.build` in MiauLauncher's `LiquidGlass.kt`, stored in full f32 precision.
+/// Exact port of `DispMap.build` in MiauLauncher's `LiquidGlass.kt`.
 pub struct DispMap {
-    /// `(dx, dy, spec, aa_alpha)` per pixel.
-    pub cells: Vec<[f32; 4]>,
+    pub cells: Vec<DispCell>,
 }
 
 impl DispMap {
@@ -624,7 +634,15 @@ impl DispMap {
         let ly = -0.7071f32;
         let reach = bevel + rim_w * 4.0 + 2.0;
 
-        let mut cells = vec![[0.0f32, 0.0, 0.0, 1.0]; (w * h) as usize];
+        let mut cells = vec![
+            DispCell {
+                dx_q: 0,
+                dy_q: 0,
+                spec_q: 0,
+                aa_q: 255,
+            };
+            (w * h) as usize
+        ];
 
         for y in 0..h {
             let py = y as f32 + 0.5 - hy;
@@ -649,7 +667,12 @@ impl DispMap {
 
                     let aa = (0.5 - sd).clamp(0.0, 1.0);
                     if aa <= 0.001 {
-                        cells[row_off + x as usize] = [0.0, 0.0, 0.0, 0.0];
+                        cells[row_off + x as usize] = DispCell {
+                            dx_q: 0,
+                            dy_q: 0,
+                            spec_q: 0,
+                            aa_q: 0,
+                        };
                         continue;
                     }
                     if -sd > reach {
@@ -680,7 +703,12 @@ impl DispMap {
                     let line = (-depth / rim_w).exp();
                     let glow = (1.0 - u) * (1.0 - u) * 0.22;
                     let spec = (line * (0.3 + 0.7 * dir * dir) + glow * dir).clamp(0.0, 1.0);
-                    cells[row_off + x as usize] = [dx, dy, spec, aa];
+                    cells[row_off + x as usize] = DispCell {
+                        dx_q: (dx * 2048.0).round().clamp(-32767.0, 32767.0) as i16,
+                        dy_q: (dy * 2048.0).round().clamp(-32767.0, 32767.0) as i16,
+                        spec_q: (spec * 255.0).round() as u8,
+                        aa_q: (aa * 255.0).round() as u8,
+                    };
                 }
             }
         }
@@ -689,7 +717,7 @@ impl DispMap {
     }
 }
 
-/// Simple LRU-ish cache of precomputed displacement maps.
+/// Tightly bounded cache of precomputed displacement maps (max 6 entries -> < 5 MB RAM!).
 #[derive(Default)]
 pub struct DispMapCache {
     maps: HashMap<String, DispMap>,
@@ -703,7 +731,7 @@ impl DispMapCache {
             radius.clamp(0.0, (w.min(h) as f32) * 0.5)
         };
         let key = DispMap::cache_key(w, h, r, t);
-        if self.maps.len() > 24 && !self.maps.contains_key(&key) {
+        if self.maps.len() >= 6 && !self.maps.contains_key(&key) {
             self.maps.clear();
         }
         self.maps
@@ -770,9 +798,8 @@ pub fn render_liquid_panel(
     )
 }
 
-/// Same as `render_liquid_panel`, with configurable `interior_alpha` (`0.4..=1.0`) so floating
-/// glass panels can combine optical live-backdrop refraction with live compositor pass-through
-/// of moving windows underneath while keeping the bevel rim crisp and glossy.
+/// Same as `render_liquid_panel`, with configurable `interior_alpha` (`0.4..=1.0`) and
+/// optional `render_scale` (e.g. `1.0` full-res or `0.5` half-res for ultra-fast 60 FPS large panels!).
 #[allow(clippy::too_many_arguments)]
 pub fn render_liquid_panel_alpha(
     backdrop: &BackdropPyramid,
@@ -786,10 +813,41 @@ pub fn render_liquid_panel_alpha(
     interior_alpha: f32,
     cache: &mut DispMapCache,
 ) -> ImageBuf {
-    let w = w.max(2);
-    let h = h.max(2);
+    render_liquid_panel_scaled(
+        backdrop,
+        panel_x,
+        panel_y,
+        w,
+        h,
+        radius,
+        lg_type,
+        veil_rgba,
+        interior_alpha,
+        1.0,
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_liquid_panel_scaled(
+    backdrop: &BackdropPyramid,
+    panel_x: f32,
+    panel_y: f32,
+    w: u32,
+    h: u32,
+    radius: f32,
+    lg_type: Option<&LgType>,
+    veil_rgba: [f32; 4],
+    interior_alpha: f32,
+    scale: f32,
+    cache: &mut DispMapCache,
+) -> ImageBuf {
+    let sc = scale.clamp(0.25, 1.0);
+    let rw = ((w as f32 * sc).round() as u32).max(2);
+    let rh = ((h as f32 * sc).round() as u32).max(2);
+    let inv_sc = 1.0 / sc;
     let interior_a = interior_alpha.clamp(0.35, 1.0);
-    let mut out = ImageBuf::new(w, h);
+    let mut out = ImageBuf::new(rw, rh);
 
     let soft_sx = backdrop.soft.w as f32 / backdrop.sharp.w as f32;
     let soft_sy = backdrop.soft.h as f32 / backdrop.sharp.h as f32;
@@ -797,7 +855,11 @@ pub fn render_liquid_panel_alpha(
     let blur_sy = backdrop.blur.h as f32 / backdrop.sharp.h as f32;
 
     if let Some(t) = lg_type {
-        let map = cache.get_or_build(w, h, radius, t);
+        let mut scaled_t = t.clone();
+        scaled_t.bevel *= sc;
+        scaled_t.rim *= sc;
+        let scaled_r = if radius < 0.0 { -1.0 } else { radius * sc };
+        let map = cache.get_or_build(rw, rh, scaled_r, &scaled_t);
         let u_disp = t.refraction / 2.5;
         let u_chroma = t.chroma;
         let u_frost = t.frost;
@@ -808,19 +870,19 @@ pub fn render_liquid_panel_alpha(
         let u_tint_rgb = [veil_rgba[0], veil_rgba[1], veil_rgba[2]];
         let u_tint_a = (veil_rgba[3] * t.tint).clamp(0.0, 1.0);
 
-        for y in 0..h {
-            let sy = panel_y + y as f32;
-            let row = (y * w) as usize;
-            for x in 0..w {
+        for y in 0..rh {
+            let sy = panel_y + (y as f32 + 0.5) * inv_sc;
+            let row = (y * rw) as usize;
+            for x in 0..rw {
                 let cell = map.cells[row + x as usize];
-                let aa = cell[3];
-                if aa <= 0.001 {
+                if cell.aa_q == 0 {
                     continue;
                 }
-                let sx = panel_x + x as f32;
-                let dx = cell[0];
-                let dy = cell[1];
-                let spec_map = cell[2];
+                let aa = cell.aa_q as f32 * (1.0 / 255.0);
+                let sx = panel_x + (x as f32 + 0.5) * inv_sc;
+                let dx = cell.dx_q as f32 * (1.0 / 2048.0);
+                let dy = cell.dy_q as f32 * (1.0 / 2048.0);
+                let spec_map = cell.spec_q as f32 * (1.0 / 255.0);
 
                 let e = ((dx * dx + dy * dy).sqrt() * 1.2).clamp(0.0, 1.0);
 
@@ -894,23 +956,23 @@ pub fn render_liquid_panel_alpha(
     } else {
         // Classic glass fallback (GlassDrawable: blurred backdrop + veil + diagonal 1px border)
         let r = if radius < 0.0 {
-            (h as f32) * 0.5
+            (rh as f32) * 0.5
         } else {
-            radius.clamp(0.0, (w.min(h) as f32) * 0.5)
+            (radius * sc).clamp(0.0, (rw.min(rh) as f32) * 0.5)
         };
-        let hx = w as f32 * 0.5;
-        let hy = h as f32 * 0.5;
+        let hx = rw as f32 * 0.5;
+        let hy = rh as f32 * 0.5;
         let ix = hx - r;
         let iy = hy - r;
-        let wf = w as f32;
-        let hf = h as f32;
+        let wf = rw as f32;
+        let hf = rh as f32;
 
-        for y in 0..h {
+        for y in 0..rh {
             let py = y as f32 + 0.5 - hy;
             let qy = py.abs() - iy;
-            let sy = panel_y + y as f32;
-            let row = (y * w) as usize;
-            for x in 0..w {
+            let sy = panel_y + (y as f32 + 0.5) * inv_sc;
+            let row = (y * rw) as usize;
+            for x in 0..rw {
                 let pxl = x as f32 + 0.5 - hx;
                 let qx = pxl.abs() - ix;
                 let ox = qx.max(0.0);
@@ -920,11 +982,10 @@ pub fn render_liquid_panel_alpha(
                 if aa <= 0.001 {
                     continue;
                 }
-                let sx = panel_x + x as f32;
+                let sx = panel_x + (x as f32 + 0.5) * inv_sc;
                 let bg = backdrop.blur.sample_rgb(sx * blur_sx, sy * blur_sy);
                 let mut col = mix3(bg, [veil_rgba[0], veil_rgba[1], veil_rgba[2]], veil_rgba[3]);
 
-                // 1px diagonal specular border (top-left bright -> bottom-right fades out)
                 if -sd <= 1.2 {
                     let diag = ((x as f32 / wf) + (y as f32 / hf)) * 0.5;
                     let border_a = (0.35 * (1.0 - diag).max(0.0)).clamp(0.0, 1.0);

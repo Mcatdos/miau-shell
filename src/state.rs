@@ -10,15 +10,17 @@ use gtk4::gdk;
 use gtk4::glib;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type SharedState = Rc<RefCell<AppState>>;
 
 pub struct AppState {
     pub config: ShellConfig,
-    pub backdrop: BackdropPyramid,
-    pub live_backdrop: Option<BackdropPyramid>,
+    pub backdrop: Arc<BackdropPyramid>,
+    pub live_backdrop: Option<Arc<BackdropPyramid>>,
     pub live_worker: LiveBackdropWorker,
+    pub visual_version: u64,
     pub screen_w: u32,
     pub screen_h: u32,
     pub apps: Vec<DesktopApp>,
@@ -50,18 +52,18 @@ impl AppState {
             };
             config.save();
         }
-        let backdrop = BackdropPyramid::load_for_screen(
+        let backdrop = Arc::new(BackdropPyramid::load_for_screen(
             screen_w,
             screen_h,
             config.custom_wallpaper.as_deref(),
-        );
+        ));
         let live_worker = LiveBackdropWorker::start(
             mon_x,
             mon_y,
             screen_w,
             screen_h,
             config.live_backdrop_enabled,
-            backdrop.sharp.clone(),
+            backdrop.clone(),
         );
         let window_tracker = WindowTracker::start();
         let (_, open_windows) = window_tracker.snapshot();
@@ -71,6 +73,7 @@ impl AppState {
             backdrop,
             live_backdrop: None,
             live_worker,
+            visual_version: 1,
             screen_w,
             screen_h,
             apps,
@@ -88,37 +91,44 @@ impl AppState {
         }))
     }
 
-    /// Switches the active monitor geometry, reloads wallpaper & live capture crop rect.
-    pub fn set_monitor_geometry(&mut self, mon_x: i32, mon_y: i32, w: u32, h: u32, connector: Option<String>) {
+    pub fn set_monitor_geometry(
+        &mut self,
+        mon_x: i32,
+        mon_y: i32,
+        w: u32,
+        h: u32,
+        connector: Option<String>,
+    ) {
         self.screen_w = w.max(640);
         self.screen_h = h.max(480);
         self.config.monitor_connector = connector;
         self.config.save();
-        self.backdrop = BackdropPyramid::load_for_screen(
+        self.backdrop = Arc::new(BackdropPyramid::load_for_screen(
             self.screen_w,
             self.screen_h,
             self.config.custom_wallpaper.as_deref(),
-        );
+        ));
         self.live_backdrop = None;
+        self.visual_version += 1;
         self.live_worker
-            .update_wallpaper_fallback(self.backdrop.sharp.clone());
+            .update_wallpaper_fallback(self.backdrop.clone());
         self.live_worker
             .update_monitor_rect(mon_x, mon_y, self.screen_w, self.screen_h);
     }
 
     pub fn reload_wallpaper(&mut self) {
-        self.backdrop = BackdropPyramid::load_for_screen(
+        self.backdrop = Arc::new(BackdropPyramid::load_for_screen(
             self.screen_w,
             self.screen_h,
             self.config.custom_wallpaper.as_deref(),
-        );
+        ));
+        self.visual_version += 1;
         self.live_worker
-            .update_wallpaper_fallback(self.backdrop.sharp.clone());
+            .update_wallpaper_fallback(self.backdrop.clone());
     }
 
-    /// Returns the live screen capture backdrop (including open windows!) when enabled and ready,
-    /// otherwise falls back to the wallpaper backdrop.
-    pub fn active_glass_backdrop(&self) -> BackdropPyramid {
+    /// Returns an `Arc<BackdropPyramid>` (zero cloning!) of the live screen capture when enabled.
+    pub fn active_glass_backdrop(&self) -> Arc<BackdropPyramid> {
         if self.config.live_backdrop_enabled {
             if let Some(live) = &self.live_backdrop {
                 return live.clone();
@@ -305,6 +315,7 @@ impl AppState {
 }
 
 pub fn notify_visual_change(state: &SharedState) {
+    state.borrow_mut().visual_version += 1;
     let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_change.clone();
     for cb in callbacks {
         cb();

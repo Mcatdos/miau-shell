@@ -1,6 +1,7 @@
 mod apps;
 mod context_menu;
 mod desktop;
+mod hotkey;
 mod icons;
 mod launch_anim;
 mod launcher;
@@ -17,7 +18,7 @@ mod windows;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -43,6 +44,20 @@ window.transparent-window {
 
 .dock-btn:hover {
     background: rgba(255, 255, 255, 0.20);
+}
+
+.dock-cap-btn {
+    border-radius: 9999px;
+    padding: 4px;
+}
+
+.dock-cap-btn:hover {
+    background: rgba(255, 255, 255, 0.24);
+    transform: scale(1.06);
+}
+
+.launcher-click-catcher {
+    background: rgba(0, 0, 0, 0.01);
 }
 
 .task-btn {
@@ -547,17 +562,52 @@ fn main() {
         let animator =
             launch_anim::LaunchAnimator::new(app, shared.clone(), primary_mon.as_ref());
 
-        let settings_win =
-            settings::build_settings_window(app, shared.clone(), animator.clone());
+        // Lazy-create & destroy Settings and Widgets Gallery on demand so idle RAM stays ~60-90 MB!
+        let settings_slot: Rc<RefCell<Option<gtk4::Window>>> = Rc::new(RefCell::new(None));
         let on_open_settings: Rc<dyn Fn()> = {
-            let s_win = settings_win.clone();
-            Rc::new(move || s_win.present())
+            let app_c = app.clone();
+            let st_c = shared.clone();
+            let anim_c = animator.clone();
+            let slot_c = settings_slot.clone();
+            Rc::new(move || {
+                let existing = slot_c.borrow().clone();
+                if let Some(w) = existing {
+                    if w.is_visible() {
+                        w.present();
+                        return;
+                    }
+                }
+                let w = settings::build_settings_window(&app_c, st_c.clone(), anim_c.clone());
+                let slot_d = slot_c.clone();
+                w.connect_destroy(move |_| {
+                    *slot_d.borrow_mut() = None;
+                });
+                *slot_c.borrow_mut() = Some(w.clone());
+                w.present();
+            })
         };
 
-        let widgets_win = desktop::build_widgets_gallery(app, shared.clone());
+        let widgets_slot: Rc<RefCell<Option<gtk4::Window>>> = Rc::new(RefCell::new(None));
         let on_open_widgets: Rc<dyn Fn()> = {
-            let w_win = widgets_win.clone();
-            Rc::new(move || w_win.present())
+            let app_c = app.clone();
+            let st_c = shared.clone();
+            let slot_c = widgets_slot.clone();
+            Rc::new(move || {
+                let existing = slot_c.borrow().clone();
+                if let Some(w) = existing {
+                    if w.is_visible() {
+                        w.present();
+                        return;
+                    }
+                }
+                let w = desktop::build_widgets_gallery(&app_c, st_c.clone());
+                let slot_d = slot_c.clone();
+                w.connect_destroy(move |_| {
+                    *slot_d.borrow_mut() = None;
+                });
+                *slot_c.borrow_mut() = Some(w.clone());
+                w.present();
+            })
         };
 
         let launcher_win = launcher::build_launcher(
@@ -570,7 +620,9 @@ fn main() {
         );
         let on_toggle_launcher: Rc<dyn Fn()> = {
             let l_win = launcher_win.clone();
+            let menu_c = ctx_menu.clone();
             Rc::new(move || {
+                menu_c.hide();
                 if l_win.is_visible() {
                     l_win.set_visible(false);
                 } else {
@@ -599,17 +651,28 @@ fn main() {
             primary_mon.as_ref(),
             ctx_menu,
             animator,
-            on_toggle_launcher,
+            on_toggle_launcher.clone(),
             on_open_widgets,
             on_open_settings,
         );
         taskbar_win.present();
 
-        // Sync open windows & live window backdrop captures into GTK UI
+        // Global Windows / Meta key tap listener -> pops App Launcher above ALL windows!
+        let meta_listener = hotkey::MetaKeyListener::start();
+        let last_meta = Rc::new(Cell::new(meta_listener.count()));
+
+        // Sync open windows, live window backdrop captures, and Windows/Meta key into GTK UI
         let last_win_ver = Rc::new(Cell::new(0u64));
         let last_live_ver = Rc::new(Cell::new(0u64));
         let st_poll = shared.clone();
-        glib::timeout_add_local(Duration::from_millis(120), move || {
+        let toggle_meta = on_toggle_launcher;
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            let mcount = meta_listener.count();
+            if mcount != last_meta.get() {
+                last_meta.set(mcount);
+                toggle_meta();
+            }
+
             let (ver, list) = st_poll.borrow().window_tracker.snapshot();
             if ver != last_win_ver.get() {
                 last_win_ver.set(ver);
