@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
@@ -59,6 +59,10 @@ pub struct AppState {
     pub window_tracker: WindowTracker,
     pub open_windows: Vec<OpenWindow>,
     pub disp_cache: DispMapCache,
+    pub launcher_visible: bool,
+    pub quick_panel_visible: bool,
+    pub dock_reserved_bottom: i32,
+    pub last_dock_click: Option<Instant>,
     pub on_change: Vec<Rc<dyn Fn()>>,
     pub on_pins_change: Vec<Rc<dyn Fn()>>,
     pub on_layout_change: Vec<Rc<dyn Fn()>>,
@@ -66,6 +70,7 @@ pub struct AppState {
     pub on_windows_change: Vec<Rc<dyn Fn()>>,
     pub on_monitor_change: Vec<Rc<dyn Fn(&gdk::Monitor)>>,
     pub on_secondary_change: Vec<Rc<dyn Fn()>>,
+    pub on_dock_overlay_change: Vec<Rc<dyn Fn(bool)>>,
 }
 
 impl AppState {
@@ -118,6 +123,10 @@ impl AppState {
             window_tracker,
             open_windows,
             disp_cache: DispMapCache::default(),
+            launcher_visible: false,
+            quick_panel_visible: false,
+            dock_reserved_bottom: 72,
+            last_dock_click: None,
             on_change: Vec::new(),
             on_pins_change: Vec::new(),
             on_layout_change: Vec::new(),
@@ -125,6 +134,7 @@ impl AppState {
             on_windows_change: Vec::new(),
             on_monitor_change: Vec::new(),
             on_secondary_change: Vec::new(),
+            on_dock_overlay_change: Vec::new(),
         }))
     }
 
@@ -500,6 +510,22 @@ pub fn notify_secondary_change(state: &SharedState) {
     let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_secondary_change.clone();
     for cb in callbacks {
         cb();
+    }
+}
+
+/// Keeps the taskbar elevated to `Layer::Overlay` (above fullscreen games/videos!)
+/// whenever the App Launcher or the System Quick Panel is open, and returns it to
+/// `Layer::Top` when both are closed.
+pub fn sync_dock_overlay(state: &SharedState) {
+    let (elevate, callbacks) = {
+        let st = state.borrow();
+        (
+            st.launcher_visible || st.quick_panel_visible,
+            st.on_dock_overlay_change.clone(),
+        )
+    };
+    for cb in callbacks {
+        cb(elevate);
     }
 }
 

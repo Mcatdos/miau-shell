@@ -2,10 +2,13 @@ use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::icons::make_first_available_icon;
 use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, Surface};
+use crate::notifications::NotificationCenter;
+use crate::quick_panel::{QuickPanel, QuickTab};
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_pins_change,
     notify_widgets_change, SharedState,
 };
+use crate::sys_control::{self, TrayStatusSummary};
 use crate::tray::{make_tray_icon_widget, TrayManager};
 use crate::windows::OpenWindow;
 use chrono::Local;
@@ -23,6 +26,8 @@ pub fn build_taskbar(
     state: SharedState,
     monitor: Option<&gdk::Monitor>,
     ctx_menu: GlassContextMenu,
+    quick_panel: QuickPanel,
+    notifs: NotificationCenter,
     animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
@@ -100,6 +105,19 @@ pub fn build_taskbar(
     let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     bar.add_css_class("dock-bar");
     bar.set_valign(gtk4::Align::Center);
+
+    // Passive click observer: records taskbar interactions so the App Launcher stays open
+    // while you use the dock (even over fullscreen apps!) without consuming any click events.
+    {
+        let dock_touch = gtk4::GestureClick::new();
+        dock_touch.set_button(0);
+        dock_touch.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let st_touch = state.clone();
+        dock_touch.connect_pressed(move |_, _, _, _| {
+            st_touch.borrow_mut().last_dock_click = Some(std::time::Instant::now());
+        });
+        bar.add_controller(dock_touch);
+    }
 
     // Right-click on the panel itself -> PlasmaShell panel context menu with Liquid Glass!
     {
@@ -469,6 +487,297 @@ pub fn build_taskbar(
         });
     }
 
+    // 2c. PlasmaShell-style System Status Widgets (Internet, Audio + scroll, Bluetooth, Battery/Perf, Notifications)
+    let sys_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    sys_pill.add_css_class("sys-pill");
+    sys_pill.set_valign(gtk4::Align::Center);
+
+    // Network button
+    let net_btn = gtk4::Button::new();
+    net_btn.add_css_class("sys-btn");
+    net_btn.set_valign(gtk4::Align::Center);
+    net_btn.set_tooltip_text(Some("Internet (Wi-Fi / Ethernet)"));
+    let net_icon = gtk4::Image::from_icon_name("network-wireless-signal-good-symbolic");
+    net_icon.set_pixel_size(17);
+    net_btn.set_child(Some(&net_icon));
+    {
+        let qp = quick_panel.clone();
+        let st_n = state.clone();
+        let win_n = win.clone();
+        let btn_n = net_btn.clone();
+        let menu_h = ctx_menu.clone();
+        net_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            let (sx, sy) = compute_dock_anchor(&st_n, &win_n, &btn_n);
+            qp.toggle_at(QuickTab::Network, sx, sy);
+        });
+    }
+    sys_pill.append(&net_btn);
+
+    // Audio button (click -> Audio panel with Devices & Per-App Routing tabs, wheel -> volume, middle click -> mute)
+    let vol_btn = gtk4::Button::new();
+    vol_btn.add_css_class("sys-btn");
+    vol_btn.set_valign(gtk4::Align::Center);
+    vol_btn.set_tooltip_text(Some("Audio (rueda: volumen · clic medio: silenciar · clic: dispositivos y apps)"));
+    let vol_icon = gtk4::Image::from_icon_name("audio-volume-medium-symbolic");
+    vol_icon.set_pixel_size(17);
+    vol_btn.set_child(Some(&vol_icon));
+    {
+        let qp = quick_panel.clone();
+        let st_v = state.clone();
+        let win_v = win.clone();
+        let btn_v = vol_btn.clone();
+        let menu_h = ctx_menu.clone();
+        vol_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            let (sx, sy) = compute_dock_anchor(&st_v, &win_v, &btn_v);
+            qp.toggle_at(QuickTab::Audio, sx, sy);
+        });
+    }
+    // Middle click mutes immediately
+    {
+        let mid = gtk4::GestureClick::new();
+        mid.set_button(2);
+        mid.connect_pressed(move |g, _, _, _| {
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            sys_control::toggle_default_sink_mute();
+        });
+        vol_btn.add_controller(mid);
+    }
+    // Mouse wheel over volume button adjusts master volume smoothly (+/- 5%)
+    {
+        let vscroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        let vic_s = vol_icon.clone();
+        let vbtn_s = vol_btn.clone();
+        vscroll.connect_scroll(move |_, _, dy| {
+            let delta = if dy < 0.0 { 5 } else { -5 };
+            sys_control::bump_default_sink_volume(delta);
+            let vic2 = vic_s.clone();
+            let vbtn2 = vbtn_s.clone();
+            glib::timeout_add_local_once(Duration::from_millis(90), move || {
+                let (pct, muted) = sys_control::fetch_default_volume_fast();
+                vic2.set_icon_name(Some(sys_control::volume_icon_name(pct, muted)));
+                let st_txt = if muted {
+                    format!("Audio: Silenciado ({pct}%) · Rueda para ajustar")
+                } else {
+                    format!("Audio: {pct}% · Rueda para ajustar · Clic: mezclador por app")
+                };
+                vbtn2.set_tooltip_text(Some(&st_txt));
+            });
+            glib::Propagation::Stop
+        });
+        vol_btn.add_controller(vscroll);
+    }
+    sys_pill.append(&vol_btn);
+
+    // Bluetooth button
+    let bt_btn = gtk4::Button::new();
+    bt_btn.add_css_class("sys-btn");
+    bt_btn.set_valign(gtk4::Align::Center);
+    bt_btn.set_tooltip_text(Some("Bluetooth"));
+    let bt_icon = gtk4::Image::from_icon_name("bluetooth-active-symbolic");
+    bt_icon.set_pixel_size(16);
+    bt_btn.set_child(Some(&bt_icon));
+    {
+        let qp = quick_panel.clone();
+        let st_b = state.clone();
+        let win_b = win.clone();
+        let btn_b = bt_btn.clone();
+        let menu_h = ctx_menu.clone();
+        bt_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            let (sx, sy) = compute_dock_anchor(&st_b, &win_b, &btn_b);
+            qp.toggle_at(QuickTab::Bluetooth, sx, sy);
+        });
+    }
+    sys_pill.append(&bt_btn);
+
+    // Battery + Performance Mode button
+    let bat_btn = gtk4::Button::new();
+    bat_btn.add_css_class("sys-btn");
+    bat_btn.add_css_class("sys-bat-btn");
+    bat_btn.set_valign(gtk4::Align::Center);
+    bat_btn.set_tooltip_text(Some("Batería, Modos de rendimiento y Brillo"));
+    let bat_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+    let bat_icon = gtk4::Image::from_icon_name("battery-good-symbolic");
+    bat_icon.set_pixel_size(17);
+    let bat_lbl = gtk4::Label::new(Some(""));
+    bat_lbl.add_css_class("sys-bat-pct");
+    bat_box.append(&bat_icon);
+    bat_box.append(&bat_lbl);
+    bat_btn.set_child(Some(&bat_box));
+    {
+        let qp = quick_panel.clone();
+        let st_p = state.clone();
+        let win_p = win.clone();
+        let btn_p = bat_btn.clone();
+        let menu_h = ctx_menu.clone();
+        bat_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            let (sx, sy) = compute_dock_anchor(&st_p, &win_p, &btn_p);
+            qp.toggle_at(QuickTab::Power, sx, sy);
+        });
+    }
+    sys_pill.append(&bat_btn);
+
+    // Notifications + Media button (with unread badge)
+    let notif_btn = gtk4::Button::new();
+    notif_btn.add_css_class("sys-btn");
+    notif_btn.set_valign(gtk4::Align::Center);
+    notif_btn.set_tooltip_text(Some("Notificaciones y Multimedia"));
+    let notif_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+    let notif_icon = gtk4::Image::from_icon_name("preferences-desktop-notification-symbolic");
+    notif_icon.set_pixel_size(17);
+    let notif_badge = gtk4::Label::new(None);
+    notif_badge.add_css_class("sys-notif-badge");
+    notif_badge.set_visible(false);
+    notif_box.append(&notif_icon);
+    notif_box.append(&notif_badge);
+    notif_btn.set_child(Some(&notif_box));
+    {
+        let qp = quick_panel.clone();
+        let st_f = state.clone();
+        let win_f = win.clone();
+        let btn_f = notif_btn.clone();
+        let menu_h = ctx_menu.clone();
+        notif_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            let (sx, sy) = compute_dock_anchor(&st_f, &win_f, &btn_f);
+            qp.toggle_at(QuickTab::Notifications, sx, sy);
+        });
+    }
+    sys_pill.append(&notif_btn);
+
+    // Update notification bell badge reactively
+    {
+        let nc_u = notifs.clone();
+        let ni = notif_icon.clone();
+        let nb = notif_badge.clone();
+        let nbtn = notif_btn.clone();
+        let update_bell = Rc::new(move || {
+            let unread = nc_u.unread_count();
+            let dnd = nc_u.is_dnd();
+            if dnd {
+                ni.set_icon_name(Some("notifications-disabled-symbolic"));
+                nbtn.set_tooltip_text(Some("Notificaciones (No molestar activado)"));
+            } else {
+                ni.set_icon_name(Some("preferences-desktop-notification-symbolic"));
+                nbtn.set_tooltip_text(Some(&if unread > 0 {
+                    format!("Notificaciones ({unread} sin leer) y Multimedia")
+                } else {
+                    "Notificaciones y Multimedia".into()
+                }));
+            }
+            if unread > 0 && !dnd {
+                nb.set_text(&unread.min(99).to_string());
+                nb.set_visible(true);
+            } else {
+                nb.set_visible(false);
+            }
+        });
+        update_bell();
+        notifs.connect_changed(move || update_bell());
+    }
+
+    // Background async poll (every 3.5s on worker thread -> ZERO UI stutter!) for tray status icons
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<TrayStatusSummary>();
+        let busy = Rc::new(Cell::new(false));
+        let trigger_poll = {
+            let tx_c = tx.clone();
+            let busy_c = busy.clone();
+            Rc::new(move || {
+                if busy_c.get() {
+                    return;
+                }
+                busy_c.set(true);
+                let tx2 = tx_c.clone();
+                std::thread::spawn(move || {
+                    let _ = tx2.send(sys_control::fetch_tray_status_summary());
+                });
+            })
+        };
+        trigger_poll();
+
+        let tp = trigger_poll.clone();
+        let w_weak1 = win.downgrade();
+        glib::timeout_add_local(Duration::from_millis(3500), move || {
+            if w_weak1.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            tp();
+            glib::ControlFlow::Continue
+        });
+
+        let w_weak2 = win.downgrade();
+        let busy_r = busy.clone();
+        let ni_r = net_icon.clone();
+        let nb_r = net_btn.clone();
+        let vi_r = vol_icon.clone();
+        let vb_r = vol_btn.clone();
+        let bti_r = bt_icon.clone();
+        let btb_r = bt_btn.clone();
+        let bi_r = bat_icon.clone();
+        let bl_r = bat_lbl.clone();
+        let bb_r = bat_btn.clone();
+        glib::timeout_add_local(Duration::from_millis(220), move || {
+            if w_weak2.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let mut latest = None;
+            while let Ok(s) = rx.try_recv() {
+                latest = Some(s);
+            }
+            if let Some(s) = latest {
+                busy_r.set(false);
+                ni_r.set_icon_name(Some(&s.net_icon));
+                nb_r.set_tooltip_text(Some(&s.net_tooltip));
+
+                vi_r.set_icon_name(Some(sys_control::volume_icon_name(s.vol_pct, s.vol_muted)));
+                vb_r.set_tooltip_text(Some(&if s.vol_muted {
+                    format!("Audio: Silenciado ({}%) · Rueda: volumen · Clic: apps/salidas", s.vol_pct)
+                } else {
+                    format!("Audio: {}% · Rueda: volumen · Clic: apps/salidas", s.vol_pct)
+                }));
+
+                btb_r.set_visible(s.bt_available);
+                if s.bt_available {
+                    bti_r.set_icon_name(Some(if s.bt_powered {
+                        "bluetooth-active-symbolic"
+                    } else {
+                        "bluetooth-disabled-symbolic"
+                    }));
+                    btb_r.set_tooltip_text(Some(&if !s.bt_powered {
+                        "Bluetooth: Apagado".into()
+                    } else if s.bt_connected_count > 0 {
+                        format!("Bluetooth: {} conectado(s)", s.bt_connected_count)
+                    } else {
+                        "Bluetooth: Encendido".into()
+                    }));
+                }
+
+                bi_r.set_icon_name(Some(sys_control::battery_icon_name(
+                    s.bat_pct,
+                    s.bat_charging,
+                )));
+                if s.bat_present {
+                    bl_r.set_text(&format!("{}%", s.bat_pct));
+                    bl_r.set_visible(true);
+                } else {
+                    bl_r.set_visible(false);
+                }
+                bb_r.set_tooltip_text(Some(&s.bat_tooltip));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    bar.append(&sys_pill);
+
+    let sys_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
+    sys_sep.add_css_class("dock-sep");
+    bar.append(&sys_sep);
+
     // 3. Widgets gallery quick button
     let widgets_btn = gtk4::Button::new();
     widgets_btn.add_css_class("dock-btn");
@@ -790,21 +1099,24 @@ pub fn build_taskbar(
             }
 
             let max_w = (screen_w - 16).max(320);
+            let reserved_h = (icon_sz + pad * 2 + 18 + margin_b).max(58);
+            state_l.borrow_mut().dock_reserved_bottom = reserved_h;
+
             if dock_w <= 0 {
-                // Compact auto mode: keeps the taskbar sleek (~9-10 icons visible) so you can
-                // smoothly wheel-scroll through 30+ pinned apps without stretching the dock!
-                let compact_viewport = ((icon_sz + 18) * 10).clamp(320, (max_w - 250).max(220));
+                // Compact auto mode: keeps the taskbar sleek with generous room for system widgets
+                // so you can smoothly wheel-scroll through 30+ pinned apps without stretching the dock!
+                let compact_viewport = ((icon_sz + 18) * 9).clamp(240, (max_w - 430).max(180));
                 bar_l.set_size_request(-1, -1);
                 scroll_l.set_propagate_natural_width(true);
                 scroll_l.set_max_content_width(compact_viewport);
                 scroll_l.set_min_content_width(-1);
                 win_l.set_default_size(-1, -1);
             } else {
-                let target = dock_w.clamp(280, screen_w);
+                let target = dock_w.clamp(380, screen_w);
                 bar_l.set_size_request(target, -1);
                 scroll_l.set_propagate_natural_width(false);
-                scroll_l.set_min_content_width((target - 260).max(120));
-                scroll_l.set_max_content_width((target - 240).max(140));
+                scroll_l.set_min_content_width((target - 420).max(120));
+                scroll_l.set_max_content_width((target - 400).max(140));
                 win_l.set_default_size(target, -1);
             }
         })
@@ -1336,6 +1648,14 @@ pub fn build_taskbar(
                 win_m.set_monitor(Some(mon));
                 win_m.present();
                 glass_m.queue_draw();
+            }
+        }));
+
+        // Elevate taskbar to Layer::Overlay above fullscreen programs whenever Launcher or QuickPanel is open!
+        let win_ov = win.clone();
+        st.on_dock_overlay_change.push(Rc::new(move |elevate| {
+            if gtk4_layer_shell::is_supported() {
+                win_ov.set_layer(if elevate { Layer::Overlay } else { Layer::Top });
             }
         }));
     }

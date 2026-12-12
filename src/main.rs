@@ -7,10 +7,13 @@ mod kwin_capture;
 mod launch_anim;
 mod launcher;
 mod liquid_glass;
+mod notifications;
 mod plasma_import;
 mod plasmoids;
+mod quick_panel;
 mod settings;
 mod state;
+mod sys_control;
 mod taskbar;
 mod tray;
 mod wallpaper;
@@ -19,6 +22,7 @@ mod windows;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
+use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -562,6 +566,459 @@ gridview.launcher-grid > child:selected {
 .light-glass-text .glass-ctx-destructive {
     color: #D70015;
 }
+
+/* ── PlasmaShell-style System Status Pill (High Contrast over Liquid Glass) ── */
+.sys-pill {
+    background: rgba(12, 16, 26, 0.34);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 9999px;
+    padding: 2px 6px;
+}
+
+.light-glass-text .sys-pill {
+    background: rgba(255, 255, 255, 0.48);
+    border-color: rgba(15, 23, 42, 0.16);
+}
+
+.sys-btn {
+    background: transparent;
+    border: none;
+    border-radius: 9999px;
+    padding: 4px 6px;
+    min-width: 26px;
+    min-height: 26px;
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+    transition: background 120ms ease, transform 130ms ease;
+}
+
+.sys-btn:hover {
+    background: rgba(255, 255, 255, 0.24);
+    transform: scale(1.08);
+}
+
+.light-glass-text .sys-btn {
+    color: #0F172A;
+    text-shadow: 0 1px 1px rgba(255, 255, 255, 0.65);
+}
+
+.light-glass-text .sys-btn:hover {
+    background: rgba(15, 23, 42, 0.12);
+}
+
+.sys-bat-pct {
+    font-size: 11px;
+    font-weight: 700;
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
+}
+
+.light-glass-text .sys-bat-pct {
+    color: #0F172A;
+    text-shadow: none;
+}
+
+.sys-notif-badge {
+    background: #38BDF8;
+    color: #08121E;
+    font-size: 10px;
+    font-weight: 800;
+    border-radius: 9999px;
+    padding: 1px 5px;
+    min-width: 14px;
+}
+
+.dock-time {
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
+}
+
+.dock-date {
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.60);
+}
+
+.light-glass-text .dock-time,
+.light-glass-text .dock-date {
+    text-shadow: 0 1px 1px rgba(255, 255, 255, 0.55);
+}
+
+/* ── Legible Liquid Glass Quick Panel (Audio / Network / Power / BT / Notifications) ── */
+.qp-shell {
+    padding: 14px;
+    border-radius: 22px;
+    background: rgba(10, 14, 24, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+}
+
+.light-glass-text .qp-shell {
+    background: rgba(248, 250, 255, 0.68);
+    border: 1px solid rgba(15, 23, 42, 0.16);
+}
+
+.qp-nav-bar {
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 14px;
+    padding: 3px;
+}
+
+.light-glass-text .qp-nav-bar {
+    background: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.10);
+}
+
+.qp-nav-btn {
+    background: transparent;
+    border: none;
+    border-radius: 11px;
+    padding: 6px 4px;
+    color: rgba(255, 255, 255, 0.86);
+    font-size: 11px;
+    font-weight: 600;
+    transition: all 120ms ease;
+}
+
+.qp-nav-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #FFFFFF;
+}
+
+.qp-nav-active {
+    background: rgba(56, 189, 248, 0.34);
+    border: 1px solid rgba(125, 211, 252, 0.65);
+    color: #FFFFFF;
+}
+
+.light-glass-text .qp-nav-btn {
+    color: rgba(15, 23, 42, 0.80);
+}
+
+.light-glass-text .qp-nav-active {
+    background: rgba(14, 165, 233, 0.22);
+    border-color: rgba(2, 132, 199, 0.55);
+    color: #0369A1;
+}
+
+.qp-seg-bar {
+    background: rgba(0, 0, 0, 0.26);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 12px;
+    padding: 3px;
+}
+
+.light-glass-text .qp-seg-bar {
+    background: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.10);
+}
+
+.qp-seg-btn {
+    background: transparent;
+    border: none;
+    border-radius: 9px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.82);
+}
+
+.qp-seg-active {
+    background: rgba(255, 255, 255, 0.22);
+    color: #FFFFFF;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+.light-glass-text .qp-seg-btn {
+    color: rgba(15, 23, 42, 0.78);
+}
+
+.light-glass-text .qp-seg-active {
+    background: rgba(255, 255, 255, 0.90);
+    color: #0F172A;
+}
+
+.qp-card, .qp-row-item {
+    background: rgba(16, 22, 36, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 14px;
+    padding: 10px 12px;
+}
+
+.qp-card-active {
+    border-color: rgba(56, 189, 248, 0.65);
+    background: rgba(20, 36, 56, 0.68);
+}
+
+.light-glass-text .qp-card,
+.light-glass-text .qp-row-item {
+    background: rgba(255, 255, 255, 0.76);
+    border-color: rgba(15, 23, 42, 0.12);
+}
+
+.light-glass-text .qp-card-active {
+    background: rgba(224, 242, 254, 0.88);
+    border-color: rgba(2, 132, 199, 0.50);
+}
+
+.qp-section {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+    color: #7DD3FC;
+}
+
+.light-glass-text .qp-section {
+    color: #0369A1;
+}
+
+.qp-title-sm {
+    font-size: 14px;
+    font-weight: 800;
+    color: #FFFFFF;
+}
+
+.qp-item-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #F8FAFC;
+}
+
+.qp-body {
+    font-size: 12px;
+    color: rgba(241, 245, 249, 0.90);
+}
+
+.qp-muted {
+    font-size: 12px;
+    color: rgba(203, 213, 225, 0.86);
+}
+
+.qp-muted-sm {
+    font-size: 11px;
+    color: rgba(203, 213, 225, 0.82);
+}
+
+.qp-pct {
+    font-size: 12px;
+    font-weight: 700;
+    color: #E0F2FE;
+}
+
+.light-glass-text .qp-title-sm,
+.light-glass-text .qp-item-title {
+    color: #0F172A;
+}
+
+.light-glass-text .qp-body {
+    color: #1E293B;
+}
+
+.light-glass-text .qp-muted,
+.light-glass-text .qp-muted-sm {
+    color: #475569;
+}
+
+.light-glass-text .qp-pct {
+    color: #0369A1;
+}
+
+.qp-icon-btn {
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 4px 7px;
+    color: #FFFFFF;
+    min-width: 28px;
+    min-height: 28px;
+}
+
+.qp-icon-btn:hover {
+    background: rgba(255, 255, 255, 0.24);
+}
+
+.light-glass-text .qp-icon-btn {
+    background: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.14);
+    color: #0F172A;
+}
+
+.qp-radio-btn {
+    background: transparent;
+    border: none;
+    padding: 2px 4px;
+    min-width: 22px;
+    font-size: 15px;
+    color: rgba(255, 255, 255, 0.55);
+}
+
+.qp-radio-on {
+    color: #38BDF8;
+}
+
+.light-glass-text .qp-radio-btn {
+    color: rgba(15, 23, 42, 0.45);
+}
+
+.light-glass-text .qp-radio-on {
+    color: #0284C7;
+}
+
+.qp-pill-btn {
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 10px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #FFFFFF;
+}
+
+.qp-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.25);
+}
+
+.light-glass-text .qp-pill-btn {
+    background: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.16);
+    color: #0F172A;
+}
+
+.qp-accent-btn {
+    background: #0284C7;
+    border: 1px solid #38BDF8;
+    border-radius: 10px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #FFFFFF;
+}
+
+.qp-danger-btn {
+    background: rgba(239, 68, 68, 0.72);
+    border-color: #F87171;
+    color: #FFFFFF;
+}
+
+.qp-mode-btn {
+    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 12px;
+    padding: 8px 6px;
+    color: #F8FAFC;
+}
+
+.qp-mode-btn:hover {
+    background: rgba(255, 255, 255, 0.20);
+}
+
+.qp-mode-active {
+    background: rgba(56, 189, 248, 0.34);
+    border: 1.5px solid #38BDF8;
+    color: #FFFFFF;
+}
+
+.light-glass-text .qp-mode-btn {
+    background: rgba(15, 23, 42, 0.06);
+    border-color: rgba(15, 23, 42, 0.14);
+    color: #0F172A;
+}
+
+.light-glass-text .qp-mode-active {
+    background: rgba(14, 165, 233, 0.22);
+    border-color: #0284C7;
+    color: #0369A1;
+}
+
+.qp-mode-emoji {
+    font-size: 17px;
+}
+
+.qp-mode-label {
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.qp-badge-ok {
+    background: rgba(34, 197, 94, 0.26);
+    border: 1px solid rgba(74, 222, 128, 0.55);
+    color: #86EFAC;
+    border-radius: 9999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.light-glass-text .qp-badge-ok {
+    background: rgba(22, 163, 74, 0.14);
+    color: #15803D;
+}
+
+.qp-slider trough {
+    min-height: 6px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.20);
+}
+
+.qp-slider highlight {
+    min-height: 6px;
+    border-radius: 9999px;
+    background: linear-gradient(90deg, #0EA5E9, #38BDF8);
+}
+
+.qp-slider slider {
+    min-width: 16px;
+    min-height: 16px;
+    border-radius: 9999px;
+    background: #FFFFFF;
+    border: 2px solid #38BDF8;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.40);
+}
+
+.light-glass-text .qp-slider trough {
+    background: rgba(15, 23, 42, 0.18);
+}
+
+.qp-bat-bar trough {
+    min-height: 8px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.qp-bat-bar progress {
+    min-height: 8px;
+    border-radius: 9999px;
+    background: linear-gradient(90deg, #22C55E, #38BDF8);
+}
+
+.qp-dropdown > button {
+    background: rgba(15, 23, 42, 0.72);
+    color: #F8FAFC;
+    border: 1px solid rgba(125, 211, 252, 0.40);
+    border-radius: 10px;
+    padding: 4px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.light-glass-text .qp-dropdown > button {
+    background: rgba(255, 255, 255, 0.92);
+    color: #0F172A;
+    border-color: rgba(2, 132, 199, 0.35);
+}
+
+.qp-scroll {
+    background: transparent;
+}
+
+.notif-toast-box {
+    padding: 12px 14px;
+    border-radius: 18px;
+    background: rgba(12, 17, 28, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+}
+
+.light-glass-text .notif-toast-box {
+    background: rgba(248, 250, 255, 0.85);
+    border-color: rgba(15, 23, 42, 0.16);
+}
 "#;
 
 fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Monitor>, i32, i32, u32, u32) {
@@ -649,6 +1106,14 @@ fn main() {
         let shared = state::AppState::new(mx, my, sw, sh, primary_conn);
         let ctx_menu =
             context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
+        let notif_center =
+            notifications::NotificationCenter::new(app, shared.clone(), primary_mon.as_ref());
+        let quick_panel = quick_panel::QuickPanel::new(
+            app,
+            shared.clone(),
+            primary_mon.as_ref(),
+            notif_center.clone(),
+        );
         let animator =
             launch_anim::LaunchAnimator::new(app, shared.clone(), primary_mon.as_ref());
 
@@ -710,13 +1175,30 @@ fn main() {
             animator.clone(),
             on_open_settings.clone(),
         );
+        // Keep taskbar elevated over fullscreen apps and allow typing in Quick Panel while Launcher is open!
+        {
+            let st_qp = shared.clone();
+            let lw_qp = launcher_win.clone();
+            quick_panel.connect_visibility_changed(move |open| {
+                state::sync_dock_overlay(&st_qp);
+                if gtk4_layer_shell::is_supported() && lw_qp.is_visible() {
+                    lw_qp.set_keyboard_mode(if open {
+                        KeyboardMode::OnDemand
+                    } else {
+                        KeyboardMode::Exclusive
+                    });
+                }
+            });
+        }
         let on_toggle_launcher: Rc<dyn Fn()> = {
             let l_win = launcher_win.clone();
             let menu_c = ctx_menu.clone();
+            let qp_c = quick_panel.clone();
             let st_t = shared.clone();
             Rc::new(move || {
                 menu_c.hide();
                 if l_win.is_visible() {
+                    qp_c.hide();
                     l_win.set_visible(false);
                 } else {
                     // Capture real open windows right BEFORE showing Launcher (~6 ms, 0 child processes!)
@@ -746,6 +1228,8 @@ fn main() {
             shared.clone(),
             primary_mon.as_ref(),
             ctx_menu.clone(),
+            quick_panel.clone(),
+            notif_center.clone(),
             animator.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),

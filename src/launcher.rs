@@ -5,7 +5,8 @@ use crate::liquid_glass::{
     render_liquid_panel_scaled, DesktopWidgetKind, GlassMaterial, LauncherSort, Surface,
 };
 use crate::state::{
-    image_buf_to_texture, notify_pins_change, notify_widgets_change, trim_heap, SharedState,
+    image_buf_to_texture, notify_pins_change, notify_widgets_change, sync_dock_overlay, trim_heap,
+    SharedState,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -55,6 +56,9 @@ pub fn build_launcher(
         win.set_anchor(Edge::Bottom, true);
         win.set_anchor(Edge::Left, true);
         win.set_anchor(Edge::Right, true);
+        // Leave the bottom taskbar strip uncovered so the dock stays 100% clickable & interactive
+        // even over fullscreen apps while the Launcher is open!
+        win.set_margin(Edge::Bottom, state.borrow().dock_reserved_bottom);
         win.set_exclusive_zone(-1);
         win.set_keyboard_mode(KeyboardMode::Exclusive);
     }
@@ -155,13 +159,41 @@ pub fn build_launcher(
         backdrop_catcher.add_controller(outside_click);
     }
 
-    // Also close cleanly if user clicks on a secondary monitor / Alt-Tabs away
+    // Close cleanly if user switches to another external app (Alt-Tab / secondary monitor),
+    // BUT keep the Launcher open whenever the user interacts with our Taskbar, Quick Panel,
+    // Context Menu, Settings, or Widgets!
     {
         let jo = just_opened.clone();
         let menu_a = ctx_menu.clone();
+        let st_a = state.clone();
+        let app_a = app.clone();
         win.connect_is_active_notify(move |w| {
-            if !w.is_active() && !jo.get() && w.is_visible() && !menu_a.is_visible() {
-                w.set_visible(false);
+            if !w.is_active() && !jo.get() && w.is_visible() {
+                let w2 = w.clone();
+                let jo2 = jo.clone();
+                let menu2 = menu_a.clone();
+                let st2 = st_a.clone();
+                let app2 = app_a.clone();
+                glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                    if !w2.is_visible() || jo2.get() || w2.is_active() {
+                        return;
+                    }
+                    let (shell_popup_open, recent_dock_click) = {
+                        let st = st2.borrow();
+                        let recent = st
+                            .last_dock_click
+                            .map(|t| t.elapsed() < Duration::from_millis(650))
+                            .unwrap_or(false);
+                        (st.quick_panel_visible || menu2.is_visible(), recent)
+                    };
+                    let other_shell_active = app2
+                        .windows()
+                        .iter()
+                        .any(|aw| aw != &w2 && aw.is_active());
+                    if !shell_popup_open && !recent_dock_click && !other_shell_active {
+                        w2.set_visible(false);
+                    }
+                });
             }
         });
     }
@@ -209,12 +241,15 @@ pub fn build_launcher(
                 return;
             }
             let (sx, sy) = start_u.get();
-            let (sw, sh) = {
+            let (sw, usable_h) = {
                 let st = st_u.borrow();
-                (st.screen_w as f64, st.screen_h as f64)
+                (
+                    st.screen_w as f64,
+                    (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(LAUNCHER_H as f64 + 16.0),
+                )
             };
             let nx = (sx + ox).clamp(8.0, (sw - LAUNCHER_W as f64 - 8.0).max(8.0));
-            let ny = (sy + oy).clamp(8.0, (sh - LAUNCHER_H as f64 - 8.0).max(8.0));
+            let ny = (sy + oy).clamp(8.0, (usable_h - LAUNCHER_H as f64 - 8.0).max(8.0));
             pos_u.set((nx, ny));
             fixed_u.move_(&ov_u, nx, ny);
             // Live Liquid Glass bending while dragging, throttled to ~30ms so drag stays silky 60 FPS!
@@ -791,12 +826,24 @@ pub fn build_launcher(
         let pos_s = card_pos.clone();
         let jo_s = just_opened.clone();
         let rm_s = refresh_model.clone();
-        win.connect_show(move |_| {
-            let (sw, sh) = {
-                let st = st_s.borrow();
-                (st.screen_w as i32, st.screen_h as i32)
+        win.connect_show(move |w| {
+            let (sw, sh, dock_res) = {
+                let mut st = st_s.borrow_mut();
+                st.launcher_visible = true;
+                (
+                    st.screen_w as i32,
+                    st.screen_h as i32,
+                    st.dock_reserved_bottom.max(56),
+                )
             };
-            catcher_f.set_size_request(sw, sh);
+            sync_dock_overlay(&st_s);
+            if gtk4_layer_shell::is_supported() {
+                w.set_margin(Edge::Bottom, dock_res);
+                if !st_s.borrow().quick_panel_visible {
+                    w.set_keyboard_mode(KeyboardMode::Exclusive);
+                }
+            }
+            catcher_f.set_size_request(sw, (sh - dock_res).max(200));
             let p = compute_safe_pos(&st_s);
             pos_s.set(p);
             fixed_s.move_(&ov_s, p.0, p.1);
@@ -822,7 +869,12 @@ pub fn build_launcher(
             store_h.remove_all();
             apps_h.borrow_mut().clear();
             *cache_h.borrow_mut() = None;
-            st_h.borrow_mut().clear_live_screen();
+            {
+                let mut st = st_h.borrow_mut();
+                st.launcher_visible = false;
+                st.clear_live_screen();
+            }
+            sync_dock_overlay(&st_h);
             trim_heap();
         });
     }
@@ -892,11 +944,11 @@ fn apply_icon_fast(img: &gtk4::Image, icon_name: &str) {
 fn compute_safe_pos(state: &SharedState) -> (f64, f64) {
     let st = state.borrow();
     let sw = st.screen_w as f64;
-    let sh = st.screen_h as f64;
+    let usable_h = (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(LAUNCHER_H as f64 + 16.0);
     let max_x = (sw - LAUNCHER_W as f64 - 12.0).max(12.0);
-    let max_y = (sh - LAUNCHER_H as f64 - 12.0).max(12.0);
+    let max_y = (usable_h - LAUNCHER_H as f64 - 12.0).max(12.0);
     let def_x = ((sw - LAUNCHER_W as f64) * 0.5).clamp(12.0, max_x);
-    let def_y = ((sh - LAUNCHER_H as f64 - 48.0) * 0.5).clamp(12.0, max_y);
+    let def_y = ((usable_h - LAUNCHER_H as f64) * 0.5).clamp(12.0, max_y);
     let cx = st.config.launcher_x.unwrap_or(def_x).clamp(12.0, max_x);
     let cy = st.config.launcher_y.unwrap_or(def_y).clamp(12.0, max_y);
     (cx, cy)
