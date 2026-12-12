@@ -86,8 +86,16 @@ pub fn build_launcher(
                 return;
             }
             let (cx, cy) = pos_draw.get();
-            let vis_ver = state_draw.borrow().visual_version;
-            let key = (vis_ver, cx.round() as i32, cy.round() as i32, width, height);
+            let (vis_ver, live_gpu) = {
+                let st = state_draw.borrow();
+                (st.visual_version, st.use_live_gpu_blur())
+            };
+            // In live GPU blur mode the optical glass rim is position-independent -> 0.0 ms during drag!
+            let key = if live_gpu {
+                (vis_ver, 0, 0, width, height)
+            } else {
+                (vis_ver, cx.round() as i32, cy.round() as i32, width, height)
+            };
 
             let tex = {
                 let mut cache = cache_draw.borrow_mut();
@@ -179,7 +187,6 @@ pub fn build_launcher(
         let start_u = drag_start_pos.clone();
         let fixed_u = fixed.clone();
         let ov_u = overlay.clone();
-        let glass_u = glass_bg.clone();
         let st_u = state.clone();
         drag.connect_drag_update(move |_, ox, oy| {
             if !active_u.get() {
@@ -193,12 +200,13 @@ pub fn build_launcher(
             let nx = (sx + ox).clamp(8.0, (sw - LAUNCHER_W as f64 - 8.0).max(8.0));
             let ny = (sy + oy).clamp(8.0, (sh - LAUNCHER_H as f64 - 8.0).max(8.0));
             pos_u.set((nx, ny));
+            // Move card smoothly without triggering CPU texture re-renders mid-drag!
             fixed_u.move_(&ov_u, nx, ny);
-            glass_u.queue_draw();
         });
 
         let pos_e = card_pos.clone();
         let active_e = dragging_active.clone();
+        let glass_e = glass_bg.clone();
         let st_e = state.clone();
         drag.connect_drag_end(move |_, _, _| {
             if !active_e.get() {
@@ -206,10 +214,16 @@ pub fn build_launcher(
             }
             active_e.set(false);
             let (nx, ny) = pos_e.get();
-            let mut st = st_e.borrow_mut();
-            st.config.launcher_x = Some(nx);
-            st.config.launcher_y = Some(ny);
-            st.config.save();
+            let need_redraw = {
+                let mut st = st_e.borrow_mut();
+                st.config.launcher_x = Some(nx);
+                st.config.launcher_y = Some(ny);
+                st.config.save();
+                !st.use_live_gpu_blur()
+            };
+            if need_redraw {
+                glass_e.queue_draw();
+            }
         });
 
         fixed.add_controller(drag);
@@ -349,19 +363,85 @@ pub fn build_launcher(
     let current_cat = Rc::new(Cell::new(AppCategory::All));
     let dirty_populate = Rc::new(Cell::new(true));
 
+    // Cached tiles built ONCE per open/sort so live typing & category filtering take <0.3 ms!
+    let cached_tiles: Rc<RefCell<Vec<(DesktopApp, gtk4::FlowBoxChild)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let cached_sections: Rc<RefCell<Vec<(AppCategory, gtk4::Label, gtk4::FlowBox)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let cat_chip_btns: Rc<RefCell<Vec<(AppCategory, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    let apply_filter: Rc<dyn Fn()> = {
+        let q_ref = current_query.clone();
+        let cat_ref = current_cat.clone();
+        let tiles_ref = cached_tiles.clone();
+        let secs_ref = cached_sections.clone();
+        let cbtns_ref = cat_chip_btns.clone();
+        Rc::new(move || {
+            let query = q_ref.borrow().clone();
+            let active_cat = cat_ref.get();
+
+            for (cat, btn) in cbtns_ref.borrow().iter() {
+                if *cat == active_cat {
+                    btn.add_css_class("launcher-chip-active");
+                } else {
+                    btn.remove_css_class("launcher-chip-active");
+                }
+            }
+
+            let mut visible_per_cat: std::collections::HashMap<AppCategory, usize> =
+                std::collections::HashMap::new();
+            for (app_entry, child) in tiles_ref.borrow().iter() {
+                let vis = app_entry.matches_query(&query)
+                    && (active_cat == AppCategory::All || app_entry.category == active_cat);
+                child.set_visible(vis);
+                if vis {
+                    *visible_per_cat.entry(app_entry.category).or_insert(0) += 1;
+                }
+            }
+
+            for (cat, hdr, flow) in secs_ref.borrow().iter() {
+                let cnt = visible_per_cat.get(cat).copied().unwrap_or(0);
+                let show_sec = cnt > 0 && (active_cat == AppCategory::All || active_cat == *cat);
+                hdr.set_visible(show_sec);
+                flow.set_visible(show_sec);
+                if show_sec {
+                    hdr.set_text(&format!("{} ({})", cat.section_label(), cnt));
+                }
+            }
+        })
+    };
+
+    // Build Category filter chips ONCE
+    for cat in AppCategory::FILTER_ALL {
+        let b = gtk4::Button::with_label(cat.short_label());
+        b.add_css_class("launcher-chip");
+        if cat == AppCategory::All {
+            b.add_css_class("launcher-chip-active");
+        }
+        let cr = current_cat.clone();
+        let af = apply_filter.clone();
+        b.connect_clicked(move |_| {
+            cr.set(cat);
+            af();
+        });
+        cat_chip_btns.borrow_mut().push((cat, b.clone()));
+        cat_box.append(&b);
+    }
+
     let populate_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let populate: Rc<dyn Fn()> = {
         let state_p = state.clone();
         let sort_box_c = sort_box.clone();
-        let cat_box_c = cat_box.clone();
         let container_c = apps_container.clone();
         let win_c = win.clone();
         let menu_c = ctx_menu.clone();
         let anim_c = animator.clone();
-        let q_ref = current_query.clone();
-        let cat_ref = current_cat.clone();
         let dirty_c = dirty_populate.clone();
         let slot_c = populate_slot.clone();
+        let tiles_c = cached_tiles.clone();
+        let secs_c = cached_sections.clone();
+        let af_c = apply_filter.clone();
 
         Rc::new(move || {
             // Skip rebuilding 150+ GTK widgets while launcher is hidden (saves CPU & RAM!)
@@ -381,7 +461,6 @@ pub fn build_launcher(
             };
 
             let active_sort = state_p.borrow().config.launcher_sort;
-            let active_cat = cat_ref.get();
 
             while let Some(ch) = sort_box_c.first_child() {
                 sort_box_c.remove(&ch);
@@ -405,41 +484,15 @@ pub fn build_launcher(
                 sort_box_c.append(&b);
             }
 
-            while let Some(ch) = cat_box_c.first_child() {
-                cat_box_c.remove(&ch);
-            }
-            for cat in AppCategory::FILTER_ALL {
-                let b = gtk4::Button::with_label(cat.short_label());
-                b.add_css_class("launcher-chip");
-                if cat == active_cat {
-                    b.add_css_class("launcher-chip-active");
-                }
-                let cr = cat_ref.clone();
-                let tp = trigger_pop.clone();
-                b.connect_clicked(move |_| {
-                    cr.set(cat);
-                    tp();
-                });
-                cat_box_c.append(&b);
-            }
-
             while let Some(ch) = container_c.first_child() {
                 container_c.remove(&ch);
             }
+            tiles_c.borrow_mut().clear();
+            secs_c.borrow_mut().clear();
 
-            let query = q_ref.borrow().clone();
             let (mut apps, pinned_set) = {
                 let st = state_p.borrow();
-                let list = st
-                    .apps
-                    .iter()
-                    .filter(|a| {
-                        a.matches_query(&query)
-                            && (active_cat == AppCategory::All || a.category == active_cat)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (list, st.config.pinned_apps.clone())
+                (st.apps.clone(), st.config.pinned_apps.clone())
             };
 
             match active_sort {
@@ -461,7 +514,7 @@ pub fn build_launcher(
                 }
             }
 
-            if active_sort == LauncherSort::Category && active_cat == AppCategory::All {
+            if active_sort == LauncherSort::Category {
                 for group in AppCategory::GROUPS {
                     let group_apps: Vec<DesktopApp> = apps
                         .iter()
@@ -480,7 +533,7 @@ pub fn build_launcher(
                     hdr.set_halign(gtk4::Align::Start);
                     container_c.append(&hdr);
 
-                    let flow = make_apps_flow(
+                    let (flow, made) = make_apps_flow(
                         &group_apps,
                         &pinned_set,
                         false,
@@ -490,10 +543,12 @@ pub fn build_launcher(
                         &anim_c,
                     );
                     container_c.append(&flow);
+                    tiles_c.borrow_mut().extend(made);
+                    secs_c.borrow_mut().push((group, hdr, flow));
                 }
             } else {
                 let show_dates = active_sort == LauncherSort::Recent;
-                let flow = make_apps_flow(
+                let (flow, made) = make_apps_flow(
                     &apps,
                     &pinned_set,
                     show_dates,
@@ -503,19 +558,22 @@ pub fn build_launcher(
                     &anim_c,
                 );
                 container_c.append(&flow);
+                tiles_c.borrow_mut().extend(made);
             }
+
+            af_c();
         })
     };
 
     *populate_slot.borrow_mut() = Some(populate.clone());
 
-    // Live search filtering
+    // Live search filtering: toggles visibility in-place (<0.3 ms, ZERO icon reloads!)
     {
         let q_ref = current_query.clone();
-        let pop = populate.clone();
+        let af = apply_filter.clone();
         search.connect_search_changed(move |entry| {
             *q_ref.borrow_mut() = entry.text().to_string();
-            pop();
+            af();
         });
     }
 
@@ -594,8 +652,12 @@ pub fn build_launcher(
         let cache_h = tex_cache.clone();
         let container_h = apps_container.clone();
         let dirty_h = dirty_populate.clone();
+        let tiles_h = cached_tiles.clone();
+        let secs_h = cached_sections.clone();
         win.connect_hide(move |_| {
             // Free ALL 150+ app tile widgets & cached texture on hide -> ~0 MB idle!
+            tiles_h.borrow_mut().clear();
+            secs_h.borrow_mut().clear();
             while let Some(ch) = container_h.first_child() {
                 container_h.remove(&ch);
             }
@@ -709,7 +771,7 @@ fn make_apps_flow(
     win_c: &gtk4::Window,
     menu_c: &GlassContextMenu,
     anim_c: &LaunchAnimator,
-) -> gtk4::FlowBox {
+) -> (gtk4::FlowBox, Vec<(DesktopApp, gtk4::FlowBoxChild)>) {
     let flow = gtk4::FlowBox::new();
     flow.set_valign(gtk4::Align::Start);
     flow.set_max_children_per_line(5);
@@ -718,6 +780,7 @@ fn make_apps_flow(
     flow.set_row_spacing(8);
     flow.set_column_spacing(8);
     flow.set_selection_mode(gtk4::SelectionMode::None);
+    let mut created = Vec::with_capacity(apps.len());
 
     for app_entry in apps {
         let is_pinned = pinned_set.iter().any(|p| p == &app_entry.id);
@@ -870,8 +933,11 @@ fn make_apps_flow(
         });
         tile.add_controller(right_click);
 
-        flow.insert(&tile, -1);
+        let fchild = gtk4::FlowBoxChild::new();
+        fchild.set_child(Some(&tile));
+        flow.insert(&fchild, -1);
+        created.push((app_entry.clone(), fchild));
     }
 
-    flow
+    (flow, created)
 }

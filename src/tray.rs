@@ -1,0 +1,598 @@
+use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+const WATCHER_BUS: &str = "org.kde.StatusNotifierWatcher";
+const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+const WATCHER_IFACE: &str = "org.kde.StatusNotifierWatcher";
+const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
+const DBUSMENU_IFACE: &str = "com.canonical.dbusmenu";
+
+#[derive(Clone)]
+pub struct TrayItem {
+    pub raw_id: String,
+    pub service: String,
+    pub path: String,
+    pub title: String,
+    pub tooltip: String,
+    pub icon_name: String,
+    pub icon_theme_path: String,
+    pub icon_texture: Option<gdk::MemoryTexture>,
+    pub menu_path: String,
+    pub item_is_menu: bool,
+}
+
+#[derive(Clone)]
+pub struct TrayManager {
+    conn: Option<gio::DBusConnection>,
+    items: Rc<RefCell<Vec<TrayItem>>>,
+    on_update: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
+}
+
+impl TrayManager {
+    pub fn new() -> Self {
+        let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
+        let mgr = Self {
+            conn: conn.clone(),
+            items: Rc::new(RefCell::new(Vec::new())),
+            on_update: Rc::new(RefCell::new(Vec::new())),
+        };
+
+        if let Some(ref c) = conn {
+            // Register ourselves as a StatusNotifierHost so SNI apps (MiauMouse, Discord, Qt, GTK)
+            // know a tray host is active!
+            let host_name = format!("org.kde.StatusNotifierHost-{}", std::process::id());
+            let _ = c.call_sync(
+                Some(WATCHER_BUS),
+                WATCHER_PATH,
+                WATCHER_IFACE,
+                "RegisterStatusNotifierHost",
+                Some(&(host_name,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                300,
+                gio::Cancellable::NONE,
+            );
+
+            // Event-driven updates whenever a tray app registers or unregisters!
+            for sig in ["StatusNotifierItemRegistered", "StatusNotifierItemUnregistered"] {
+                let mgr_s = mgr.clone();
+                c.signal_subscribe(
+                    Some(WATCHER_BUS),
+                    Some(WATCHER_IFACE),
+                    Some(sig),
+                    Some(WATCHER_PATH),
+                    None,
+                    gio::DBusSignalFlags::NONE,
+                    move |_, _, _, _, _, _| {
+                        let m = mgr_s.clone();
+                        glib::idle_add_local_once(move || {
+                            m.refresh();
+                        });
+                    },
+                );
+            }
+        }
+
+        mgr.refresh();
+        mgr
+    }
+
+    pub fn items(&self) -> Vec<TrayItem> {
+        self.items.borrow().clone()
+    }
+
+    pub fn connect_changed<F: Fn() + 'static>(&self, f: F) {
+        self.on_update.borrow_mut().push(Rc::new(f));
+    }
+
+    pub fn refresh(&self) {
+        let Some(ref conn) = self.conn else {
+            return;
+        };
+
+        let raw_list = query_registered_items(conn);
+        let mut parsed = Vec::with_capacity(raw_list.len());
+        for raw in raw_list {
+            if let Some(item) = fetch_tray_item(conn, &raw) {
+                parsed.push(item);
+            }
+        }
+
+        *self.items.borrow_mut() = parsed;
+        let cbs = self.on_update.borrow().clone();
+        for cb in cbs {
+            cb();
+        }
+    }
+
+    /// Left-click action: Activate(x, y) or show its DBusMenu if ItemIsMenu == true.
+    pub fn activate(&self, item: &TrayItem, sx: i32, sy: i32, ctx_menu: &GlassContextMenu) {
+        if item.item_is_menu && !item.menu_path.is_empty() {
+            self.open_context_menu(item, sx, sy, ctx_menu);
+            return;
+        }
+        let Some(ref conn) = self.conn else {
+            return;
+        };
+        let res = conn.call_sync(
+            Some(&item.service),
+            &item.path,
+            SNI_IFACE,
+            "Activate",
+            Some(&(sx, sy).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            400,
+            gio::Cancellable::NONE,
+        );
+        // Some apps (like Qt tray-only apps) don't implement Activate -> fall back to menu!
+        if res.is_err() && !item.menu_path.is_empty() {
+            self.open_context_menu(item, sx, sy, ctx_menu);
+        }
+    }
+
+    /// Right-click action: reads live `com.canonical.dbusmenu` and renders it inside our
+    /// MiauShell Liquid Glass `GlassContextMenu`!
+    pub fn open_context_menu(
+        &self,
+        item: &TrayItem,
+        sx: i32,
+        sy: i32,
+        ctx_menu: &GlassContextMenu,
+    ) {
+        let Some(ref conn) = self.conn else {
+            return;
+        };
+
+        if !item.menu_path.is_empty() {
+            // Ask app to refresh dynamic menu items before fetching layout (Qt/MiauMouse)
+            let _ = conn.call_sync(
+                Some(&item.service),
+                &item.menu_path,
+                DBUSMENU_IFACE,
+                "AboutToShow",
+                Some(&(0i32,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                300,
+                gio::Cancellable::NONE,
+            );
+
+            let mut entries = fetch_dbusmenu_entries(conn, &item.service, &item.menu_path, item);
+            if !entries.is_empty() {
+                // Prepend sleek header
+                entries.insert(
+                    0,
+                    ContextMenuEntry::Header {
+                        icon: if !item.icon_name.is_empty() {
+                            item.icon_name.clone()
+                        } else {
+                            "application-x-executable".into()
+                        },
+                        title: item.title.clone(),
+                        subtitle: if item.tooltip.is_empty() || item.tooltip == item.title {
+                            Some("Bandeja del sistema".into())
+                        } else {
+                            Some(item.tooltip.clone())
+                        },
+                    },
+                );
+                entries.insert(1, ContextMenuEntry::Separator);
+                ctx_menu.show_at(sx, sy, true, entries);
+                return;
+            }
+        }
+
+        // Fallback: native SNI ContextMenu(x, y)
+        let _ = conn.call_sync(
+            Some(&item.service),
+            &item.path,
+            SNI_IFACE,
+            "ContextMenu",
+            Some(&(sx, sy).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            400,
+            gio::Cancellable::NONE,
+        );
+    }
+}
+
+pub fn make_tray_icon_widget(item: &TrayItem, size: i32) -> gtk4::Image {
+    if let Some(ref tex) = item.icon_texture {
+        let img = gtk4::Image::from_paintable(Some(tex));
+        img.set_pixel_size(size);
+        return img;
+    }
+    if !item.icon_name.is_empty() {
+        if Path::new(&item.icon_name).is_file() {
+            let img = gtk4::Image::from_file(&item.icon_name);
+            img.set_pixel_size(size);
+            return img;
+        }
+        if !item.icon_theme_path.is_empty() {
+            for ext in ["svg", "png"] {
+                let candidate = format!("{}/{}.{}", item.icon_theme_path, item.icon_name, ext);
+                if Path::new(&candidate).is_file() {
+                    let img = gtk4::Image::from_file(&candidate);
+                    img.set_pixel_size(size);
+                    return img;
+                }
+            }
+        }
+        return crate::icons::make_themed_icon(&item.icon_name, size);
+    }
+    crate::icons::make_themed_icon("application-x-executable", size)
+}
+
+fn query_registered_items(conn: &gio::DBusConnection) -> Vec<String> {
+    let Ok(reply) = conn.call_sync(
+        Some(WATCHER_BUS),
+        WATCHER_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        Some(&(WATCHER_IFACE, "RegisteredStatusNotifierItems").to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        300,
+        gio::Cancellable::NONE,
+    ) else {
+        return Vec::new();
+    };
+
+    // Reply is (v) where v is `as`
+    if let Some(inner_v) = reply.try_child_get::<glib::Variant>(0).ok().flatten() {
+        if let Some(list) = inner_v.get::<Vec<String>>() {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+fn split_sni_id(raw: &str) -> Option<(String, String)> {
+    if let Some(idx) = raw.find('/') {
+        let svc = raw[..idx].to_string();
+        let path = raw[idx..].to_string();
+        if !svc.is_empty() && !path.is_empty() {
+            return Some((svc, path));
+        }
+    } else if !raw.is_empty() {
+        return Some((raw.to_string(), "/StatusNotifierItem".to_string()));
+    }
+    None
+}
+
+fn fetch_tray_item(conn: &gio::DBusConnection, raw: &str) -> Option<TrayItem> {
+    let (service, path) = split_sni_id(raw)?;
+    let reply = conn
+        .call_sync(
+            Some(&service),
+            &path,
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            Some(&(SNI_IFACE,).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            300,
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+
+    let dict = reply.child_value(0);
+    let props = glib::VariantDict::new(Some(&dict));
+
+    let status = props
+        .lookup::<String>("Status")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "Active".into());
+    if status == "Passive" {
+        return None;
+    }
+
+    let id = props.lookup::<String>("Id").ok().flatten().unwrap_or_default();
+    let mut title = props
+        .lookup::<String>("Title")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if title.is_empty() {
+        title = if !id.is_empty() {
+            id.clone()
+        } else {
+            service.clone()
+        };
+    }
+
+    let icon_name = props
+        .lookup::<String>("IconName")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let icon_theme_path = props
+        .lookup::<String>("IconThemePath")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let item_is_menu = props
+        .lookup::<bool>("ItemIsMenu")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let menu_path = props
+        .lookup_value("Menu", None)
+        .and_then(|v| v.str().map(|s| s.to_string()))
+        .unwrap_or_default();
+
+    // Parse ToolTip (sa(iiay)ss) -> title + body
+    let tooltip = props
+        .lookup_value("ToolTip", None)
+        .map(|tt| {
+            let t1 = tt
+                .try_child_get::<String>(2)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let t2 = tt
+                .try_child_get::<String>(3)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            match (t1.trim(), t2.trim()) {
+                ("", "") => title.clone(),
+                (a, "") => a.to_string(),
+                ("", b) => b.to_string(),
+                (a, b) if a == b => a.to_string(),
+                (a, b) => format!("{a} — {b}"),
+            }
+        })
+        .unwrap_or_else(|| title.clone());
+
+    // Decode IconPixmap a(iiay) -> best ARGB32 big-endian texture (essential for MiauMouse & Qt apps!)
+    let icon_texture = props
+        .lookup_value("IconPixmap", None)
+        .and_then(|v| decode_sni_pixmap(&v));
+
+    Some(TrayItem {
+        raw_id: raw.to_string(),
+        service,
+        path,
+        title,
+        tooltip,
+        icon_name,
+        icon_theme_path,
+        icon_texture,
+        menu_path,
+        item_is_menu,
+    })
+}
+
+/// Converts SNI `a(iiay)` (network byte order ARGB32) into a crisp `gdk::MemoryTexture` (RGBA8),
+/// choosing the pixmap size closest to 24px.
+fn decode_sni_pixmap(val: &glib::Variant) -> Option<gdk::MemoryTexture> {
+    let n = val.n_children();
+    if n == 0 {
+        return None;
+    }
+    let mut best: Option<(i32, i32, Vec<u8>)> = None;
+    let mut best_score = i32::MAX;
+
+    for i in 0..n {
+        let entry = val.child_value(i);
+        if entry.n_children() < 3 {
+            continue;
+        }
+        let w = entry.child_value(0).get::<i32>().unwrap_or(0);
+        let h = entry.child_value(1).get::<i32>().unwrap_or(0);
+        if w <= 0 || h <= 0 || w > 256 || h > 256 {
+            continue;
+        }
+        let bytes_var = entry.child_value(2);
+        let expected = (w as usize) * (h as usize) * 4;
+        let raw_bytes: Vec<u8> = bytes_var.fixed_array::<u8>().ok()?.to_vec();
+        if raw_bytes.len() < expected {
+            continue;
+        }
+        // Prefer icons >= 22px closest to 32px
+        let score = (w - 32).abs() + if w < 20 { 40 } else { 0 };
+        if score < best_score {
+            best_score = score;
+            best = Some((w, h, raw_bytes));
+        }
+    }
+
+    let (w, h, argb) = best?;
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for px in 0..((w as usize) * (h as usize)) {
+        let i = px * 4;
+        let a = argb[i];
+        let r = argb[i + 1];
+        let g = argb[i + 2];
+        let b = argb[i + 3];
+        rgba[i] = r;
+        rgba[i + 1] = g;
+        rgba[i + 2] = b;
+        rgba[i + 3] = a;
+    }
+    let bytes = glib::Bytes::from_owned(rgba);
+    Some(gdk::MemoryTexture::new(
+        w,
+        h,
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        (w as usize) * 4,
+    ))
+}
+
+fn fetch_dbusmenu_entries(
+    conn: &gio::DBusConnection,
+    service: &str,
+    menu_path: &str,
+    _item: &TrayItem,
+) -> Vec<ContextMenuEntry> {
+    let empty_props: Vec<&str> = Vec::new();
+    let Ok(reply) = conn.call_sync(
+        Some(service),
+        menu_path,
+        DBUSMENU_IFACE,
+        "GetLayout",
+        Some(&(0i32, -1i32, empty_props).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        400,
+        gio::Cancellable::NONE,
+    ) else {
+        return Vec::new();
+    };
+
+    // Reply is (u(ia{sv}av)) -> child 1 is root node (i, a{sv}, av)
+    if reply.n_children() < 2 {
+        return Vec::new();
+    }
+    let root_node = reply.child_value(1);
+    let mut out = Vec::new();
+    parse_dbusmenu_children(conn, service, menu_path, &root_node, 0, &mut out);
+    out
+}
+
+fn parse_dbusmenu_children(
+    conn: &gio::DBusConnection,
+    service: &str,
+    menu_path: &str,
+    node: &glib::Variant,
+    depth: usize,
+    out: &mut Vec<ContextMenuEntry>,
+) {
+    if node.n_children() < 3 || depth > 2 {
+        return;
+    }
+    let children_av = node.child_value(2);
+    for i in 0..children_av.n_children() {
+        let child_v = children_av.child_value(i);
+        // Each element of `av` is a boxed variant wrapping `(ia{sv}av)`
+        let child = child_v.as_variant().unwrap_or(child_v);
+        if child.n_children() < 3 {
+            continue;
+        }
+        let id = child.child_value(0).get::<i32>().unwrap_or(0);
+        let props_dict = glib::VariantDict::new(Some(&child.child_value(1)));
+
+        let visible = props_dict.lookup::<bool>("visible").ok().flatten().unwrap_or(true);
+        if !visible {
+            continue;
+        }
+        let enabled = props_dict.lookup::<bool>("enabled").ok().flatten().unwrap_or(true);
+        let kind = props_dict
+            .lookup::<String>("type")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if kind == "separator" {
+            if !matches!(out.last(), None | Some(ContextMenuEntry::Separator)) {
+                out.push(ContextMenuEntry::Separator);
+            }
+            continue;
+        }
+
+        let raw_label = props_dict
+            .lookup::<String>("label")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let clean_label = clean_mnemonic(&raw_label);
+        let sub_children = child.child_value(2);
+        let has_children = sub_children.n_children() > 0;
+
+        if clean_label.is_empty() && !has_children {
+            continue;
+        }
+
+        let toggle_state = props_dict
+            .lookup::<i32>("toggle-state")
+            .ok()
+            .flatten()
+            .unwrap_or(-1);
+        let icon_name = props_dict
+            .lookup::<String>("icon-name")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+        let prefix = if depth > 0 { "  ↳ " } else { "" };
+        let check = if toggle_state == 1 { "✓ " } else { "" };
+        let label = format!("{prefix}{check}{clean_label}");
+
+        if !clean_label.is_empty() {
+            let destructive = clean_label.to_lowercase().contains("salir")
+                || clean_label.to_lowercase().contains("cerrar")
+                || clean_label.to_lowercase().contains("quit")
+                || clean_label.to_lowercase().contains("exit");
+
+            let conn_c = conn.clone();
+            let svc_c = service.to_string();
+            let mpath_c = menu_path.to_string();
+            let click_enabled = enabled;
+            out.push(ContextMenuEntry::Action {
+                icon: if !icon_name.is_empty() {
+                    icon_name
+                } else if toggle_state == 1 {
+                    "emblem-ok-symbolic".into()
+                } else if has_children {
+                    "go-next-symbolic".into()
+                } else {
+                    "application-menu-symbolic".into()
+                },
+                label,
+                destructive,
+                on_click: Box::new(move || {
+                    if !click_enabled {
+                        return;
+                    }
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as u32)
+                        .unwrap_or(0);
+                    let empty_data = "".to_variant();
+                    let _ = conn_c.call_sync(
+                        Some(&svc_c),
+                        &mpath_c,
+                        DBUSMENU_IFACE,
+                        "Event",
+                        Some(&(id, "clicked", empty_data, ts).to_variant()),
+                        None,
+                        gio::DBusCallFlags::NONE,
+                        400,
+                        gio::Cancellable::NONE,
+                    );
+                }),
+            });
+        }
+
+        if has_children {
+            parse_dbusmenu_children(conn, service, menu_path, &child, depth + 1, out);
+        }
+    }
+}
+
+fn clean_mnemonic(s: &str) -> String {
+    // Strip GTK/Qt single-underscore mnemonics while preserving doubled `__` -> `_`
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if chars.peek() == Some(&'_') {
+                chars.next();
+                out.push('_');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}

@@ -224,6 +224,20 @@ impl AppState {
         }
     }
 
+    pub fn reorder_pinned_to_index(&mut self, from_id: &str, target_idx: usize) -> bool {
+        let Some(from_pos) = self.config.pinned_apps.iter().position(|p| p == from_id) else {
+            return false;
+        };
+        let to_pos = target_idx.min(self.config.pinned_apps.len().saturating_sub(1));
+        if from_pos == to_pos {
+            return false;
+        }
+        let item = self.config.pinned_apps.remove(from_pos);
+        self.config.pinned_apps.insert(to_pos, item);
+        self.config.save();
+        true
+    }
+
     pub fn reorder_pinned(&mut self, from_id: &str, to_id: &str) -> bool {
         if from_id == to_id {
             return false;

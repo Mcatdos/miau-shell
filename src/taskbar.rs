@@ -6,6 +6,7 @@ use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_pins_change,
     notify_widgets_change, SharedState,
 };
+use crate::tray::{make_tray_icon_widget, TrayManager};
 use crate::windows::OpenWindow;
 use chrono::Local;
 use gtk4::gdk;
@@ -359,6 +360,97 @@ pub fn build_taskbar(
     sep2.add_css_class("dock-sep");
     bar.append(&sep2);
 
+    // 2b. System Tray (StatusNotifierItem + DBusMenu: MiauMouse, Discord, Telegram, Qt/GTK apps!)
+    let tray_mgr = TrayManager::new();
+    let tray_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    tray_box.add_css_class("tray-box");
+    tray_box.set_valign(gtk4::Align::Center);
+    let tray_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
+    tray_sep.add_css_class("dock-sep");
+    bar.append(&tray_box);
+    bar.append(&tray_sep);
+
+    let rebuild_tray: Rc<dyn Fn()> = {
+        let tm = tray_mgr.clone();
+        let tb = tray_box.clone();
+        let ts = tray_sep.clone();
+        let st_t = state.clone();
+        let win_t = win.clone();
+        let menu_t = ctx_menu.clone();
+        Rc::new(move || {
+            while let Some(c) = tb.first_child() {
+                tb.remove(&c);
+            }
+            let items = tm.items();
+            let has_items = !items.is_empty();
+            tb.set_visible(has_items);
+            ts.set_visible(has_items);
+            if !has_items {
+                return;
+            }
+            let tray_sz = (st_t.borrow().config.dock_icon_size - 10).clamp(16, 24);
+            for item in items {
+                let btn = gtk4::Button::new();
+                btn.add_css_class("tray-btn");
+                btn.set_valign(gtk4::Align::Center);
+                btn.set_tooltip_text(Some(&item.tooltip));
+                btn.set_child(Some(&make_tray_icon_widget(&item, tray_sz)));
+
+                // Left-click: Activate (or open menu if ItemIsMenu)
+                {
+                    let tm_l = tm.clone();
+                    let item_l = item.clone();
+                    let st_l = st_t.clone();
+                    let win_l = win_t.clone();
+                    let btn_l = btn.clone();
+                    let menu_l = menu_t.clone();
+                    btn.connect_clicked(move |_| {
+                        menu_l.hide();
+                        let (sx, sy) = compute_dock_anchor(&st_l, &win_l, &btn_l);
+                        tm_l.activate(&item_l, sx, sy, &menu_l);
+                    });
+                }
+
+                // Right-click: Live DBusMenu rendered in Liquid Glass!
+                {
+                    let rc = gtk4::GestureClick::new();
+                    rc.set_button(3);
+                    let tm_r = tm.clone();
+                    let item_r = item.clone();
+                    let st_r = st_t.clone();
+                    let win_r = win_t.clone();
+                    let btn_r = btn.clone();
+                    let menu_r = menu_t.clone();
+                    rc.connect_pressed(move |g, _, _, _| {
+                        g.set_state(gtk4::EventSequenceState::Claimed);
+                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &btn_r);
+                        tm_r.open_context_menu(&item_r, sx, sy, &menu_r);
+                    });
+                    btn.add_controller(rc);
+                }
+
+                tb.append(&btn);
+            }
+        })
+    };
+    rebuild_tray();
+    {
+        let rt = rebuild_tray.clone();
+        tray_mgr.connect_changed(move || rt());
+    }
+    // Lightweight periodic refresh for apps that update icons/tooltips dynamically
+    {
+        let tm_p = tray_mgr.clone();
+        let w_weak = win.downgrade();
+        glib::timeout_add_seconds_local(4, move || {
+            if w_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            tm_p.refresh();
+            glib::ControlFlow::Continue
+        });
+    }
+
     // 3. Widgets gallery quick button
     let widgets_btn = gtk4::Button::new();
     widgets_btn.add_css_class("dock-btn");
@@ -416,10 +508,209 @@ pub fn build_taskbar(
     }
     bar.append(&settings_btn);
 
+    // Floating non-interactive drag overlay for iOS/Android lifted icon preview!
+    let drag_overlay = gtk4::Fixed::new();
+    drag_overlay.set_can_target(false);
+    drag_overlay.set_hexpand(true);
+    drag_overlay.set_vexpand(true);
+
     overlay.set_child(Some(&glass_bg));
     overlay.add_overlay(&bar);
     overlay.set_measure_overlay(&bar, true);
+    overlay.add_overlay(&drag_overlay);
     win.set_child(Some(&overlay));
+
+    // Dynamic CSS provider for exact pixel shift distance during iOS/Android push-aside drag preview
+    let shift_css_provider = gtk4::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &shift_css_provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+    }
+
+    // Pinned button registry for live hit-testing & push-aside reordering
+    let pinned_buttons: Rc<RefCell<Vec<(String, String, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    // iOS / Android live push-aside reorder controller on stationary `tasks_strip`
+    {
+        struct DragReorderState {
+            drag_idx: usize,
+            drag_id: String,
+            drag_icon: String,
+            start_x: f64,
+            slot_step: f64,
+            active: bool,
+            target_idx: usize,
+            ghost: Option<gtk4::Box>,
+        }
+        let drag_st: Rc<RefCell<Option<DragReorderState>>> = Rc::new(RefCell::new(None));
+        let drag_ctrl = gtk4::GestureDrag::new();
+        drag_ctrl.set_button(1);
+        drag_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+
+        {
+            let pbtns = pinned_buttons.clone();
+            let strip_b = tasks_strip.clone();
+            let dst = drag_st.clone();
+            let css_p = shift_css_provider.clone();
+            drag_ctrl.connect_drag_begin(move |_, x, _y| {
+                let btns = pbtns.borrow();
+                if btns.len() < 2 {
+                    *dst.borrow_mut() = None;
+                    return;
+                }
+                let mut found = None;
+                let mut step = 44.0f64;
+                let mut prev_cx: Option<f64> = None;
+                for (i, (id, icon, btn)) in btns.iter().enumerate() {
+                    if let Some(b) = btn.compute_bounds(&strip_b) {
+                        let bx = b.x() as f64;
+                        let bw = b.width() as f64;
+                        let cx = bx + bw * 0.5;
+                        if let Some(pcx) = prev_cx {
+                            let d = (cx - pcx).abs();
+                            if d > 16.0 {
+                                step = d;
+                            }
+                        } else if bw > 16.0 {
+                            step = bw + 4.0;
+                        }
+                        prev_cx = Some(cx);
+                        if x >= bx - 2.0 && x <= bx + bw + 2.0 {
+                            found = Some((i, id.clone(), icon.clone()));
+                        }
+                    }
+                }
+                if let Some((idx, id, icon)) = found {
+                    let px = step.round() as i32;
+                    css_p.load_from_string(&format!(
+                        ".dock-shift-left {{ transform: translateX(-{px}px); }}\n\
+                         .dock-shift-right {{ transform: translateX({px}px); }}\n"
+                    ));
+                    *dst.borrow_mut() = Some(DragReorderState {
+                        drag_idx: idx,
+                        drag_id: id,
+                        drag_icon: icon,
+                        start_x: x,
+                        slot_step: step.max(24.0),
+                        active: false,
+                        target_idx: idx,
+                        ghost: None,
+                    });
+                } else {
+                    *dst.borrow_mut() = None;
+                }
+            });
+        }
+
+        {
+            let pbtns = pinned_buttons.clone();
+            let dst = drag_st.clone();
+            let strip_u = tasks_strip.clone();
+            let ov_u = overlay.clone();
+            let dov_u = drag_overlay.clone();
+            let st_u = state.clone();
+            let menu_u = ctx_menu.clone();
+            drag_ctrl.connect_drag_update(move |g, ox, _oy| {
+                let mut guard = dst.borrow_mut();
+                let Some(ds) = guard.as_mut() else {
+                    return;
+                };
+                if !ds.active {
+                    if ox.abs() < 6.0 {
+                        return;
+                    }
+                    ds.active = true;
+                    g.set_state(gtk4::EventSequenceState::Claimed);
+                    menu_u.hide();
+
+                    // Dim source slot and spawn lifted glowing floating icon!
+                    let icon_sz = st_u.borrow().config.dock_icon_size.clamp(18, 56);
+                    if let Some((_, _, src_btn)) = pbtns.borrow().get(ds.drag_idx) {
+                        src_btn.add_css_class("dock-dragging-source");
+                    }
+                    let ghost = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                    ghost.add_css_class("dock-drag-ghost");
+                    ghost.set_can_target(false);
+                    ghost.append(&make_app_icon(&ds.drag_icon, icon_sz));
+                    dov_u.put(&ghost, 0.0, 2.0);
+                    ds.ghost = Some(ghost);
+                }
+
+                // Move lifted ghost icon smoothly with cursor at 60 FPS!
+                let cur_x = ds.start_x + ox;
+                if let Some(ref ghost) = ds.ghost {
+                    let icon_sz = st_u.borrow().config.dock_icon_size.clamp(18, 56) as f64;
+                    let ghost_w = icon_sz + 14.0;
+                    if let Some((gx, _)) =
+                        strip_u.translate_coordinates(&ov_u, cur_x, strip_u.height() as f64 * 0.5)
+                    {
+                        let max_x = (ov_u.width() as f64 - ghost_w).max(0.0);
+                        let px = (gx - ghost_w * 0.5).clamp(0.0, max_x);
+                        let py = ((ov_u.height() as f64 - ghost_w) * 0.5 - 3.0).max(0.0);
+                        dov_u.move_(ghost, px, py);
+                    }
+                }
+
+                // Compute live target slot and push neighboring apps aside (iOS/Android preview!)
+                let btns = pbtns.borrow();
+                let n = btns.len();
+                let target = (ds.drag_idx as isize + (ox / ds.slot_step).round() as isize)
+                    .clamp(0, (n.saturating_sub(1)) as isize) as usize;
+                if target != ds.target_idx || ds.active {
+                    ds.target_idx = target;
+                    for (i, (_, _, b)) in btns.iter().enumerate() {
+                        if i == ds.drag_idx {
+                            b.remove_css_class("dock-shift-left");
+                            b.remove_css_class("dock-shift-right");
+                        } else if target > ds.drag_idx && i > ds.drag_idx && i <= target {
+                            b.add_css_class("dock-shift-left");
+                            b.remove_css_class("dock-shift-right");
+                        } else if target < ds.drag_idx && i >= target && i < ds.drag_idx {
+                            b.add_css_class("dock-shift-right");
+                            b.remove_css_class("dock-shift-left");
+                        } else {
+                            b.remove_css_class("dock-shift-left");
+                            b.remove_css_class("dock-shift-right");
+                        }
+                    }
+                }
+            });
+        }
+
+        {
+            let pbtns = pinned_buttons.clone();
+            let dst = drag_st.clone();
+            let dov_e = drag_overlay.clone();
+            let st_e = state.clone();
+            drag_ctrl.connect_drag_end(move |_, _, _| {
+                let finished = dst.borrow_mut().take();
+                for (_, _, b) in pbtns.borrow().iter() {
+                    b.remove_css_class("dock-dragging-source");
+                    b.remove_css_class("dock-shift-left");
+                    b.remove_css_class("dock-shift-right");
+                }
+                if let Some(ds) = finished {
+                    if let Some(ghost) = ds.ghost {
+                        dov_e.remove(&ghost);
+                    }
+                    if ds.active && ds.target_idx != ds.drag_idx {
+                        let moved = st_e
+                            .borrow_mut()
+                            .reorder_pinned_to_index(&ds.drag_id, ds.target_idx);
+                        if moved {
+                            notify_pins_change(&st_e);
+                        }
+                    }
+                }
+            });
+        }
+
+        tasks_strip.add_controller(drag_ctrl);
+    }
 
     // Apply layout (icon size, padding, dock width, bottom margin, KDE system icons)
     let apply_layout: Rc<dyn Fn()> = {
@@ -508,10 +799,12 @@ pub fn build_taskbar(
         let win_c = win.clone();
         let menu_c = ctx_menu.clone();
         let anim_c = animator.clone();
+        let pbtns_c = pinned_buttons.clone();
         Rc::new(move || {
             while let Some(child) = strip_c.first_child() {
                 strip_c.remove(&child);
             }
+            pbtns_c.borrow_mut().clear();
 
             let (pinned_ids, open_windows, icon_sz, show_titles) = {
                 let st = state_p.borrow();
@@ -759,59 +1052,11 @@ pub fn build_taskbar(
                     btn.add_controller(rc);
                 }
 
-                // Drag-and-drop reordering of pinned icons on the taskbar!
-                {
-                    let drag_src = gtk4::DragSource::new();
-                    drag_src.set_actions(gdk::DragAction::MOVE);
-                    let drag_id = desktop_app.id.clone();
-                    drag_src.connect_prepare(move |_, _, _| {
-                        Some(gdk::ContentProvider::for_value(&drag_id.to_value()))
-                    });
-                    let drag_icon = desktop_app.icon.clone();
-                    drag_src.connect_drag_begin(move |src, _| {
-                        if let Some(display) = gdk::Display::default() {
-                            let theme = gtk4::IconTheme::for_display(&display);
-                            let paintable = theme.lookup_icon(
-                                &drag_icon,
-                                &[],
-                                36,
-                                1,
-                                gtk4::TextDirection::Ltr,
-                                gtk4::IconLookupFlags::empty(),
-                            );
-                            src.set_icon(Some(&paintable), 18, 18);
-                        }
-                    });
-                    btn.add_controller(drag_src);
-
-                    let drop_target =
-                        gtk4::DropTarget::new(glib::Type::STRING, gdk::DragAction::MOVE);
-                    let btn_enter = btn.clone();
-                    drop_target.connect_enter(move |_, _, _| {
-                        btn_enter.add_css_class("dock-drop-target");
-                        gdk::DragAction::MOVE
-                    });
-                    let btn_leave = btn.clone();
-                    drop_target.connect_leave(move |_| {
-                        btn_leave.remove_css_class("dock-drop-target");
-                    });
-                    let st_drop = state_p.clone();
-                    let target_id = desktop_app.id.clone();
-                    let btn_drop = btn.clone();
-                    drop_target.connect_drop(move |_, value, _, _| {
-                        btn_drop.remove_css_class("dock-drop-target");
-                        if let Ok(from_id) = value.get::<String>() {
-                            let moved = st_drop.borrow_mut().reorder_pinned(&from_id, &target_id);
-                            if moved {
-                                notify_pins_change(&st_drop);
-                                return true;
-                            }
-                        }
-                        false
-                    });
-                    btn.add_controller(drop_target);
-                }
-
+                pbtns_c.borrow_mut().push((
+                    desktop_app.id.clone(),
+                    desktop_app.icon.clone(),
+                    btn.clone(),
+                ));
                 strip_c.append(&btn);
             }
 

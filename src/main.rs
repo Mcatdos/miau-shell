@@ -11,6 +11,7 @@ mod plasmoids;
 mod settings;
 mod state;
 mod taskbar;
+mod tray;
 mod wallpaper;
 mod windows;
 
@@ -28,28 +29,63 @@ window.transparent-window {
     background: transparent;
 }
 
+/* 1px CSS blur triggers KWin's full GPU Kawase blur via ext_background_effect_v1
+   while avoiding an expensive 26px software CPU blur inside GTK4's Cairo backend! */
 .live-blur-dock {
     background: transparent;
-    backdrop-filter: blur(22px);
+    backdrop-filter: blur(1px);
     border-radius: 9999px;
 }
 
 .live-blur-dock-flat {
     background: transparent;
-    backdrop-filter: blur(22px);
+    backdrop-filter: blur(1px);
     border-radius: 0px;
 }
 
 .live-blur-launcher {
     background: transparent;
-    backdrop-filter: blur(26px);
+    backdrop-filter: blur(1px);
     border-radius: 26px;
 }
 
 .live-blur-menu {
     background: transparent;
-    backdrop-filter: blur(22px);
+    backdrop-filter: blur(1px);
     border-radius: 18px;
+}
+
+.tray-box {
+    padding: 0 2px;
+}
+
+.tray-btn {
+    background: transparent;
+    border: none;
+    border-radius: 9999px;
+    padding: 4px;
+    min-width: 26px;
+    min-height: 26px;
+    transition: transform 140ms ease, background 120ms ease;
+}
+
+.tray-btn:hover {
+    background: rgba(255, 255, 255, 0.22);
+    transform: scale(1.14);
+}
+
+.dock-dragging-source {
+    opacity: 0.16;
+    transform: scale(0.70);
+}
+
+.dock-drag-ghost {
+    background: rgba(56, 189, 248, 0.28);
+    border: 1.5px solid rgba(125, 211, 252, 0.85);
+    border-radius: 14px;
+    padding: 5px;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45), 0 0 14px rgba(56, 189, 248, 0.45);
+    transform: scale(1.16);
 }
 
 .dock-scroll {
