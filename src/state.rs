@@ -1,6 +1,7 @@
 use crate::apps::{pick_default_pinned, scan_applications, DesktopApp};
 use crate::icons::{apply_kde_icon_theme, make_themed_icon};
 use crate::liquid_glass::{DesktopWidgetConfig, DesktopWidgetKind, DispMapCache, ShellConfig};
+use crate::plasma_import::read_plasma_pinned_apps;
 use crate::plasmoids::{scan_kde_plasmoids, KdePlasmoidInfo};
 use crate::wallpaper::{BackdropPyramid, ImageBuf};
 use crate::windows::{OpenWindow, WindowTracker};
@@ -37,7 +38,12 @@ impl AppState {
         let apps = scan_applications();
         let plasmoids = scan_kde_plasmoids();
         if config.pinned_apps.is_empty() {
-            config.pinned_apps = pick_default_pinned(&apps);
+            let from_plasma = read_plasma_pinned_apps(&apps);
+            config.pinned_apps = if !from_plasma.is_empty() {
+                from_plasma
+            } else {
+                pick_default_pinned(&apps)
+            };
             config.save();
         }
         let backdrop = BackdropPyramid::load_for_screen(
@@ -157,6 +163,32 @@ impl AppState {
                 self.config.save();
             }
         }
+    }
+
+    /// Imports pinned apps from KDE PlasmaShell (`plasma-org.kde.plasma.desktop-appletsrc`).
+    /// When `replace` is true, replaces `pinned_apps`; otherwise appends missing apps.
+    pub fn import_plasma_pinned(&mut self, replace: bool) -> usize {
+        let imported = read_plasma_pinned_apps(&self.apps);
+        if imported.is_empty() {
+            return 0;
+        }
+        if replace {
+            let count = imported.len();
+            self.config.pinned_apps = imported;
+            self.config.save();
+            return count;
+        }
+        let mut added = 0;
+        for id in imported {
+            if !self.config.pinned_apps.contains(&id) {
+                self.config.pinned_apps.push(id);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.config.save();
+        }
+        added
     }
 
     pub fn add_desktop_widget(&mut self, kind: DesktopWidgetKind, w: i32, h: i32) {

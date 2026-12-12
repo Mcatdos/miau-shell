@@ -2,8 +2,10 @@ mod apps;
 mod context_menu;
 mod desktop;
 mod icons;
+mod launch_anim;
 mod launcher;
 mod liquid_glass;
+mod plasma_import;
 mod plasmoids;
 mod settings;
 mod state;
@@ -395,8 +397,10 @@ fn main() {
         let (sw, sh) = detect_primary_screen_size();
         let shared = state::AppState::new(sw, sh);
         let ctx_menu = context_menu::GlassContextMenu::new(app, shared.clone());
+        let animator = launch_anim::LaunchAnimator::new(app, shared.clone());
 
-        let settings_win = settings::build_settings_window(app, shared.clone());
+        let settings_win =
+            settings::build_settings_window(app, shared.clone(), animator.clone());
         let on_open_settings: Rc<dyn Fn()> = {
             let s_win = settings_win.clone();
             Rc::new(move || s_win.present())
@@ -412,6 +416,7 @@ fn main() {
             app,
             shared.clone(),
             ctx_menu.clone(),
+            animator.clone(),
             on_open_settings.clone(),
         );
         let on_toggle_launcher: Rc<dyn Fn()> = {
@@ -429,6 +434,7 @@ fn main() {
             app,
             shared.clone(),
             ctx_menu.clone(),
+            animator.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
@@ -441,6 +447,7 @@ fn main() {
             app,
             shared.clone(),
             ctx_menu,
+            animator,
             on_toggle_launcher,
             on_open_widgets,
             on_open_settings,

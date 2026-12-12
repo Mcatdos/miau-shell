@@ -1,4 +1,5 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{render_liquid_panel, DesktopWidgetKind, GlassMaterial, Surface};
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_pins_change, notify_widgets_change, SharedState,
@@ -17,6 +18,7 @@ pub fn build_launcher(
     app: &gtk4::Application,
     state: SharedState,
     ctx_menu: GlassContextMenu,
+    animator: LaunchAnimator,
     on_open_settings: Rc<dyn Fn()>,
 ) -> gtk4::Window {
     let win = gtk4::Window::builder()
@@ -162,6 +164,7 @@ pub fn build_launcher(
         let flow_c = flow.clone();
         let win_c = win.clone();
         let menu_c = ctx_menu.clone();
+        let anim_c = animator.clone();
         let q_ref = current_query.clone();
         Rc::new(move || {
             while let Some(child) = flow_c.first_child() {
@@ -218,14 +221,32 @@ pub fn build_launcher(
 
                 tile.set_child(Some(&tile_box));
 
-                // Left click: launch app and hide launcher
+                // Left click: launch app with custom curve/color animation and hide launcher
                 let app_to_run = app_entry.clone();
                 let win_hide = win_c.clone();
                 let menu_h = menu_c.clone();
+                let anim_l = anim_c.clone();
+                let st_l = state_p.clone();
+                let tile_l = tile.clone();
                 tile.connect_clicked(move |_| {
                     menu_h.hide();
-                    app_to_run.launch();
+                    let (sw, sh) = {
+                        let st = st_l.borrow();
+                        (st.screen_w as f64, st.screen_h as f64)
+                    };
+                    let l_left = (sw - LAUNCHER_W as f64) * 0.5;
+                    let l_top = sh - LAUNCHER_H as f64 - LAUNCHER_MARGIN_BOTTOM as f64;
+                    let (ox, oy) = tile_l
+                        .compute_bounds(&win_hide)
+                        .map(|r| {
+                            (
+                                l_left + r.x() as f64 + r.width() as f64 * 0.5,
+                                l_top + r.y() as f64 + r.height() as f64 * 0.5,
+                            )
+                        })
+                        .unwrap_or((sw * 0.5, sh * 0.5));
                     win_hide.set_visible(false);
+                    anim_l.launch_app(app_to_run.clone(), ox, oy, 46.0);
                 });
 
                 // Right click: PlasmaShell-style Liquid Glass Context Menu!

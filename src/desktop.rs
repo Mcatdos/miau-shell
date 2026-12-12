@@ -1,4 +1,5 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{
     render_liquid_panel, DesktopWidgetConfig, DesktopWidgetKind, GlassMaterial, Surface,
 };
@@ -21,6 +22,7 @@ pub fn build_desktop(
     app: &gtk4::Application,
     state: SharedState,
     ctx_menu: GlassContextMenu,
+    animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -34,7 +36,8 @@ pub fn build_desktop(
 
     if gtk4_layer_shell::is_supported() {
         win.init_layer_shell();
-        win.set_namespace(Some("miau-shell-desktop"));
+        // KWin 6 classifies layer-shell namespace "desktop" as WindowType::Desktop
+        win.set_namespace(Some("desktop"));
         win.set_layer(Layer::Background);
         win.set_anchor(Edge::Top, true);
         win.set_anchor(Edge::Bottom, true);
@@ -186,6 +189,7 @@ pub fn build_desktop(
         let state_w = state.clone();
         let canvas_c = canvas.clone();
         let areas_c = widget_draw_areas.clone();
+        let anim_c = animator.clone();
         Rc::new(move || {
             while let Some(child) = canvas_c.first_child() {
                 canvas_c.remove(&child);
@@ -195,7 +199,7 @@ pub fn build_desktop(
             let widgets_list = state_w.borrow().config.desktop_widgets.clone();
             for wcfg in widgets_list {
                 let (widget_node, glass_area) =
-                    build_single_desktop_widget(&wcfg, &canvas_c, state_w.clone());
+                    build_single_desktop_widget(&wcfg, &canvas_c, state_w.clone(), anim_c.clone());
                 canvas_c.put(&widget_node, wcfg.x, wcfg.y);
                 areas_c.borrow_mut().push(glass_area);
             }
@@ -243,6 +247,7 @@ fn build_single_desktop_widget(
     cfg: &DesktopWidgetConfig,
     canvas: &gtk4::Fixed,
     state: SharedState,
+    animator: LaunchAnimator,
 ) -> (gtk4::Overlay, gtk4::DrawingArea) {
     let overlay = gtk4::Overlay::new();
     overlay.set_size_request(cfg.w, cfg.h);
@@ -532,7 +537,13 @@ fn build_single_desktop_widget(
                 l.set_max_width_chars(12);
                 bx.append(&l);
                 btn.set_child(Some(&bx));
-                btn.connect_clicked(move |_| app_entry.launch());
+                let pos_a = pos.clone();
+                let w_half = cfg.w as f64 * 0.5;
+                let h_half = cfg.h as f64 * 0.5;
+                btn.connect_clicked(move |_| {
+                    let (px, py) = *pos_a.borrow();
+                    animator.launch_app(app_entry.clone(), px + w_half, py + h_half, 48.0);
+                });
                 content.append(&btn);
             } else {
                 content.append(&gtk4::Label::new(Some(app_id)));

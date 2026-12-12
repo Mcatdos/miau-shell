@@ -1,5 +1,6 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::icons::make_first_available_icon;
+use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{render_liquid_panel, DesktopWidgetKind, GlassMaterial, Surface};
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_pins_change,
@@ -17,6 +18,7 @@ pub fn build_taskbar(
     app: &gtk4::Application,
     state: SharedState,
     ctx_menu: GlassContextMenu,
+    animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -31,7 +33,9 @@ pub fn build_taskbar(
 
     if gtk4_layer_shell::is_supported() {
         win.init_layer_shell();
-        win.set_namespace(Some("miau-shell-taskbar"));
+        // KWin 6 classifies layer-shell namespace "dock" as WindowType::Dock (w.dock == true),
+        // enabling automatic panel collision with Natsuki Pet and Plasma/KWin tools!
+        win.set_namespace(Some("dock"));
         win.set_layer(Layer::Top);
         win.set_anchor(Edge::Bottom, true);
         let mb = state.borrow().config.dock_margin_bottom;
@@ -168,6 +172,18 @@ pub fn build_taskbar(
                     },
                 },
                 ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
+                    icon: "document-import".into(),
+                    label: "Importar apps fijadas de PlasmaShell".into(),
+                    destructive: false,
+                    on_click: {
+                        let st = st_p.clone();
+                        Box::new(move || {
+                            st.borrow_mut().import_plasma_pinned(true);
+                            notify_pins_change(&st);
+                        })
+                    },
+                },
                 ContextMenuEntry::Action {
                     icon: "view-refresh".into(),
                     label: "Recargar tema de iconos KDE".into(),
@@ -378,6 +394,7 @@ pub fn build_taskbar(
         let strip_c = tasks_strip.clone();
         let win_c = win.clone();
         let menu_c = ctx_menu.clone();
+        let anim_c = animator.clone();
         Rc::new(move || {
             while let Some(child) = strip_c.first_child() {
                 strip_c.remove(&child);
@@ -433,35 +450,43 @@ pub fn build_taskbar(
                 );
                 btn.set_tooltip_text(Some(&title_text));
 
-                // Left click: focus/minimize if running, else launch
+                // Left click: focus/minimize if running, else launch with custom animation!
                 {
                     let st_l = state_p.clone();
                     let app_l = desktop_app.clone();
                     let win_id = matching.first().map(|w| w.id.clone());
                     let menu_h = menu_c.clone();
+                    let anim_l = anim_c.clone();
+                    let win_l = win_c.clone();
+                    let btn_l = btn.clone();
                     btn.connect_clicked(move |_| {
                         menu_h.hide();
                         if let Some(wid) = &win_id {
                             st_l.borrow().window_tracker.toggle_or_activate(wid);
                         } else {
-                            app_l.launch();
+                            let (ox, oy) = compute_dock_icon_center(&st_l, &win_l, &btn_l);
+                            anim_l.launch_app(app_l.clone(), ox, oy, icon_sz as f64);
                         }
                     });
                 }
 
-                // Middle click: close if running, else launch new window
+                // Middle click: close if running, else launch new window with animation
                 {
                     let mid = gtk4::GestureClick::new();
                     mid.set_button(2);
                     let st_m = state_p.clone();
                     let app_m = desktop_app.clone();
                     let first_wid = matching.first().map(|w| w.id.clone());
+                    let anim_m = anim_c.clone();
+                    let win_m = win_c.clone();
+                    let btn_m = btn.clone();
                     mid.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
                         if let Some(wid) = &first_wid {
                             st_m.borrow().window_tracker.close(wid);
                         } else {
-                            app_m.launch();
+                            let (ox, oy) = compute_dock_icon_center(&st_m, &win_m, &btn_m);
+                            anim_m.launch_app(app_m.clone(), ox, oy, icon_sz as f64);
                         }
                     });
                     btn.add_controller(mid);
@@ -850,6 +875,33 @@ pub fn build_taskbar(
     }
 
     win
+}
+
+fn compute_dock_icon_center(
+    state: &SharedState,
+    win: &gtk4::ApplicationWindow,
+    btn: &gtk4::Button,
+) -> (f64, f64) {
+    let (sw, sh, mb) = {
+        let st = state.borrow();
+        (
+            st.screen_w as f64,
+            st.screen_h as f64,
+            st.config.dock_margin_bottom as f64,
+        )
+    };
+    let dock_w = win.width().max(300) as f64;
+    let dock_h = win.height().max(52) as f64;
+    let dock_left = (sw - dock_w) * 0.5;
+    let dock_top = sh - mb - dock_h;
+    if let Some(r) = btn.compute_bounds(win) {
+        (
+            dock_left + r.x() as f64 + r.width() as f64 * 0.5,
+            dock_top + r.y() as f64 + r.height() as f64 * 0.5,
+        )
+    } else {
+        (sw * 0.5, dock_top + dock_h * 0.5)
+    }
 }
 
 fn compute_dock_anchor(

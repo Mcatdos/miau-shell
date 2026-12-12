@@ -198,6 +198,125 @@ fn default_desktop_widgets() -> Vec<DesktopWidgetConfig> {
     ]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimCurve {
+    Spring,
+    EaseOutExpo,
+    EaseOutCubic,
+    EaseInOutQuart,
+    BackOut,
+    CustomBezier,
+}
+
+impl AnimCurve {
+    pub const ALL: [AnimCurve; 6] = [
+        AnimCurve::Spring,
+        AnimCurve::EaseOutExpo,
+        AnimCurve::EaseOutCubic,
+        AnimCurve::EaseInOutQuart,
+        AnimCurve::BackOut,
+        AnimCurve::CustomBezier,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AnimCurve::Spring => "Resorte",
+            AnimCurve::EaseOutExpo => "Expo suave",
+            AnimCurve::EaseOutCubic => "Cúbica",
+            AnimCurve::EaseInOutQuart => "Suave In/Out",
+            AnimCurve::BackOut => "Elástica",
+            AnimCurve::CustomBezier => "Bézier libre",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchColorMode {
+    AutoFromIcon,
+    Accent,
+    Aurora,
+}
+
+impl LaunchColorMode {
+    pub const ALL: [LaunchColorMode; 3] = [
+        LaunchColorMode::AutoFromIcon,
+        LaunchColorMode::Accent,
+        LaunchColorMode::Aurora,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LaunchColorMode::AutoFromIcon => "Color del ícono",
+            LaunchColorMode::Accent => "Personalizado",
+            LaunchColorMode::Aurora => "Aurora",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchStyle {
+    ColorBloom,
+    MorphCard,
+    RippleGlow,
+}
+
+impl LaunchStyle {
+    pub const ALL: [LaunchStyle; 3] = [
+        LaunchStyle::ColorBloom,
+        LaunchStyle::MorphCard,
+        LaunchStyle::RippleGlow,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LaunchStyle::ColorBloom => "Difuminado color",
+            LaunchStyle::MorphCard => "Tarjeta iOS",
+            LaunchStyle::RippleGlow => "Onda luminosa",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnimationConfig {
+    pub enabled: bool,
+    pub curve: AnimCurve,
+    pub duration_ms: u32,
+    pub spring_stiffness: f32,
+    pub spring_damping: f32,
+    pub bezier_p1x: f32,
+    pub bezier_p1y: f32,
+    pub bezier_p2x: f32,
+    pub bezier_p2y: f32,
+    pub color_fade_enabled: bool,
+    pub color_mode: LaunchColorMode,
+    pub custom_color: [u8; 3],
+    pub color_blur_spread: f32,
+    pub color_opacity: f32,
+    pub launch_style: LaunchStyle,
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            curve: AnimCurve::Spring,
+            duration_ms: 420,
+            spring_stiffness: 400.0,
+            spring_damping: 0.75,
+            bezier_p1x: 0.22,
+            bezier_p1y: 1.0,
+            bezier_p2x: 0.36,
+            bezier_p2y: 1.0,
+            color_fade_enabled: true,
+            color_mode: LaunchColorMode::AutoFromIcon,
+            custom_color: [255, 126, 179], // Rosa Natsuki
+            color_blur_spread: 0.65,
+            color_opacity: 0.78,
+            launch_style: LaunchStyle::ColorBloom,
+        }
+    }
+}
+
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShellConfig {
@@ -222,6 +341,8 @@ pub struct ShellConfig {
     pub desktop_enabled: bool,
     #[serde(default = "default_desktop_widgets")]
     pub desktop_widgets: Vec<DesktopWidgetConfig>,
+    #[serde(default)]
+    pub animation: AnimationConfig,
 }
 
 impl Default for ShellConfig {
@@ -245,6 +366,7 @@ impl Default for ShellConfig {
             show_window_titles: false,
             desktop_enabled: true,
             desktop_widgets: default_desktop_widgets(),
+            animation: AnimationConfig::default(),
         }
     }
 }
