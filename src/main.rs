@@ -1,14 +1,21 @@
 mod apps;
+mod desktop;
+mod icons;
 mod launcher;
 mod liquid_glass;
+mod plasmoids;
 mod settings;
 mod state;
 mod taskbar;
 mod wallpaper;
+mod windows;
 
 use gtk4::gdk;
+use gtk4::glib;
 use gtk4::prelude::*;
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 const APP_ID: &str = "dev.obed.MiauShell";
 
@@ -17,13 +24,15 @@ window.transparent-window {
     background: transparent;
 }
 
+.dock-scroll {
+    background: transparent;
+}
+
 .dock-btn {
     background: transparent;
     border: none;
-    border-radius: 14px;
-    padding: 6px;
-    min-width: 42px;
-    min-height: 42px;
+    border-radius: 12px;
+    padding: 4px 6px;
     color: rgba(255, 255, 255, 0.95);
     transition: all 140ms ease;
 }
@@ -36,11 +45,51 @@ window.transparent-window {
     background: rgba(255, 255, 255, 0.28);
 }
 
+.task-running {
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.task-active {
+    background: rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+}
+
+.task-minimized {
+    opacity: 0.65;
+}
+
+.task-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.94);
+}
+
+.task-dot-active {
+    min-width: 14px;
+    min-height: 3px;
+    border-radius: 2px;
+    background: #38BDF8;
+}
+
+.task-dot-open {
+    min-width: 5px;
+    min-height: 3px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.72);
+}
+
 .light-glass-text .dock-btn,
 .light-glass-text .dock-time,
 .light-glass-text .dock-date,
+.light-glass-text .task-title,
 .light-glass-text .app-tile-label,
-.light-glass-text .launcher-hint {
+.light-glass-text .launcher-hint,
+.light-glass-text .desktop-widget-header,
+.light-glass-text .widget-clock-time,
+.light-glass-text .widget-clock-date,
+.light-glass-text .widget-stat,
+.light-glass-text .widget-media-title,
+.light-glass-text .widget-media-artist {
     color: rgba(20, 20, 24, 0.92);
 }
 
@@ -48,11 +97,19 @@ window.transparent-window {
     background: rgba(0, 0, 0, 0.10);
 }
 
+.light-glass-text .task-active {
+    background: rgba(0, 0, 0, 0.14);
+}
+
+.light-glass-text .task-dot-open {
+    background: rgba(20, 20, 24, 0.55);
+}
+
 .dock-sep {
     background: rgba(255, 255, 255, 0.25);
     min-width: 1px;
-    margin-top: 8px;
-    margin-bottom: 8px;
+    margin-top: 6px;
+    margin-bottom: 6px;
 }
 
 .dock-clock {
@@ -62,7 +119,7 @@ window.transparent-window {
 
 .dock-time {
     font-weight: 700;
-    font-size: 14px;
+    font-size: 13px;
     color: rgba(255, 255, 255, 0.96);
 }
 
@@ -133,6 +190,66 @@ window.transparent-window {
 .app-tile-label {
     font-size: 12px;
     color: rgba(255, 255, 255, 0.94);
+}
+
+.desktop-widget-header {
+    font-size: 11px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.desktop-widget-close {
+    background: transparent;
+    border: none;
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0 5px;
+    border-radius: 10px;
+    color: rgba(255, 255, 255, 0.65);
+}
+
+.desktop-widget-close:hover {
+    background: rgba(255, 69, 58, 0.75);
+    color: white;
+}
+
+.widget-clock-time {
+    font-size: 38px;
+    font-weight: 800;
+    color: rgba(255, 255, 255, 0.98);
+}
+
+.widget-clock-date {
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.80);
+}
+
+.widget-stat {
+    font-size: 14px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.widget-media-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.96);
+}
+
+.widget-media-artist {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.76);
+}
+
+.widget-note-view {
+    background: transparent;
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 13px;
+}
+
+.widget-note-view text {
+    background: transparent;
+    color: inherit;
 }
 
 .settings-title {
@@ -220,9 +337,13 @@ fn main() {
         let settings_win = settings::build_settings_window(app, shared.clone());
         let on_open_settings: Rc<dyn Fn()> = {
             let s_win = settings_win.clone();
-            Rc::new(move || {
-                s_win.present();
-            })
+            Rc::new(move || s_win.present())
+        };
+
+        let widgets_win = desktop::build_widgets_gallery(app, shared.clone());
+        let on_open_widgets: Rc<dyn Fn()> = {
+            let w_win = widgets_win.clone();
+            Rc::new(move || w_win.present())
         };
 
         let launcher_win =
@@ -238,13 +359,37 @@ fn main() {
             })
         };
 
+        let desktop_win = desktop::build_desktop(
+            app,
+            shared.clone(),
+            on_open_widgets.clone(),
+            on_open_settings.clone(),
+        );
+        if shared.borrow().config.desktop_enabled {
+            desktop_win.present();
+        }
+
         let taskbar_win = taskbar::build_taskbar(
             app,
             shared.clone(),
             on_toggle_launcher,
+            on_open_widgets,
             on_open_settings,
         );
         taskbar_win.present();
+
+        // Sync open windows from KWin Wayland / Hyprland background thread into GTK UI
+        let last_win_ver = Rc::new(Cell::new(0u64));
+        let st_poll = shared.clone();
+        glib::timeout_add_local(Duration::from_millis(120), move || {
+            let (ver, list) = st_poll.borrow().window_tracker.snapshot();
+            if ver != last_win_ver.get() {
+                last_win_ver.set(ver);
+                st_poll.borrow_mut().open_windows = list;
+                state::notify_windows_change(&st_poll);
+            }
+            glib::ControlFlow::Continue
+        });
     });
 
     app.run();

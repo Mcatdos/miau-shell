@@ -1,0 +1,932 @@
+use crate::liquid_glass::{
+    render_liquid_panel, DesktopWidgetConfig, DesktopWidgetKind, GlassMaterial, Surface,
+};
+use crate::state::{
+    image_buf_to_texture, make_app_icon, notify_layout_change, notify_visual_change,
+    notify_widgets_change, SharedState,
+};
+use chrono::Local;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::RefCell;
+use std::fs;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+
+/// Fullscreen Wayland Background desktop surface: renders the wallpaper + draggable
+/// Liquid Glass widgets, KDE Plasmoids, and app shortcuts + right-click desktop menu.
+pub fn build_desktop(
+    app: &gtk4::Application,
+    state: SharedState,
+    on_open_widgets: Rc<dyn Fn()>,
+    on_open_settings: Rc<dyn Fn()>,
+) -> gtk4::Window {
+    let win = gtk4::Window::builder()
+        .application(app)
+        .title("MiauShell Desktop")
+        .decorated(false)
+        .build();
+    win.add_css_class("transparent-window");
+
+    if gtk4_layer_shell::is_supported() {
+        win.init_layer_shell();
+        win.set_namespace(Some("miau-shell-desktop"));
+        win.set_layer(Layer::Background);
+        win.set_anchor(Edge::Top, true);
+        win.set_anchor(Edge::Bottom, true);
+        win.set_anchor(Edge::Left, true);
+        win.set_anchor(Edge::Right, true);
+        win.set_exclusive_zone(-1);
+        win.set_keyboard_mode(KeyboardMode::OnDemand);
+    }
+
+    let overlay = gtk4::Overlay::new();
+
+    // 1. Fullscreen Wallpaper surface
+    let wall_area = gtk4::DrawingArea::new();
+    wall_area.set_hexpand(true);
+    wall_area.set_vexpand(true);
+    {
+        let st_c = state.clone();
+        wall_area.set_draw_func(move |_area, cr, width, height| {
+            if width < 4 || height < 4 {
+                return;
+            }
+            let sharp = st_c.borrow().backdrop.sharp.clone();
+            let tex = image_buf_to_texture(&sharp);
+            let snap = gtk4::Snapshot::new();
+            snap.append_texture(
+                &tex,
+                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
+            );
+            if let Some(node) = snap.to_node() {
+                node.draw(cr);
+            }
+        });
+    }
+
+    // 2. Draggable desktop widgets canvas
+    let canvas = gtk4::Fixed::new();
+    canvas.set_hexpand(true);
+    canvas.set_vexpand(true);
+
+    // 3. Right-click desktop context menu
+    let menu_pop = gtk4::Popover::new();
+    menu_pop.set_parent(&canvas);
+    menu_pop.set_has_arrow(false);
+    let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    menu_box.set_margin_top(6);
+    menu_box.set_margin_bottom(6);
+    menu_box.set_margin_start(6);
+    menu_box.set_margin_end(6);
+
+    let add_w_btn = gtk4::Button::with_label("＋ Agregar widgets (KDE / Apps / Cristal)");
+    add_w_btn.add_css_class("flat");
+    {
+        let pop = menu_pop.clone();
+        let cb = on_open_widgets.clone();
+        add_w_btn.connect_clicked(move |_| {
+            pop.popdown();
+            cb();
+        });
+    }
+    menu_box.append(&add_w_btn);
+
+    let pick_bg_btn = gtk4::Button::with_label("🖼 Cambiar fondo de pantalla...");
+    pick_bg_btn.add_css_class("flat");
+    {
+        let pop = menu_pop.clone();
+        let win_p = win.clone();
+        let st_p = state.clone();
+        pick_bg_btn.connect_clicked(move |_| {
+            pop.popdown();
+            let dialog = gtk4::FileDialog::builder()
+                .title("Elegir fondo de pantalla")
+                .build();
+            let st2 = st_p.clone();
+            dialog.open(Some(&win_p), gtk4::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        {
+                            let mut s = st2.borrow_mut();
+                            s.config.custom_wallpaper =
+                                Some(path.to_string_lossy().to_string());
+                            s.config.save();
+                            s.reload_wallpaper();
+                        }
+                        notify_visual_change(&st2);
+                    }
+                }
+            });
+        });
+    }
+    menu_box.append(&pick_bg_btn);
+
+    let cfg_btn = gtk4::Button::with_label("⚙ Configurar Cristal Líquido y Barra");
+    cfg_btn.add_css_class("flat");
+    {
+        let pop = menu_pop.clone();
+        let cb = on_open_settings.clone();
+        cfg_btn.connect_clicked(move |_| {
+            pop.popdown();
+            cb();
+        });
+    }
+    menu_box.append(&cfg_btn);
+
+    let reload_icons_btn = gtk4::Button::with_label("🔄 Recargar tema de iconos KDE");
+    reload_icons_btn.add_css_class("flat");
+    {
+        let pop = menu_pop.clone();
+        let st_r = state.clone();
+        reload_icons_btn.connect_clicked(move |_| {
+            pop.popdown();
+            st_r.borrow_mut().reload_kde_icons();
+            notify_layout_change(&st_r);
+            notify_widgets_change(&st_r);
+        });
+    }
+    menu_box.append(&reload_icons_btn);
+
+    menu_pop.set_child(Some(&menu_box));
+
+    let right_click = gtk4::GestureClick::new();
+    right_click.set_button(3);
+    {
+        let pop = menu_pop.clone();
+        right_click.connect_pressed(move |_, _, x, y| {
+            pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            pop.popup();
+        });
+    }
+    wall_area.add_controller(right_click);
+
+    // Rebuild all desktop widgets on canvas
+    let widget_draw_areas: Rc<RefCell<Vec<gtk4::DrawingArea>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let rebuild_widgets: Rc<dyn Fn()> = {
+        let state_w = state.clone();
+        let canvas_c = canvas.clone();
+        let areas_c = widget_draw_areas.clone();
+        Rc::new(move || {
+            while let Some(child) = canvas_c.first_child() {
+                // Keep our popover child attached
+                if child.is::<gtk4::Popover>() {
+                    if let Some(next) = child.next_sibling() {
+                        canvas_c.remove(&next);
+                    } else {
+                        break;
+                    }
+                } else {
+                    canvas_c.remove(&child);
+                }
+            }
+            areas_c.borrow_mut().clear();
+
+            let widgets_list = state_w.borrow().config.desktop_widgets.clone();
+            for wcfg in widgets_list {
+                let (widget_node, glass_area) =
+                    build_single_desktop_widget(&wcfg, &canvas_c, state_w.clone());
+                canvas_c.put(&widget_node, wcfg.x, wcfg.y);
+                areas_c.borrow_mut().push(glass_area);
+            }
+        })
+    };
+
+    rebuild_widgets();
+
+    overlay.set_child(Some(&wall_area));
+    overlay.add_overlay(&canvas);
+    win.set_child(Some(&overlay));
+
+    // Register listeners
+    {
+        let wall_c = wall_area.clone();
+        let areas_c = widget_draw_areas.clone();
+        let win_c = win.clone();
+        let st_c = state.clone();
+        let on_vis = Rc::new(move || {
+            let (dark, enabled) = {
+                let st = st_c.borrow();
+                (st.config.dark, st.config.desktop_enabled)
+            };
+            win_c.set_visible(enabled);
+            if dark {
+                win_c.remove_css_class("light-glass-text");
+            } else {
+                win_c.add_css_class("light-glass-text");
+            }
+            wall_c.queue_draw();
+            for a in areas_c.borrow().iter() {
+                a.queue_draw();
+            }
+        });
+        on_vis();
+        let mut st = state.borrow_mut();
+        st.on_change.push(on_vis);
+        st.on_widgets_change.push(rebuild_widgets);
+    }
+
+    win
+}
+
+fn build_single_desktop_widget(
+    cfg: &DesktopWidgetConfig,
+    canvas: &gtk4::Fixed,
+    state: SharedState,
+) -> (gtk4::Overlay, gtk4::DrawingArea) {
+    let overlay = gtk4::Overlay::new();
+    overlay.set_size_request(cfg.w, cfg.h);
+
+    let pos = Rc::new(RefCell::new((cfg.x, cfg.y)));
+
+    // Liquid Glass card background sampling exact (x, y) on the desktop wallpaper!
+    let glass = gtk4::DrawingArea::new();
+    glass.set_content_width(cfg.w);
+    glass.set_content_height(cfg.h);
+    glass.set_hexpand(true);
+    glass.set_vexpand(true);
+
+    {
+        let st_d = state.clone();
+        let pos_d = pos.clone();
+        let radius = if matches!(cfg.kind, DesktopWidgetKind::AppShortcut { .. }) {
+            20.0
+        } else {
+            24.0
+        };
+        glass.set_draw_func(move |_area, cr, width, height| {
+            if width < 4 || height < 4 {
+                return;
+            }
+            let (px, py) = *pos_d.borrow();
+            let mut st = st_d.borrow_mut();
+            let lg_type = st.config.type_for(Surface::Widgets).cloned();
+            let veil = st.config.veil_rgba(GlassMaterial::Thin);
+            let backdrop = st.backdrop.clone();
+            let rendered = render_liquid_panel(
+                &backdrop,
+                px as f32,
+                py as f32,
+                width as u32,
+                height as u32,
+                radius,
+                lg_type.as_ref(),
+                veil,
+                &mut st.disp_cache,
+            );
+            drop(st);
+
+            let tex = image_buf_to_texture(&rendered);
+            let snap = gtk4::Snapshot::new();
+            snap.append_texture(
+                &tex,
+                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
+            );
+            if let Some(node) = snap.to_node() {
+                node.draw(cr);
+            }
+        });
+    }
+
+    // Content container
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    content.set_margin_top(10);
+    content.set_margin_bottom(10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+
+    // Top mini-bar with subtle close button
+    let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let drag_lbl = gtk4::Label::new(Some(widget_header_label(&cfg.kind)));
+    drag_lbl.add_css_class("desktop-widget-header");
+    drag_lbl.set_halign(gtk4::Align::Start);
+    drag_lbl.set_hexpand(true);
+    top_row.append(&drag_lbl);
+
+    let remove_btn = gtk4::Button::with_label("×");
+    remove_btn.add_css_class("desktop-widget-close");
+    remove_btn.set_tooltip_text(Some("Quitar del escritorio"));
+    {
+        let st_r = state.clone();
+        let wid = cfg.id.clone();
+        remove_btn.connect_clicked(move |_| {
+            st_r.borrow_mut().remove_desktop_widget(&wid);
+            notify_widgets_change(&st_r);
+        });
+    }
+    top_row.append(&remove_btn);
+    content.append(&top_row);
+
+    // Body according to widget kind
+    match &cfg.kind {
+        DesktopWidgetKind::Clock => {
+            let time_l = gtk4::Label::new(None);
+            time_l.add_css_class("widget-clock-time");
+            time_l.set_halign(gtk4::Align::Start);
+            let date_l = gtk4::Label::new(None);
+            date_l.add_css_class("widget-clock-date");
+            date_l.set_halign(gtk4::Align::Start);
+            content.append(&time_l);
+            content.append(&date_l);
+
+            let refresh = {
+                let tl = time_l.clone();
+                let dl = date_l.clone();
+                move || {
+                    let now = Local::now();
+                    tl.set_text(&now.format("%H:%M").to_string());
+                    dl.set_text(&now.format("%A, %d/%m/%Y").to_string());
+                }
+            };
+            refresh();
+            glib::timeout_add_seconds_local(1, move || {
+                refresh();
+                glib::ControlFlow::Continue
+            });
+        }
+
+        DesktopWidgetKind::SystemMonitor => {
+            let cpu_l = gtk4::Label::new(Some("CPU: --%"));
+            cpu_l.add_css_class("widget-stat");
+            cpu_l.set_halign(gtk4::Align::Start);
+            let ram_l = gtk4::Label::new(Some("RAM: --"));
+            ram_l.add_css_class("widget-stat");
+            ram_l.set_halign(gtk4::Align::Start);
+            let bat_l = gtk4::Label::new(Some("Batería: --"));
+            bat_l.add_css_class("widget-stat");
+            bat_l.set_halign(gtk4::Align::Start);
+            content.append(&cpu_l);
+            content.append(&ram_l);
+            content.append(&bat_l);
+
+            let prev_cpu = Rc::new(RefCell::new(read_cpu_totals()));
+            let refresh = {
+                let cpu_l = cpu_l.clone();
+                let ram_l = ram_l.clone();
+                let bat_l = bat_l.clone();
+                let prev = prev_cpu.clone();
+                move || {
+                    let cur = read_cpu_totals();
+                    let old = *prev.borrow();
+                    *prev.borrow_mut() = cur;
+                    let dt = cur.0.saturating_sub(old.0);
+                    let di = cur.1.saturating_sub(old.1);
+                    let pct = if dt > 0 {
+                        ((dt - di) as f32 / dt as f32 * 100.0).round() as u32
+                    } else {
+                        0
+                    };
+                    cpu_l.set_text(&format!("CPU: {pct}%"));
+                    ram_l.set_text(&format!("RAM: {}", read_ram_summary()));
+                    bat_l.set_text(&format!("Batería: {}", read_battery_summary()));
+                }
+            };
+            refresh();
+            glib::timeout_add_seconds_local(2, move || {
+                refresh();
+                glib::ControlFlow::Continue
+            });
+        }
+
+        DesktopWidgetKind::MediaPlayer => {
+            let track_l = gtk4::Label::new(Some("Sin reproducción"));
+            track_l.add_css_class("widget-media-title");
+            track_l.set_halign(gtk4::Align::Start);
+            track_l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            let artist_l = gtk4::Label::new(Some(""));
+            artist_l.add_css_class("widget-media-artist");
+            artist_l.set_halign(gtk4::Align::Start);
+            artist_l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+            let controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            controls.set_margin_top(4);
+            let prev_b = gtk4::Button::from_icon_name("media-skip-backward-symbolic");
+            let play_b = gtk4::Button::from_icon_name("media-playback-start-symbolic");
+            let next_b = gtk4::Button::from_icon_name("media-skip-forward-symbolic");
+            for b in [&prev_b, &play_b, &next_b] {
+                b.add_css_class("launcher-pill-btn");
+            }
+            prev_b.connect_clicked(|_| run_playerctl("previous"));
+            play_b.connect_clicked(|_| run_playerctl("play-pause"));
+            next_b.connect_clicked(|_| run_playerctl("next"));
+            controls.append(&prev_b);
+            controls.append(&play_b);
+            controls.append(&next_b);
+
+            content.append(&track_l);
+            content.append(&artist_l);
+            content.append(&controls);
+
+            let refresh = {
+                let tl = track_l.clone();
+                let al = artist_l.clone();
+                move || {
+                    let out = Command::new("playerctl")
+                        .args(["metadata", "--format", "{{title}}\n{{artist}}"])
+                        .output();
+                    if let Ok(o) = out {
+                        if o.status.success() {
+                            let s = String::from_utf8_lossy(&o.stdout);
+                            let mut lines = s.lines();
+                            let t = lines.next().unwrap_or("").trim();
+                            let a = lines.next().unwrap_or("").trim();
+                            if !t.is_empty() {
+                                tl.set_text(t);
+                                al.set_text(a);
+                                return;
+                            }
+                        }
+                    }
+                    tl.set_text("Sin reproducción");
+                    al.set_text("Inicia música o video");
+                }
+            };
+            refresh();
+            glib::timeout_add_seconds_local(2, move || {
+                refresh();
+                glib::ControlFlow::Continue
+            });
+        }
+
+        DesktopWidgetKind::Note { text } => {
+            let tv = gtk4::TextView::new();
+            tv.add_css_class("widget-note-view");
+            tv.set_wrap_mode(gtk4::WrapMode::WordChar);
+            tv.set_vexpand(true);
+            tv.buffer().set_text(text);
+            let st_n = state.clone();
+            let wid = cfg.id.clone();
+            tv.buffer().connect_changed(move |buf| {
+                let t = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
+                st_n.borrow_mut().update_note_widget(&wid, t);
+            });
+            let sc = gtk4::ScrolledWindow::builder()
+                .vexpand(true)
+                .hscrollbar_policy(gtk4::PolicyType::Never)
+                .child(&tv)
+                .build();
+            content.append(&sc);
+        }
+
+        DesktopWidgetKind::KdePlasmoid {
+            plugin_id,
+            title,
+            icon,
+        } => {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row.set_valign(gtk4::Align::Center);
+            row.set_vexpand(true);
+            let img = make_app_icon(icon, 42);
+            row.append(&img);
+
+            let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            info_col.set_valign(gtk4::Align::Center);
+            info_col.set_hexpand(true);
+            let lbl = gtk4::Label::new(Some(title));
+            lbl.add_css_class("widget-media-title");
+            lbl.set_halign(gtk4::Align::Start);
+            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            info_col.append(&lbl);
+
+            let open_btn = gtk4::Button::with_label("Abrir widget KDE");
+            open_btn.add_css_class("launcher-pill-btn");
+            open_btn.set_halign(gtk4::Align::Start);
+            let pid = plugin_id.clone();
+            open_btn.connect_clicked(move |_| {
+                let _ = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("setsid -f plasmawindowed {pid} >/dev/null 2>&1"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            });
+            info_col.append(&open_btn);
+            row.append(&info_col);
+            content.append(&row);
+        }
+
+        DesktopWidgetKind::AppShortcut { app_id } => {
+            let app_opt = state.borrow().app_by_id(app_id).cloned();
+            if let Some(app_entry) = app_opt {
+                let btn = gtk4::Button::new();
+                btn.add_css_class("flat");
+                btn.set_vexpand(true);
+                let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                bx.set_halign(gtk4::Align::Center);
+                bx.set_valign(gtk4::Align::Center);
+                bx.append(&make_app_icon(&app_entry.icon, 44));
+                let l = gtk4::Label::new(Some(&app_entry.name));
+                l.add_css_class("app-tile-label");
+                l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                l.set_max_width_chars(12);
+                bx.append(&l);
+                btn.set_child(Some(&bx));
+                btn.connect_clicked(move |_| app_entry.launch());
+                content.append(&btn);
+            } else {
+                content.append(&gtk4::Label::new(Some(app_id)));
+            }
+        }
+    }
+
+    overlay.set_child(Some(&glass));
+    overlay.add_overlay(&content);
+
+    // Drag gesture to move the widget anywhere on the desktop (updates Liquid Glass live!)
+    let drag = gtk4::GestureDrag::new();
+    let drag_start = Rc::new(RefCell::new((cfg.x, cfg.y)));
+    {
+        let pos_b = pos.clone();
+        let ds_b = drag_start.clone();
+        drag.connect_drag_begin(move |_, _, _| {
+            *ds_b.borrow_mut() = *pos_b.borrow();
+        });
+    }
+    {
+        let pos_u = pos.clone();
+        let ds_u = drag_start.clone();
+        let canvas_u = canvas.clone();
+        let overlay_u = overlay.clone();
+        let glass_u = glass.clone();
+        let st_u = state.clone();
+        let w_w = cfg.w as f64;
+        let w_h = cfg.h as f64;
+        drag.connect_drag_update(move |_, ox, oy| {
+            let (sx, sy) = *ds_u.borrow();
+            let (sw, sh) = {
+                let st = st_u.borrow();
+                (st.screen_w as f64, st.screen_h as f64)
+            };
+            let nx = (sx + ox).clamp(4.0, (sw - w_w - 4.0).max(4.0));
+            let ny = (sy + oy).clamp(4.0, (sh - w_h - 4.0).max(4.0));
+            *pos_u.borrow_mut() = (nx, ny);
+            canvas_u.move_(&overlay_u, nx, ny);
+            glass_u.queue_draw();
+        });
+    }
+    {
+        let pos_e = pos.clone();
+        let st_e = state.clone();
+        let wid = cfg.id.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            let (nx, ny) = *pos_e.borrow();
+            st_e.borrow_mut().move_desktop_widget(&wid, nx, ny);
+        });
+    }
+    overlay.add_controller(drag);
+
+    (overlay, glass)
+}
+
+fn widget_header_label(kind: &DesktopWidgetKind) -> &'static str {
+    match kind {
+        DesktopWidgetKind::Clock => "Reloj",
+        DesktopWidgetKind::SystemMonitor => "Sistema",
+        DesktopWidgetKind::MediaPlayer => "Multimedia",
+        DesktopWidgetKind::Note { .. } => "Nota",
+        DesktopWidgetKind::KdePlasmoid { .. } => "Widget KDE",
+        DesktopWidgetKind::AppShortcut { .. } => "App",
+    }
+}
+
+/// Interactive Widgets Gallery window: add native Liquid Glass widgets, KDE Plasmoids,
+/// or any installed App shortcut onto the desktop!
+pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk4::Window {
+    let win = gtk4::Window::builder()
+        .application(app)
+        .title("Galería de Widgets — MiauShell")
+        .default_width(600)
+        .default_height(560)
+        .build();
+
+    win.connect_close_request(|w| {
+        w.set_visible(false);
+        glib::Propagation::Stop
+    });
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    root.set_margin_top(14);
+    root.set_margin_bottom(14);
+    root.set_margin_start(16);
+    root.set_margin_end(16);
+
+    let title = gtk4::Label::new(Some("Widgets del Escritorio"));
+    title.add_css_class("settings-title");
+    title.set_halign(gtk4::Align::Start);
+    root.append(&title);
+
+    let stack = gtk4::Stack::new();
+    stack.set_vexpand(true);
+    let switcher = gtk4::StackSwitcher::new();
+    switcher.set_stack(Some(&stack));
+    root.append(&switcher);
+
+    // Tab 1: Native Liquid Glass Widgets
+    let native_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    native_box.set_margin_top(10);
+    let native_items: [(&str, &str, &str, DesktopWidgetKind, i32, i32); 4] = [
+        (
+            "Reloj Cristal Líquido",
+            "Hora y fecha grande arrastrable sobre el escritorio",
+            "preferences-system-time",
+            DesktopWidgetKind::Clock,
+            240,
+            112,
+        ),
+        (
+            "Monitor del sistema",
+            "CPU, memoria RAM y batería en tiempo real",
+            "utilities-system-monitor",
+            DesktopWidgetKind::SystemMonitor,
+            240,
+            126,
+        ),
+        (
+            "Reproductor multimedia",
+            "Controla música y video (MPRIS / playerctl)",
+            "media-playback-start",
+            DesktopWidgetKind::MediaPlayer,
+            260,
+            132,
+        ),
+        (
+            "Nota rápida adhesiva",
+            "Escribe notas persistentes con fondo de cristal",
+            "knotes",
+            DesktopWidgetKind::Note {
+                text: "Escribe aquí tus notas...".into(),
+            },
+            250,
+            160,
+        ),
+    ];
+
+    for (name, desc, icon, kind, w, h) in native_items {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        row.set_margin_top(4);
+        row.set_margin_bottom(4);
+        row.append(&make_app_icon(icon, 36));
+        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        col.set_hexpand(true);
+        let nl = gtk4::Label::new(Some(name));
+        nl.set_halign(gtk4::Align::Start);
+        nl.add_css_class("settings-sub");
+        let dl = gtk4::Label::new(Some(desc));
+        dl.set_halign(gtk4::Align::Start);
+        dl.add_css_class("settings-subtext");
+        col.append(&nl);
+        col.append(&dl);
+        row.append(&col);
+
+        let add_b = gtk4::Button::with_label("＋ Agregar");
+        add_b.add_css_class("chip-btn");
+        let st_c = state.clone();
+        let kind_c = kind.clone();
+        add_b.connect_clicked(move |_| {
+            st_c.borrow_mut()
+                .add_desktop_widget(kind_c.clone(), w, h);
+            notify_widgets_change(&st_c);
+        });
+        row.append(&add_b);
+        native_box.append(&row);
+    }
+    stack.add_titled(&native_box, Some("native"), "Cristal Líquido");
+
+    // Tab 2: KDE Plasmoids
+    let kde_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    kde_tab.set_margin_top(8);
+    let kde_search = gtk4::SearchEntry::new();
+    kde_search.set_placeholder_text(Some("Buscar widgets de KDE Plasma (reloj, notas, CPU, clima...)"));
+    kde_tab.append(&kde_search);
+
+    let kde_list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let kde_scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&kde_list)
+        .build();
+    kde_tab.append(&kde_scroll);
+
+    let fill_kde = {
+        let st_k = state.clone();
+        let list_k = kde_list.clone();
+        Rc::new(move |query: &str| {
+            while let Some(c) = list_k.first_child() {
+                list_k.remove(&c);
+            }
+            let q = query.trim().to_lowercase();
+            let plasmoids = st_k.borrow().plasmoids.clone();
+            for p in plasmoids {
+                if !q.is_empty()
+                    && !p.name.to_lowercase().contains(&q)
+                    && !p.plugin_id.to_lowercase().contains(&q)
+                    && !p.description.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.set_margin_top(3);
+                row.set_margin_bottom(3);
+                row.append(&make_app_icon(&p.icon, 32));
+
+                let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                col.set_hexpand(true);
+                let nl = gtk4::Label::new(Some(&p.name));
+                nl.set_halign(gtk4::Align::Start);
+                let dl = gtk4::Label::new(Some(&p.description));
+                dl.set_halign(gtk4::Align::Start);
+                dl.add_css_class("settings-subtext");
+                dl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                col.append(&nl);
+                col.append(&dl);
+                row.append(&col);
+
+                let open_now = gtk4::Button::with_label("Abrir");
+                open_now.add_css_class("link-btn");
+                let p_run = p.clone();
+                open_now.connect_clicked(move |_| p_run.launch());
+                row.append(&open_now);
+
+                let pin_desk = gtk4::Button::with_label("＋ Escritorio");
+                pin_desk.add_css_class("chip-btn");
+                let st_a = st_k.clone();
+                let p_add = p.clone();
+                pin_desk.connect_clicked(move |_| {
+                    st_a.borrow_mut().add_desktop_widget(
+                        DesktopWidgetKind::KdePlasmoid {
+                            plugin_id: p_add.plugin_id.clone(),
+                            title: p_add.name.clone(),
+                            icon: p_add.icon.clone(),
+                        },
+                        250,
+                        108,
+                    );
+                    notify_widgets_change(&st_a);
+                });
+                row.append(&pin_desk);
+                list_k.append(&row);
+            }
+        })
+    };
+    fill_kde("");
+    {
+        let fk = fill_kde.clone();
+        kde_search.connect_search_changed(move |e| fk(&e.text()));
+    }
+    stack.add_titled(&kde_tab, Some("kde"), "Widgets de KDE");
+
+    // Tab 3: App Shortcuts on Desktop
+    let apps_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    apps_tab.set_margin_top(8);
+    let app_search = gtk4::SearchEntry::new();
+    app_search.set_placeholder_text(Some("Buscar cualquier app para poner en el escritorio..."));
+    apps_tab.append(&app_search);
+
+    let apps_list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let apps_scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&apps_list)
+        .build();
+    apps_tab.append(&apps_scroll);
+
+    let fill_apps = {
+        let st_a = state.clone();
+        let list_a = apps_list.clone();
+        Rc::new(move |query: &str| {
+            while let Some(c) = list_a.first_child() {
+                list_a.remove(&c);
+            }
+            let apps = st_a.borrow().apps.clone();
+            for a in apps.into_iter().filter(|a| a.matches_query(query)).take(60) {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.append(&make_app_icon(&a.icon, 30));
+                let nl = gtk4::Label::new(Some(&a.name));
+                nl.set_halign(gtk4::Align::Start);
+                nl.set_hexpand(true);
+                row.append(&nl);
+
+                let add_b = gtk4::Button::with_label("＋ Escritorio");
+                add_b.add_css_class("chip-btn");
+                let st_p = st_a.clone();
+                let aid = a.id.clone();
+                add_b.connect_clicked(move |_| {
+                    st_p.borrow_mut().add_desktop_widget(
+                        DesktopWidgetKind::AppShortcut {
+                            app_id: aid.clone(),
+                        },
+                        112,
+                        118,
+                    );
+                    notify_widgets_change(&st_p);
+                });
+                row.append(&add_b);
+                list_a.append(&row);
+            }
+        })
+    };
+    fill_apps("");
+    {
+        let fa = fill_apps.clone();
+        app_search.connect_search_changed(move |e| fa(&e.text()));
+    }
+    stack.add_titled(&apps_tab, Some("apps"), "Otras Apps");
+
+    root.append(&stack);
+    win.set_child(Some(&root));
+    win
+}
+
+// ------------------------------------------------------------------ system stats helpers
+
+fn read_cpu_totals() -> (u64, u64) {
+    if let Ok(text) = fs::read_to_string("/proc/stat") {
+        if let Some(line) = text.lines().next() {
+            let nums: Vec<u64> = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if nums.len() >= 4 {
+                let total: u64 = nums.iter().sum();
+                let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                return (total, idle);
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn read_ram_summary() -> String {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return "--".into();
+    };
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    if total_kb == 0 {
+        return "--".into();
+    }
+    let used_gb = (total_kb.saturating_sub(avail_kb)) as f64 / (1024.0 * 1024.0);
+    let total_gb = total_kb as f64 / (1024.0 * 1024.0);
+    format!("{used_gb:.1} / {total_gb:.1} GiB")
+}
+
+fn read_battery_summary() -> String {
+    let dir = std::path::Path::new("/sys/class/power_supply");
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("BAT") {
+                let cap = fs::read_to_string(e.path().join("capacity"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let status = fs::read_to_string(e.path().join("status"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !cap.is_empty() {
+                    let st_es = match status.as_str() {
+                        "Charging" => "cargando",
+                        "Discharging" => "batería",
+                        "Full" => "completa",
+                        _ => "",
+                    };
+                    return if st_es.is_empty() {
+                        format!("{cap}%")
+                    } else {
+                        format!("{cap}% ({st_es})")
+                    };
+                }
+            }
+        }
+    }
+    "AC".into()
+}
+
+fn run_playerctl(cmd: &str) {
+    let _ = Command::new("playerctl")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}

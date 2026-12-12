@@ -101,16 +101,23 @@ impl LgType {
 pub enum Surface {
     Taskbar,
     Launcher,
+    Widgets,
     Buttons,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 3] = [Surface::Taskbar, Surface::Launcher, Surface::Buttons];
+    pub const ALL: [Surface; 4] = [
+        Surface::Taskbar,
+        Surface::Launcher,
+        Surface::Widgets,
+        Surface::Buttons,
+    ];
 
     pub fn label(&self) -> &'static str {
         match self {
             Surface::Taskbar => "Barra de tareas / Dock",
             Surface::Launcher => "Menú de aplicaciones",
+            Surface::Widgets => "Widgets del escritorio",
             Surface::Buttons => "Botones y cápsulas",
         }
     }
@@ -119,6 +126,7 @@ impl Surface {
         match self {
             Surface::Taskbar => "liquid",
             Surface::Launcher => "frosted",
+            Surface::Widgets => "liquid",
             Surface::Buttons => "liquid",
         }
     }
@@ -132,6 +140,60 @@ pub enum GlassMaterial {
     Regular,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DesktopWidgetKind {
+    Clock,
+    SystemMonitor,
+    MediaPlayer,
+    Note { text: String },
+    KdePlasmoid { plugin_id: String, title: String, icon: String },
+    AppShortcut { app_id: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DesktopWidgetConfig {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: i32,
+    pub h: i32,
+    pub kind: DesktopWidgetKind,
+}
+
+fn default_dock_icon_size() -> i32 {
+    32
+}
+fn default_dock_padding() -> i32 {
+    6
+}
+fn default_dock_margin_bottom() -> i32 {
+    10
+}
+fn default_true() -> bool {
+    true
+}
+fn default_desktop_widgets() -> Vec<DesktopWidgetConfig> {
+    vec![
+        DesktopWidgetConfig {
+            id: "w-clock".into(),
+            x: 32.0,
+            y: 32.0,
+            w: 240,
+            h: 112,
+            kind: DesktopWidgetKind::Clock,
+        },
+        DesktopWidgetConfig {
+            id: "w-sysmon".into(),
+            x: 32.0,
+            y: 162.0,
+            w: 240,
+            h: 126,
+            kind: DesktopWidgetKind::SystemMonitor,
+        },
+    ]
+}
+
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShellConfig {
@@ -142,6 +204,20 @@ pub struct ShellConfig {
     pub types: Vec<LgType>,
     pub surfaces: HashMap<Surface, String>,
     pub pinned_apps: Vec<String>,
+    #[serde(default = "default_dock_icon_size")]
+    pub dock_icon_size: i32,
+    #[serde(default = "default_dock_padding")]
+    pub dock_padding: i32,
+    #[serde(default)]
+    pub dock_width: i32,
+    #[serde(default = "default_dock_margin_bottom")]
+    pub dock_margin_bottom: i32,
+    #[serde(default)]
+    pub show_window_titles: bool,
+    #[serde(default = "default_true")]
+    pub desktop_enabled: bool,
+    #[serde(default = "default_desktop_widgets")]
+    pub desktop_widgets: Vec<DesktopWidgetConfig>,
 }
 
 impl Default for ShellConfig {
@@ -158,6 +234,13 @@ impl Default for ShellConfig {
             types: LgType::defaults(),
             surfaces,
             pinned_apps: Vec::new(),
+            dock_icon_size: default_dock_icon_size(),
+            dock_padding: default_dock_padding(),
+            dock_width: 0,
+            dock_margin_bottom: default_dock_margin_bottom(),
+            show_window_titles: false,
+            desktop_enabled: true,
+            desktop_widgets: default_desktop_widgets(),
         }
     }
 }

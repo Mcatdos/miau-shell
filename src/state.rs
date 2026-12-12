@@ -1,11 +1,14 @@
 use crate::apps::{pick_default_pinned, scan_applications, DesktopApp};
-use crate::liquid_glass::{DispMapCache, ShellConfig};
+use crate::icons::{apply_kde_icon_theme, make_themed_icon};
+use crate::liquid_glass::{DesktopWidgetConfig, DesktopWidgetKind, DispMapCache, ShellConfig};
+use crate::plasmoids::{scan_kde_plasmoids, KdePlasmoidInfo};
 use crate::wallpaper::{BackdropPyramid, ImageBuf};
+use crate::windows::{OpenWindow, WindowTracker};
 use gtk4::gdk;
 use gtk4::glib;
 use std::cell::RefCell;
-use std::path::Path;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type SharedState = Rc<RefCell<AppState>>;
 
@@ -15,15 +18,24 @@ pub struct AppState {
     pub screen_w: u32,
     pub screen_h: u32,
     pub apps: Vec<DesktopApp>,
+    pub plasmoids: Vec<KdePlasmoidInfo>,
+    pub kde_icon_theme: String,
+    pub window_tracker: WindowTracker,
+    pub open_windows: Vec<OpenWindow>,
     pub disp_cache: DispMapCache,
     pub on_change: Vec<Rc<dyn Fn()>>,
     pub on_pins_change: Vec<Rc<dyn Fn()>>,
+    pub on_layout_change: Vec<Rc<dyn Fn()>>,
+    pub on_widgets_change: Vec<Rc<dyn Fn()>>,
+    pub on_windows_change: Vec<Rc<dyn Fn()>>,
 }
 
 impl AppState {
     pub fn new(screen_w: u32, screen_h: u32) -> SharedState {
+        let kde_icon_theme = apply_kde_icon_theme();
         let mut config = ShellConfig::load();
         let apps = scan_applications();
+        let plasmoids = scan_kde_plasmoids();
         if config.pinned_apps.is_empty() {
             config.pinned_apps = pick_default_pinned(&apps);
             config.save();
@@ -33,15 +45,25 @@ impl AppState {
             screen_h,
             config.custom_wallpaper.as_deref(),
         );
+        let window_tracker = WindowTracker::start();
+        let (_, open_windows) = window_tracker.snapshot();
+
         Rc::new(RefCell::new(Self {
             config,
             backdrop,
             screen_w,
             screen_h,
             apps,
+            plasmoids,
+            kde_icon_theme,
+            window_tracker,
+            open_windows,
             disp_cache: DispMapCache::default(),
             on_change: Vec::new(),
             on_pins_change: Vec::new(),
+            on_layout_change: Vec::new(),
+            on_widgets_change: Vec::new(),
+            on_windows_change: Vec::new(),
         }))
     }
 
@@ -53,8 +75,30 @@ impl AppState {
         );
     }
 
+    pub fn reload_kde_icons(&mut self) -> String {
+        self.kde_icon_theme = apply_kde_icon_theme();
+        self.kde_icon_theme.clone()
+    }
+
     pub fn app_by_id(&self, id: &str) -> Option<&DesktopApp> {
         self.apps.iter().find(|a| a.id == id)
+    }
+
+    /// Matches a Wayland `app_id` (e.g. `org.kde.dolphin` or `firefox`) to a `.desktop` entry.
+    pub fn find_app_for_window(&self, app_id: &str) -> Option<&DesktopApp> {
+        if app_id.is_empty() {
+            return None;
+        }
+        let needle = app_id.to_lowercase();
+        let with_desktop = format!("{needle}.desktop");
+        let short = needle.rsplit('.').next().unwrap_or(&needle);
+        self.apps.iter().find(|a| {
+            let id_l = a.id.to_lowercase();
+            id_l == with_desktop
+                || id_l == needle
+                || id_l == format!("{short}.desktop")
+                || id_l.ends_with(&format!(".{short}.desktop"))
+        })
     }
 
     pub fn toggle_pin(&mut self, id: &str) -> bool {
@@ -66,6 +110,47 @@ impl AppState {
             self.config.pinned_apps.push(id.to_string());
             self.config.save();
             true
+        }
+    }
+
+    pub fn add_desktop_widget(&mut self, kind: DesktopWidgetKind, w: i32, h: i32) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let idx = self.config.desktop_widgets.len() as f64;
+        let x = (40.0 + (idx * 34.0) % 360.0).min((self.screen_w as f64 - w as f64 - 24.0).max(24.0));
+        let y = (40.0 + (idx * 28.0) % 260.0).min((self.screen_h as f64 - h as f64 - 96.0).max(24.0));
+        self.config.desktop_widgets.push(DesktopWidgetConfig {
+            id: format!("w-{ts:x}"),
+            x,
+            y,
+            w,
+            h,
+            kind,
+        });
+        self.config.save();
+    }
+
+    pub fn remove_desktop_widget(&mut self, id: &str) {
+        self.config.desktop_widgets.retain(|w| w.id != id);
+        self.config.save();
+    }
+
+    pub fn move_desktop_widget(&mut self, id: &str, x: f64, y: f64) {
+        if let Some(w) = self.config.desktop_widgets.iter_mut().find(|w| w.id == id) {
+            w.x = x;
+            w.y = y;
+            self.config.save();
+        }
+    }
+
+    pub fn update_note_widget(&mut self, id: &str, text: String) {
+        if let Some(w) = self.config.desktop_widgets.iter_mut().find(|w| w.id == id) {
+            if let DesktopWidgetKind::Note { text: ref mut t } = w.kind {
+                *t = text;
+                self.config.save();
+            }
         }
     }
 }
@@ -85,6 +170,28 @@ pub fn notify_pins_change(state: &SharedState) {
     notify_visual_change(state);
 }
 
+pub fn notify_layout_change(state: &SharedState) {
+    let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_layout_change.clone();
+    for cb in callbacks {
+        cb();
+    }
+    notify_visual_change(state);
+}
+
+pub fn notify_widgets_change(state: &SharedState) {
+    let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_widgets_change.clone();
+    for cb in callbacks {
+        cb();
+    }
+}
+
+pub fn notify_windows_change(state: &SharedState) {
+    let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_windows_change.clone();
+    for cb in callbacks {
+        cb();
+    }
+}
+
 /// Converts an RGBA8 `ImageBuf` into a `gdk::MemoryTexture` for crisp GTK4 rendering.
 pub fn image_buf_to_texture(buf: &ImageBuf) -> gdk::MemoryTexture {
     let bytes = glib::Bytes::from(&buf.data);
@@ -97,15 +204,7 @@ pub fn image_buf_to_texture(buf: &ImageBuf) -> gdk::MemoryTexture {
     )
 }
 
-/// Builds a `gtk4::Image` from either an absolute icon path or a freedesktop icon theme name.
+/// Builds a `gtk4::Image` honoring the active KDE icon theme.
 pub fn make_app_icon(icon_name: &str, pixel_size: i32) -> gtk4::Image {
-    let img = if !icon_name.is_empty() && Path::new(icon_name).is_file() {
-        gtk4::Image::from_file(icon_name)
-    } else if !icon_name.is_empty() {
-        gtk4::Image::from_icon_name(icon_name)
-    } else {
-        gtk4::Image::from_icon_name("application-x-executable")
-    };
-    img.set_pixel_size(pixel_size);
-    img
+    make_themed_icon(icon_name, pixel_size)
 }

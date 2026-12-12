@@ -1,0 +1,436 @@
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols_plasma::plasma_window_management::client::{
+    org_kde_plasma_window::{self, OrgKdePlasmaWindow},
+    org_kde_plasma_window_management::{self, OrgKdePlasmaWindowManagement},
+};
+
+const STATE_ACTIVE: u32 = 0x1;
+const STATE_MINIMIZED: u32 = 0x2;
+const STATE_DEMANDS_ATTENTION: u32 = 0x80;
+const STATE_SKIP_TASKBAR: u32 = 0x1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWindow {
+    pub id: String,
+    pub title: String,
+    pub app_id: String,
+    pub icon_name: String,
+    pub active: bool,
+    pub minimized: bool,
+    pub urgent: bool,
+    pub skip_taskbar: bool,
+}
+
+#[derive(Debug)]
+pub enum WindowCmd {
+    ToggleOrActivate(String),
+    Close(String),
+}
+
+pub struct WindowTracker {
+    pub windows: Arc<Mutex<Vec<OpenWindow>>>,
+    pub version: Arc<Mutex<u64>>,
+    cmd_tx: Sender<WindowCmd>,
+}
+
+impl WindowTracker {
+    pub fn start() -> Self {
+        let windows = Arc::new(Mutex::new(Vec::new()));
+        let version = Arc::new(Mutex::new(0u64));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+
+        let w_clone = windows.clone();
+        let v_clone = version.clone();
+        thread::spawn(move || {
+            if run_kwin_wayland_tracker(w_clone.clone(), v_clone.clone(), &cmd_rx).is_err() {
+                // Fallback to Hyprland IPC if running under Hyprland
+                run_hyprland_tracker(w_clone, v_clone, &cmd_rx);
+            }
+        });
+
+        Self {
+            windows,
+            version,
+            cmd_tx,
+        }
+    }
+
+    pub fn snapshot(&self) -> (u64, Vec<OpenWindow>) {
+        let ver = *self.version.lock().unwrap();
+        let list = self.windows.lock().unwrap().clone();
+        (ver, list)
+    }
+
+    pub fn toggle_or_activate(&self, id: &str) {
+        let _ = self.cmd_tx.send(WindowCmd::ToggleOrActivate(id.to_string()));
+    }
+
+    pub fn close(&self, id: &str) {
+        let _ = self.cmd_tx.send(WindowCmd::Close(id.to_string()));
+    }
+}
+
+// ------------------------------------------------------------------ KWin Wayland backend
+
+struct PlasmaEntry {
+    proxy: OrgKdePlasmaWindow,
+    info: OpenWindow,
+}
+
+struct PlasmaWaylandState {
+    manager: Option<OrgKdePlasmaWindowManagement>,
+    order: Vec<String>,
+    entries: HashMap<String, PlasmaEntry>,
+    shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
+    shared_version: Arc<Mutex<u64>>,
+    dirty: bool,
+}
+
+impl PlasmaWaylandState {
+    fn sync_shared(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let list: Vec<OpenWindow> = self
+            .order
+            .iter()
+            .filter_map(|k| self.entries.get(k).map(|e| e.info.clone()))
+            .filter(|w| {
+                !w.skip_taskbar
+                    && !w.app_id.eq_ignore_ascii_case("dev.obed.MiauShell")
+                    && !w.app_id.eq_ignore_ascii_case("miau-shell")
+                    && !w.title.starts_with("MiauShell")
+            })
+            .collect();
+        *self.shared_windows.lock().unwrap() = list;
+        *self.shared_version.lock().unwrap() += 1;
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for PlasmaWaylandState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "org_kde_plasma_window_management" {
+                let bind_ver = version.min(18);
+                let mgr = registry.bind::<OrgKdePlasmaWindowManagement, _, _>(
+                    name,
+                    bind_ver,
+                    qh,
+                    (),
+                );
+                state.manager = Some(mgr);
+            }
+        }
+    }
+}
+
+impl Dispatch<OrgKdePlasmaWindowManagement, ()> for PlasmaWaylandState {
+    fn event(
+        state: &mut Self,
+        mgr: &OrgKdePlasmaWindowManagement,
+        event: org_kde_plasma_window_management::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            org_kde_plasma_window_management::Event::WindowWithUuid { id: _, uuid } => {
+                if state.entries.contains_key(&uuid) {
+                    return;
+                }
+                let proxy = mgr.get_window_by_uuid(uuid.clone(), qh, uuid.clone());
+                state.order.push(uuid.clone());
+                state.entries.insert(
+                    uuid.clone(),
+                    PlasmaEntry {
+                        proxy,
+                        info: OpenWindow {
+                            id: uuid,
+                            title: String::new(),
+                            app_id: String::new(),
+                            icon_name: String::new(),
+                            active: false,
+                            minimized: false,
+                            urgent: false,
+                            skip_taskbar: false,
+                        },
+                    },
+                );
+                state.dirty = true;
+            }
+            org_kde_plasma_window_management::Event::Window { id } => {
+                // Only used if compositor is older than v13
+                if mgr.version() >= 13 {
+                    return;
+                }
+                let key = format!("id-{id}");
+                if state.entries.contains_key(&key) {
+                    return;
+                }
+                let proxy = mgr.get_window(id, qh, key.clone());
+                state.order.push(key.clone());
+                state.entries.insert(
+                    key.clone(),
+                    PlasmaEntry {
+                        proxy,
+                        info: OpenWindow {
+                            id: key,
+                            title: String::new(),
+                            app_id: String::new(),
+                            icon_name: String::new(),
+                            active: false,
+                            minimized: false,
+                            urgent: false,
+                            skip_taskbar: false,
+                        },
+                    },
+                );
+                state.dirty = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<OrgKdePlasmaWindow, String> for PlasmaWaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &OrgKdePlasmaWindow,
+        event: org_kde_plasma_window::Event,
+        key: &String,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            org_kde_plasma_window::Event::TitleChanged { title } => {
+                if let Some(e) = state.entries.get_mut(key) {
+                    e.info.title = title;
+                    state.dirty = true;
+                }
+            }
+            org_kde_plasma_window::Event::AppIdChanged { app_id } => {
+                if let Some(e) = state.entries.get_mut(key) {
+                    e.info.app_id = app_id;
+                    state.dirty = true;
+                }
+            }
+            org_kde_plasma_window::Event::ThemedIconNameChanged { name } => {
+                if let Some(e) = state.entries.get_mut(key) {
+                    e.info.icon_name = name;
+                    state.dirty = true;
+                }
+            }
+            org_kde_plasma_window::Event::StateChanged { flags } => {
+                if let Some(e) = state.entries.get_mut(key) {
+                    e.info.active = (flags & STATE_ACTIVE) != 0;
+                    e.info.minimized = (flags & STATE_MINIMIZED) != 0;
+                    e.info.urgent = (flags & STATE_DEMANDS_ATTENTION) != 0;
+                    e.info.skip_taskbar = (flags & STATE_SKIP_TASKBAR) != 0;
+                    state.dirty = true;
+                }
+            }
+            org_kde_plasma_window::Event::Unmapped => {
+                state.entries.remove(key);
+                state.order.retain(|k| k != key);
+                proxy.destroy();
+                state.dirty = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x0001;
+
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+}
+
+fn run_kwin_wayland_tracker(
+    shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
+    shared_version: Arc<Mutex<u64>>,
+    cmd_rx: &Receiver<WindowCmd>,
+) -> Result<(), ()> {
+    let conn = Connection::connect_to_env().map_err(|_| ())?;
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+
+    let mut state = PlasmaWaylandState {
+        manager: None,
+        order: Vec::new(),
+        entries: HashMap::new(),
+        shared_windows,
+        shared_version,
+        dirty: false,
+    };
+
+    let _registry = display.get_registry(&qh, ());
+    queue.roundtrip(&mut state).map_err(|_| ())?;
+
+    if state.manager.is_none() {
+        return Err(());
+    }
+
+    // Second roundtrip populates initial windows & metadata
+    let _ = queue.roundtrip(&mut state);
+    state.sync_shared();
+
+    loop {
+        // 1. Handle UI commands (activate / minimize / close)
+        let mut sent_req = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                WindowCmd::ToggleOrActivate(id) => {
+                    if let Some(entry) = state.entries.get(&id) {
+                        if entry.info.active && !entry.info.minimized {
+                            entry.proxy.set_state(STATE_MINIMIZED, STATE_MINIMIZED);
+                        } else {
+                            entry
+                                .proxy
+                                .set_state(STATE_ACTIVE | STATE_MINIMIZED, STATE_ACTIVE);
+                        }
+                        sent_req = true;
+                    }
+                }
+                WindowCmd::Close(id) => {
+                    if let Some(entry) = state.entries.get(&id) {
+                        entry.proxy.close();
+                        sent_req = true;
+                    }
+                }
+            }
+        }
+        if sent_req {
+            let _ = conn.flush();
+        }
+
+        // 2. Dispatch pending Wayland events & wait up to 50ms for new ones
+        let _ = queue.dispatch_pending(&mut state);
+        state.sync_shared();
+        let _ = conn.flush();
+
+        if let Some(guard) = conn.prepare_read() {
+            let fd = guard.connection_fd().as_raw_fd();
+            let mut pfd = PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            let ret = unsafe { poll(&mut pfd as *mut PollFd, 1, 50) };
+            if ret > 0 && (pfd.revents & POLLIN) != 0 {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = queue.dispatch_pending(&mut state);
+        state.sync_shared();
+    }
+}
+
+// ------------------------------------------------------------------ Hyprland IPC fallback
+
+fn run_hyprland_tracker(
+    shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
+    shared_version: Arc<Mutex<u64>>,
+    cmd_rx: &Receiver<WindowCmd>,
+) {
+    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
+        return;
+    }
+
+    let mut last_snapshot: Vec<OpenWindow> = Vec::new();
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                WindowCmd::ToggleOrActivate(addr) => {
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+                        .output();
+                }
+                WindowCmd::Close(addr) => {
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "closewindow", &format!("address:{addr}")])
+                        .output();
+                }
+            }
+        }
+
+        if let Some(list) = poll_hyprland_clients() {
+            if list != last_snapshot {
+                last_snapshot = list.clone();
+                *shared_windows.lock().unwrap() = list;
+                *shared_version.lock().unwrap() += 1;
+            }
+        }
+        thread::sleep(Duration::from_millis(350));
+    }
+}
+
+fn poll_hyprland_clients() -> Option<Vec<OpenWindow>> {
+    let clients_out = Command::new("hyprctl").args(["-j", "clients"]).output().ok()?;
+    let active_out = Command::new("hyprctl")
+        .args(["-j", "activewindow"])
+        .output()
+        .ok();
+    let active_addr = active_out
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v.get("address")?.as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+
+    let arr = serde_json::from_slice::<serde_json::Value>(&clients_out.stdout).ok()?;
+    let items = arr.as_array()?;
+    let mut out = Vec::new();
+    for item in items {
+        let addr = item.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let class = item.get("class").and_then(|v| v.as_str()).unwrap_or("");
+        let mapped = item.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !mapped || addr.is_empty() || class.eq_ignore_ascii_case("dev.obed.MiauShell") {
+            continue;
+        }
+        out.push(OpenWindow {
+            id: addr.to_string(),
+            title: title.to_string(),
+            app_id: class.to_string(),
+            icon_name: class.to_lowercase(),
+            active: addr == active_addr,
+            minimized: false,
+            urgent: false,
+            skip_taskbar: false,
+        });
+    }
+    Some(out)
+}

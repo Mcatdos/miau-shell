@@ -1,7 +1,10 @@
 use crate::liquid_glass::{
     blit_over, render_liquid_panel, DispMapCache, GlassMaterial, LgType, Surface, CLASSIC_ID,
 };
-use crate::state::{image_buf_to_texture, notify_visual_change, SharedState};
+use crate::state::{
+    image_buf_to_texture, notify_layout_change, notify_visual_change, notify_widgets_change,
+    SharedState,
+};
 use crate::wallpaper::{paint_grid, paint_waves, scale_buf, BackdropPyramid};
 use gtk4::prelude::*;
 use std::cell::RefCell;
@@ -822,6 +825,158 @@ pub fn build_settings_window(app: &gtk4::Application, state: SharedState) -> gtk
                 row.append(&dd);
                 col_c.append(&row);
             }
+
+            // 8. Taskbar sizing, Desktop & KDE Icons section
+            let (dock_icon, dock_pad, dock_w, dock_mb, show_titles, desktop_on, screen_w, kde_theme) = {
+                let st = state_c.borrow();
+                (
+                    st.config.dock_icon_size,
+                    st.config.dock_padding,
+                    st.config.dock_width,
+                    st.config.dock_margin_bottom,
+                    st.config.show_window_titles,
+                    st.config.desktop_enabled,
+                    st.screen_w as i32,
+                    st.kde_icon_theme.clone(),
+                )
+            };
+
+            col_c.append(&make_section_label("Barra de tareas y Escritorio"));
+
+            col_c.append(&make_switch_row(
+                "Activar escritorio (fondo de pantalla y widgets)",
+                desktop_on,
+                {
+                    let st = state_c.clone();
+                    move |on| {
+                        {
+                            let mut s = st.borrow_mut();
+                            s.config.desktop_enabled = on;
+                            s.config.save();
+                        }
+                        notify_visual_change(&st);
+                    }
+                },
+            ));
+
+            col_c.append(&make_switch_row(
+                "Mostrar títulos en pestañas abiertas (estilo Windows/Plasma)",
+                show_titles,
+                {
+                    let st = state_c.clone();
+                    move |on| {
+                        {
+                            let mut s = st.borrow_mut();
+                            s.config.show_window_titles = on;
+                            s.config.save();
+                        }
+                        notify_layout_change(&st);
+                    }
+                },
+            ));
+
+            add_int_slider(
+                &col_c,
+                &state_c,
+                "Tamaño de iconos / altura de la barra",
+                dock_icon,
+                18,
+                56,
+                " px",
+                false,
+                |c, v| c.dock_icon_size = v,
+            );
+
+            add_int_slider(
+                &col_c,
+                &state_c,
+                "Relleno interno (grosor de la barra)",
+                dock_pad,
+                2,
+                18,
+                " px",
+                false,
+                |c, v| c.dock_padding = v,
+            );
+
+            add_int_slider(
+                &col_c,
+                &state_c,
+                "Ancho de la barra (0 = automático)",
+                dock_w.clamp(0, screen_w),
+                0,
+                screen_w,
+                " px",
+                true,
+                |c, v| c.dock_width = v,
+            );
+
+            // Quick width preset chips
+            let width_presets = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            width_presets.set_margin_top(4);
+            width_presets.set_margin_bottom(4);
+            for (lbl, target_w) in [
+                ("Compacta (Auto)", 0),
+                ("Mediana (70%)", (screen_w as f32 * 0.70) as i32),
+                ("Ancho completo", screen_w),
+            ] {
+                let b = gtk4::Button::with_label(lbl);
+                b.add_css_class("chip-btn");
+                if (target_w == 0 && dock_w == 0)
+                    || (target_w > 0 && (dock_w - target_w).abs() < 24)
+                {
+                    b.add_css_class("chip-selected");
+                }
+                let st = state_c.clone();
+                let reb = trigger_rebuild.clone();
+                b.connect_clicked(move |_| {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.config.dock_width = target_w;
+                        s.config.save();
+                    }
+                    notify_layout_change(&st);
+                    reb();
+                });
+                width_presets.append(&b);
+            }
+            col_c.append(&width_presets);
+
+            add_int_slider(
+                &col_c,
+                &state_c,
+                "Separación del borde inferior (0 = pegada abajo)",
+                dock_mb,
+                0,
+                48,
+                " px",
+                false,
+                |c, v| c.dock_margin_bottom = v,
+            );
+
+            // KDE icon theme sync row
+            let kde_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            kde_row.set_margin_top(8);
+            let kde_lbl = gtk4::Label::new(Some(&format!("Tema de iconos KDE: {kde_theme}")));
+            kde_lbl.set_halign(gtk4::Align::Start);
+            kde_lbl.set_hexpand(true);
+            kde_lbl.add_css_class("settings-subtext");
+            kde_row.append(&kde_lbl);
+
+            let kde_reload = gtk4::Button::with_label("Recargar iconos KDE");
+            kde_reload.add_css_class("chip-btn");
+            {
+                let st = state_c.clone();
+                let reb = trigger_rebuild.clone();
+                kde_reload.connect_clicked(move |_| {
+                    st.borrow_mut().reload_kde_icons();
+                    notify_layout_change(&st);
+                    notify_widgets_change(&st);
+                    reb();
+                });
+            }
+            kde_row.append(&kde_reload);
+            col_c.append(&kde_row);
         })
     };
 
@@ -931,6 +1086,63 @@ fn add_slider<F>(
         }
         notify_visual_change(&st_c);
         area_c.queue_draw();
+    });
+    col.append(&scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_int_slider<F>(
+    col: &gtk4::Box,
+    state: &SharedState,
+    label: &str,
+    cur: i32,
+    min: i32,
+    max: i32,
+    unit: &'static str,
+    zero_is_auto: bool,
+    setter: F,
+) where
+    F: Fn(&mut crate::liquid_glass::ShellConfig, i32) + 'static,
+{
+    let fmt = move |v: i32| -> String {
+        if zero_is_auto && v == 0 {
+            "Auto".to_string()
+        } else {
+            format!("{v}{unit}")
+        }
+    };
+
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    header.set_margin_top(6);
+    let name_lbl = gtk4::Label::new(Some(label));
+    name_lbl.set_halign(gtk4::Align::Start);
+    name_lbl.set_hexpand(true);
+    name_lbl.set_wrap(true);
+    let val_lbl = gtk4::Label::new(Some(&fmt(cur)));
+    val_lbl.add_css_class("settings-value");
+    header.append(&name_lbl);
+    header.append(&val_lbl);
+    col.append(&header);
+
+    let scale = gtk4::Scale::with_range(
+        gtk4::Orientation::Horizontal,
+        min as f64,
+        max as f64,
+        1.0,
+    );
+    scale.set_draw_value(false);
+    scale.set_value(cur as f64);
+
+    let st_c = state.clone();
+    scale.connect_value_changed(move |s| {
+        let v = s.value().round() as i32;
+        val_lbl.set_text(&fmt(v));
+        {
+            let mut st = st_c.borrow_mut();
+            setter(&mut st.config, v);
+            st.config.save();
+        }
+        notify_layout_change(&st_c);
     });
     col.append(&scale);
 }
