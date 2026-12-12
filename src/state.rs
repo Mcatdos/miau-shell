@@ -1,10 +1,9 @@
 use crate::apps::{pick_default_pinned, scan_applications, DesktopApp};
 use crate::icons::{apply_kde_icon_theme, make_themed_icon};
 use crate::liquid_glass::{DesktopWidgetConfig, DesktopWidgetKind, DispMapCache, ShellConfig};
-use crate::live_backdrop::LiveBackdropWorker;
 use crate::plasma_import::read_plasma_pinned_apps;
-use crate::plasmoids::{scan_kde_plasmoids, KdePlasmoidInfo};
-use crate::wallpaper::{BackdropPyramid, ImageBuf};
+use crate::wallpaper::{BackdropPyramid, ImageBuf, RgbBuf};
+use crate::wayland_blur::WaylandBlur;
 use crate::windows::{OpenWindow, WindowTracker};
 use gtk4::gdk;
 use gtk4::glib;
@@ -13,18 +12,41 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+/// Tunes glibc malloc before GTK/Wayland spawn threads so temporary buffers return
+/// immediately to the OS kernel instead of lingering in fragmented heap arenas.
+pub fn configure_low_ram_allocator() {
+    const M_TRIM_THRESHOLD: i32 = -1;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
+    unsafe {
+        let _ = mallopt(M_ARENA_MAX, 2);
+        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
+/// Returns unused glibc heap pages back to Linux immediately so idle RAM stays minimal.
+pub fn trim_heap() {
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
 pub type SharedState = Rc<RefCell<AppState>>;
 
 pub struct AppState {
     pub config: ShellConfig,
     pub backdrop: Arc<BackdropPyramid>,
-    pub live_backdrop: Option<Arc<BackdropPyramid>>,
-    pub live_worker: LiveBackdropWorker,
+    pub wayland_blur: WaylandBlur,
     pub visual_version: u64,
     pub screen_w: u32,
     pub screen_h: u32,
     pub apps: Vec<DesktopApp>,
-    pub plasmoids: Vec<KdePlasmoidInfo>,
     pub kde_icon_theme: String,
     pub window_tracker: WindowTracker,
     pub open_windows: Vec<OpenWindow>,
@@ -38,11 +60,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(mon_x: i32, mon_y: i32, screen_w: u32, screen_h: u32) -> SharedState {
+    pub fn new(screen_w: u32, screen_h: u32) -> SharedState {
         let kde_icon_theme = apply_kde_icon_theme();
         let mut config = ShellConfig::load();
         let apps = scan_applications();
-        let plasmoids = scan_kde_plasmoids();
         if config.pinned_apps.is_empty() {
             let from_plasma = read_plasma_pinned_apps(&apps);
             config.pinned_apps = if !from_plasma.is_empty() {
@@ -57,27 +78,20 @@ impl AppState {
             screen_h,
             config.custom_wallpaper.as_deref(),
         ));
-        let live_worker = LiveBackdropWorker::start(
-            mon_x,
-            mon_y,
-            screen_w,
-            screen_h,
-            config.live_backdrop_enabled,
-            backdrop.clone(),
-        );
+        let wayland_blur = WaylandBlur::init();
         let window_tracker = WindowTracker::start();
         let (_, open_windows) = window_tracker.snapshot();
+
+        trim_heap();
 
         Rc::new(RefCell::new(Self {
             config,
             backdrop,
-            live_backdrop: None,
-            live_worker,
+            wayland_blur,
             visual_version: 1,
             screen_w,
             screen_h,
             apps,
-            plasmoids,
             kde_icon_theme,
             window_tracker,
             open_windows,
@@ -93,8 +107,6 @@ impl AppState {
 
     pub fn set_monitor_geometry(
         &mut self,
-        mon_x: i32,
-        mon_y: i32,
         w: u32,
         h: u32,
         connector: Option<String>,
@@ -108,12 +120,9 @@ impl AppState {
             self.screen_h,
             self.config.custom_wallpaper.as_deref(),
         ));
-        self.live_backdrop = None;
+        self.disp_cache.clear();
         self.visual_version += 1;
-        self.live_worker
-            .update_wallpaper_fallback(self.backdrop.clone());
-        self.live_worker
-            .update_monitor_rect(mon_x, mon_y, self.screen_w, self.screen_h);
+        trim_heap();
     }
 
     pub fn reload_wallpaper(&mut self) {
@@ -123,23 +132,17 @@ impl AppState {
             self.config.custom_wallpaper.as_deref(),
         ));
         self.visual_version += 1;
-        self.live_worker
-            .update_wallpaper_fallback(self.backdrop.clone());
+        trim_heap();
     }
 
-    /// Returns an `Arc<BackdropPyramid>` (zero cloning!) of the live screen capture when enabled.
-    pub fn active_glass_backdrop(&self) -> Arc<BackdropPyramid> {
-        if self.config.live_backdrop_enabled {
-            if let Some(live) = &self.live_backdrop {
-                return live.clone();
-            }
-        }
-        self.backdrop.clone()
+    pub fn use_live_gpu_blur(&self) -> bool {
+        self.config.live_backdrop_enabled && self.wayland_blur.is_supported()
     }
 
     pub fn glass_interior_alpha(&self) -> f32 {
-        if self.config.live_backdrop_enabled {
-            self.config.live_passthrough_alpha.clamp(0.40, 1.0)
+        if self.use_live_gpu_blur() {
+            // Keep center translucent so KWin's real-time 60 FPS GPU-blurred live windows shine through!
+            self.config.live_passthrough_alpha.clamp(0.14, 0.92)
         } else {
             1.0
         }
@@ -154,8 +157,6 @@ impl AppState {
         self.apps.iter().find(|a| a.id == id)
     }
 
-    /// Matches a Wayland `app_id` (and optional window title) to a `.desktop` entry
-    /// using desktop ID, `StartupWMClass`, executable basename, or app name.
     pub fn find_app_for_window(&self, app_id: &str) -> Option<&DesktopApp> {
         if app_id.is_empty() {
             return None;
@@ -164,7 +165,6 @@ impl AppState {
         let with_desktop = format!("{needle}.desktop");
         let short = needle.rsplit('.').next().unwrap_or(&needle);
 
-        // 1. Exact ID or StartupWMClass match
         if let Some(a) = self.apps.iter().find(|a| {
             let id_l = a.id.to_lowercase();
             let wm_l = a.wm_class.to_lowercase();
@@ -175,7 +175,6 @@ impl AppState {
             return Some(a);
         }
 
-        // 2. Short ID or Exec binary basename match
         if let Some(a) = self.apps.iter().find(|a| {
             let id_l = a.id.to_lowercase();
             let exec_bin = a
@@ -194,7 +193,6 @@ impl AppState {
             return Some(a);
         }
 
-        // 3. Name match fallback
         self.apps
             .iter()
             .find(|a| a.name.to_lowercase() == short || a.name.to_lowercase() == needle)
@@ -229,7 +227,6 @@ impl AppState {
         }
     }
 
-    /// Reorders pinned apps via drag-and-drop: moves `from_id` to the position of `to_id`.
     pub fn reorder_pinned(&mut self, from_id: &str, to_id: &str) -> bool {
         if from_id == to_id {
             return false;
@@ -246,8 +243,6 @@ impl AppState {
         true
     }
 
-    /// Imports pinned apps from KDE PlasmaShell (`plasma-org.kde.plasma.desktop-appletsrc`).
-    /// When `replace` is true, replaces `pinned_apps`; otherwise appends missing apps.
     pub fn import_plasma_pinned(&mut self, replace: bool) -> usize {
         let imported = read_plasma_pinned_apps(&self.apps);
         if imported.is_empty() {
@@ -278,8 +273,10 @@ impl AppState {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let idx = self.config.desktop_widgets.len() as f64;
-        let x = (40.0 + (idx * 34.0) % 360.0).min((self.screen_w as f64 - w as f64 - 24.0).max(24.0));
-        let y = (40.0 + (idx * 28.0) % 260.0).min((self.screen_h as f64 - h as f64 - 96.0).max(24.0));
+        let x =
+            (40.0 + (idx * 34.0) % 360.0).min((self.screen_w as f64 - w as f64 - 24.0).max(24.0));
+        let y =
+            (40.0 + (idx * 28.0) % 260.0).min((self.screen_h as f64 - h as f64 - 96.0).max(24.0));
         self.config.desktop_widgets.push(DesktopWidgetConfig {
             id: format!("w-{ts:x}"),
             x,
@@ -372,7 +369,18 @@ pub fn image_buf_to_texture(buf: &ImageBuf) -> gdk::MemoryTexture {
     )
 }
 
-/// Builds a `gtk4::Image` honoring the active KDE icon theme.
+/// Converts a 3-byte RGB8 `RgbBuf` into a `gdk::MemoryTexture` (25% less memory than RGBA8!).
+pub fn rgb_buf_to_texture(buf: &RgbBuf) -> gdk::MemoryTexture {
+    let bytes = glib::Bytes::from(&buf.data);
+    gdk::MemoryTexture::new(
+        buf.w as i32,
+        buf.h as i32,
+        gdk::MemoryFormat::R8g8b8,
+        &bytes,
+        (buf.w * 3) as usize,
+    )
+}
+
 pub fn make_app_icon(icon_name: &str, pixel_size: i32) -> gtk4::Image {
     make_themed_icon(icon_name, pixel_size)
 }

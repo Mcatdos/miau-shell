@@ -6,13 +6,13 @@ mod icons;
 mod launch_anim;
 mod launcher;
 mod liquid_glass;
-mod live_backdrop;
 mod plasma_import;
 mod plasmoids;
 mod settings;
 mod state;
 mod taskbar;
 mod wallpaper;
+mod wayland_blur;
 mod windows;
 
 use gtk4::gdk;
@@ -488,7 +488,7 @@ window.transparent-window {
 }
 "#;
 
-fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Monitor>, i32, i32, u32, u32) {
+fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Monitor>, u32, u32) {
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
         let mut chosen: Option<gdk::Monitor> = None;
@@ -529,17 +529,25 @@ fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Mon
             let g = mon.geometry();
             return (
                 Some(mon),
-                g.x(),
-                g.y(),
                 g.width().max(640) as u32,
                 g.height().max(480) as u32,
             );
         }
     }
-    (None, 0, 0, 1366, 768)
+    (None, 1366, 768)
 }
 
 fn main() {
+    // Tune glibc allocator before GTK/Wayland spawn threads: cap arenas to 2, mmap >=128 KiB
+    // so temporary decoded images/buffers return immediately via munmap(), and trim eagerly.
+    state::configure_low_ram_allocator();
+
+    // Default to Cairo GSK renderer so GTK4 doesn't initialize Vulkan + Mesa GPU pipelines (~45-60 MiB RAM saved).
+    // KWin still composites all layer-shell surfaces + ext_background_effect_v1 blur on the GPU at 60 FPS!
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+
     let app = gtk4::Application::builder().application_id(APP_ID).build();
 
     app.connect_activate(|app| {
@@ -554,15 +562,15 @@ fn main() {
         }
 
         let pre_cfg = liquid_glass::ShellConfig::load();
-        let (primary_mon, mx, my, sw, sh) =
+        let (primary_mon, sw, sh) =
             detect_primary_monitor(pre_cfg.monitor_connector.as_deref());
-        let shared = state::AppState::new(mx, my, sw, sh);
+        let shared = state::AppState::new(sw, sh);
         let ctx_menu =
             context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
         let animator =
             launch_anim::LaunchAnimator::new(app, shared.clone(), primary_mon.as_ref());
 
-        // Lazy-create & destroy Settings and Widgets Gallery on demand so idle RAM stays ~60-90 MB!
+        // Lazy-create & destroy Settings and Widgets Gallery on demand so idle RAM stays minimal!
         let settings_slot: Rc<RefCell<Option<gtk4::Window>>> = Rc::new(RefCell::new(None));
         let on_open_settings: Rc<dyn Fn()> = {
             let app_c = app.clone();
@@ -581,6 +589,7 @@ fn main() {
                 let slot_d = slot_c.clone();
                 w.connect_destroy(move |_| {
                     *slot_d.borrow_mut() = None;
+                    state::trim_heap();
                 });
                 *slot_c.borrow_mut() = Some(w.clone());
                 w.present();
@@ -604,6 +613,7 @@ fn main() {
                 let slot_d = slot_c.clone();
                 w.connect_destroy(move |_| {
                     *slot_d.borrow_mut() = None;
+                    state::trim_heap();
                 });
                 *slot_c.borrow_mut() = Some(w.clone());
                 w.present();
@@ -657,13 +667,17 @@ fn main() {
         );
         taskbar_win.present();
 
+        // Trim startup allocations (desktop files scan, initial wallpaper decode) after first paint
+        glib::timeout_add_seconds_local_once(2, || {
+            state::trim_heap();
+        });
+
         // Global Windows / Meta key tap listener -> pops App Launcher above ALL windows!
         let meta_listener = hotkey::MetaKeyListener::start();
         let last_meta = Rc::new(Cell::new(meta_listener.count()));
 
-        // Sync open windows, live window backdrop captures, and Windows/Meta key into GTK UI
+        // Sync open windows and Windows/Meta key into GTK UI (0 child processes, 0 polling screenshots!)
         let last_win_ver = Rc::new(Cell::new(0u64));
-        let last_live_ver = Rc::new(Cell::new(0u64));
         let st_poll = shared.clone();
         let toggle_meta = on_toggle_launcher;
         glib::timeout_add_local(Duration::from_millis(60), move || {
@@ -676,21 +690,8 @@ fn main() {
             let (ver, list) = st_poll.borrow().window_tracker.snapshot();
             if ver != last_win_ver.get() {
                 last_win_ver.set(ver);
-                {
-                    let mut st = st_poll.borrow_mut();
-                    st.open_windows = list;
-                    st.live_worker.trigger_refresh();
-                }
+                st_poll.borrow_mut().open_windows = list;
                 state::notify_windows_change(&st_poll);
-            }
-
-            let (lver, live_opt) = st_poll.borrow().live_worker.snapshot();
-            if lver != last_live_ver.get() {
-                last_live_ver.set(lver);
-                if let Some(pyr) = live_opt {
-                    st_poll.borrow_mut().live_backdrop = Some(pyr);
-                    state::notify_visual_change(&st_poll);
-                }
             }
             glib::ControlFlow::Continue
         });

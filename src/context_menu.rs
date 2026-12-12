@@ -1,6 +1,6 @@
 use crate::icons::make_themed_icon;
 use crate::liquid_glass::{render_liquid_panel_alpha, GlassMaterial, Surface};
-use crate::state::{image_buf_to_texture, SharedState};
+use crate::state::{image_buf_to_texture, trim_heap, SharedState};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -73,15 +73,19 @@ impl GlassContextMenu {
         {
             let st_d = state.clone();
             let pos_d = pos.clone();
+            let win_b = win.clone();
             glass_bg.set_draw_func(move |_area, cr, width, height| {
                 if width < 4 || height < 4 {
                     return;
                 }
                 let (mx, my) = *pos_d.borrow();
                 let mut st = st_d.borrow_mut();
+                let blur_on = st.use_live_gpu_blur();
+                st.wayland_blur
+                    .set_rounded_blur(&win_b, blur_on, 0, 0, width, height, 18);
                 let lg_type = st.config.type_for(Surface::Menus).cloned();
                 let veil = st.config.veil_rgba(GlassMaterial::Thin);
-                let backdrop = st.active_glass_backdrop();
+                let backdrop = st.backdrop.clone();
                 let int_a = st.glass_interior_alpha();
                 let rendered = render_liquid_panel_alpha(
                     &backdrop,
@@ -146,13 +150,15 @@ impl GlassContextMenu {
             });
         }
         {
-            let st_s = state.clone();
-            win.connect_show(move |_| {
-                st_s.borrow().live_worker.set_paused(true);
-            });
             let st_h = state.clone();
+            let win_h = win.clone();
+            let box_h = content_box.clone();
             win.connect_hide(move |_| {
-                st_h.borrow().live_worker.set_paused(false);
+                while let Some(c) = box_h.first_child() {
+                    box_h.remove(&c);
+                }
+                st_h.borrow().wayland_blur.clear_surface(&win_h);
+                trim_heap();
             });
         }
 

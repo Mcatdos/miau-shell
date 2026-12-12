@@ -5,7 +5,7 @@ use crate::liquid_glass::{
 };
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_visual_change,
-    notify_widgets_change, SharedState,
+    notify_widgets_change, rgb_buf_to_texture, trim_heap, SharedState,
 };
 use chrono::Local;
 use gtk4::glib;
@@ -53,31 +53,32 @@ pub fn build_desktop(
 
     let overlay = gtk4::Overlay::new();
 
-    // 1. Fullscreen Wallpaper surface (cached texture -> 0 MB cloned on redraw!)
+    // 1. Fullscreen Wallpaper surface (cached 3-byte RGB texture -> 0 MB cloned on redraw!)
     let wall_area = gtk4::DrawingArea::new();
     wall_area.set_hexpand(true);
     wall_area.set_vexpand(true);
+    let wall_tex_cache: Rc<RefCell<Option<(u64, gtk4::gdk::MemoryTexture)>>> =
+        Rc::new(RefCell::new(None));
     {
         let st_c = state.clone();
-        let wall_tex_cache: Rc<RefCell<Option<(u64, gtk4::gdk::MemoryTexture)>>> =
-            Rc::new(RefCell::new(None));
+        let cache_c = wall_tex_cache.clone();
         wall_area.set_draw_func(move |_area, cr, width, height| {
             if width < 4 || height < 4 {
                 return;
             }
             let ver = st_c.borrow().visual_version;
             let tex = {
-                let mut cache = wall_tex_cache.borrow_mut();
+                let mut cache = cache_c.borrow_mut();
                 if let Some((k, t)) = cache.as_ref() {
                     if *k == ver {
                         t.clone()
                     } else {
-                        let t = image_buf_to_texture(&st_c.borrow().backdrop.sharp);
+                        let t = rgb_buf_to_texture(&st_c.borrow().backdrop.sharp);
                         *cache = Some((ver, t.clone()));
                         t
                     }
                 } else {
-                    let t = image_buf_to_texture(&st_c.borrow().backdrop.sharp);
+                    let t = rgb_buf_to_texture(&st_c.borrow().backdrop.sharp);
                     *cache = Some((ver, t.clone()));
                     t
                 }
@@ -239,12 +240,18 @@ pub fn build_desktop(
         let areas_c = widget_draw_areas.clone();
         let win_c = win.clone();
         let st_c = state.clone();
+        let wcache_c = wall_tex_cache.clone();
         let on_vis = Rc::new(move || {
             let (dark, enabled) = {
                 let st = st_c.borrow();
                 (st.config.dark, st.config.desktop_enabled)
             };
             win_c.set_visible(enabled);
+            if !enabled {
+                *wcache_c.borrow_mut() = None;
+                trim_heap();
+                return;
+            }
             if dark {
                 win_c.remove_css_class("light-glass-text");
             } else {
@@ -415,19 +422,24 @@ fn build_single_desktop_widget(
             content.append(&time_l);
             content.append(&date_l);
 
-            let refresh = {
-                let tl = time_l.clone();
-                let dl = date_l.clone();
-                move || {
-                    let now = Local::now();
-                    tl.set_text(&now.format("%H:%M").to_string());
-                    dl.set_text(&now.format("%A, %d/%m/%Y").to_string());
-                }
+            let tl_w = time_l.downgrade();
+            let dl_w = date_l.downgrade();
+            let update_clock = move || -> bool {
+                let (Some(tl), Some(dl)) = (tl_w.upgrade(), dl_w.upgrade()) else {
+                    return false;
+                };
+                let now = Local::now();
+                tl.set_text(&now.format("%H:%M").to_string());
+                dl.set_text(&now.format("%A, %d/%m/%Y").to_string());
+                true
             };
-            refresh();
+            update_clock();
             glib::timeout_add_seconds_local(1, move || {
-                refresh();
-                glib::ControlFlow::Continue
+                if update_clock() {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
             });
         }
 
@@ -446,31 +458,37 @@ fn build_single_desktop_widget(
             content.append(&bat_l);
 
             let prev_cpu = Rc::new(RefCell::new(read_cpu_totals()));
-            let refresh = {
-                let cpu_l = cpu_l.clone();
-                let ram_l = ram_l.clone();
-                let bat_l = bat_l.clone();
-                let prev = prev_cpu.clone();
-                move || {
-                    let cur = read_cpu_totals();
-                    let old = *prev.borrow();
-                    *prev.borrow_mut() = cur;
-                    let dt = cur.0.saturating_sub(old.0);
-                    let di = cur.1.saturating_sub(old.1);
-                    let pct = if dt > 0 {
-                        ((dt - di) as f32 / dt as f32 * 100.0).round() as u32
-                    } else {
-                        0
-                    };
-                    cpu_l.set_text(&format!("CPU: {pct}%"));
-                    ram_l.set_text(&format!("RAM: {}", read_ram_summary()));
-                    bat_l.set_text(&format!("Batería: {}", read_battery_summary()));
-                }
+            let cpu_w = cpu_l.downgrade();
+            let ram_w = ram_l.downgrade();
+            let bat_w = bat_l.downgrade();
+            let update_sys = move || -> bool {
+                let (Some(cpu_l), Some(ram_l), Some(bat_l)) =
+                    (cpu_w.upgrade(), ram_w.upgrade(), bat_w.upgrade())
+                else {
+                    return false;
+                };
+                let cur = read_cpu_totals();
+                let old = *prev_cpu.borrow();
+                *prev_cpu.borrow_mut() = cur;
+                let dt = cur.0.saturating_sub(old.0);
+                let di = cur.1.saturating_sub(old.1);
+                let pct = if dt > 0 {
+                    ((dt - di) as f32 / dt as f32 * 100.0).round() as u32
+                } else {
+                    0
+                };
+                cpu_l.set_text(&format!("CPU: {pct}%"));
+                ram_l.set_text(&format!("RAM: {}", read_ram_summary()));
+                bat_l.set_text(&format!("Batería: {}", read_battery_summary()));
+                true
             };
-            refresh();
+            update_sys();
             glib::timeout_add_seconds_local(2, move || {
-                refresh();
-                glib::ControlFlow::Continue
+                if update_sys() {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
             });
         }
 
@@ -503,34 +521,39 @@ fn build_single_desktop_widget(
             content.append(&artist_l);
             content.append(&controls);
 
-            let refresh = {
-                let tl = track_l.clone();
-                let al = artist_l.clone();
-                move || {
-                    let out = Command::new("playerctl")
-                        .args(["metadata", "--format", "{{title}}\n{{artist}}"])
-                        .output();
-                    if let Ok(o) = out {
-                        if o.status.success() {
-                            let s = String::from_utf8_lossy(&o.stdout);
-                            let mut lines = s.lines();
-                            let t = lines.next().unwrap_or("").trim();
-                            let a = lines.next().unwrap_or("").trim();
-                            if !t.is_empty() {
-                                tl.set_text(t);
-                                al.set_text(a);
-                                return;
-                            }
+            let tl_w = track_l.downgrade();
+            let al_w = artist_l.downgrade();
+            let update_media = move || -> bool {
+                let (Some(tl), Some(al)) = (tl_w.upgrade(), al_w.upgrade()) else {
+                    return false;
+                };
+                let out = Command::new("playerctl")
+                    .args(["metadata", "--format", "{{title}}\n{{artist}}"])
+                    .output();
+                if let Ok(o) = out {
+                    if o.status.success() {
+                        let s = String::from_utf8_lossy(&o.stdout);
+                        let mut lines = s.lines();
+                        let t = lines.next().unwrap_or("").trim();
+                        let a = lines.next().unwrap_or("").trim();
+                        if !t.is_empty() {
+                            tl.set_text(t);
+                            al.set_text(a);
+                            return true;
                         }
                     }
-                    tl.set_text("Sin reproducción");
-                    al.set_text("Inicia música o video");
                 }
+                tl.set_text("Sin reproducción");
+                al.set_text("Inicia música o video");
+                true
             };
-            refresh();
+            update_media();
             glib::timeout_add_seconds_local(2, move || {
-                refresh();
-                glib::ControlFlow::Continue
+                if update_media() {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
             });
         }
 
@@ -694,6 +717,7 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
 
     win.connect_close_request(|w| {
         w.destroy();
+        trim_heap();
         glib::Propagation::Stop
     });
 
@@ -800,16 +824,19 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
         .build();
     kde_tab.append(&kde_scroll);
 
+    // Load KDE plasmoids lazily only while the Widgets Gallery is open (freed on close!)
+    let cached_plasmoids = Rc::new(crate::plasmoids::scan_kde_plasmoids());
+
     let fill_kde = {
         let st_k = state.clone();
         let list_k = kde_list.clone();
+        let pl_k = cached_plasmoids.clone();
         Rc::new(move |query: &str| {
             while let Some(c) = list_k.first_child() {
                 list_k.remove(&c);
             }
             let q = query.trim().to_lowercase();
-            let plasmoids = st_k.borrow().plasmoids.clone();
-            for p in plasmoids {
+            for p in pl_k.iter() {
                 if !q.is_empty()
                     && !p.name.to_lowercase().contains(&q)
                     && !p.plugin_id.to_lowercase().contains(&q)

@@ -1,11 +1,12 @@
 [package]
 name = "miau-shell"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
-description = "Prototype Wayland desktop shell in Rust with MiauLauncher's Liquid Glass engine, desktop widgets, and Plasma/Hyprland window tracking"
+description = "Ultra-light Wayland desktop shell in Rust with MiauLauncher Liquid Glass, native KWin GPU blur, desktop widgets, and Plasma/Hyprland window tracking"
 
 [dependencies]
 gtk4 = { version = "0.11", features = ["v4_12"] }
+gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
 gtk4-layer-shell = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -13,6 +14,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 dirs = "5.0"
 chrono = "0.4"
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 [profile.release]

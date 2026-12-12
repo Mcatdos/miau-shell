@@ -61,6 +61,7 @@ pub fn build_taskbar(
     let dock_tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
         Rc::new(RefCell::new(None));
     let state_draw = state.clone();
+    let win_blur = win.clone();
     glass_bg.set_draw_func(move |_area, cr, width, height| {
         if width < 4 || height < 4 {
             return;
@@ -74,12 +75,12 @@ pub fn build_taskbar(
                 if *k == cache_key {
                     t.clone()
                 } else {
-                    let t = render_dock_tex(&state_draw, width, height);
+                    let t = render_dock_tex(&state_draw, &win_blur, width, height);
                     *cache = Some((cache_key, t.clone()));
                     t
                 }
             } else {
-                let t = render_dock_tex(&state_draw, width, height);
+                let t = render_dock_tex(&state_draw, &win_blur, width, height);
                 *cache = Some((cache_key, t.clone()));
                 t
             }
@@ -1055,26 +1056,32 @@ pub fn build_taskbar(
     win
 }
 
-fn render_dock_tex(state: &SharedState, width: i32, height: i32) -> gdk::MemoryTexture {
+fn render_dock_tex(
+    state: &SharedState,
+    win: &gtk4::ApplicationWindow,
+    width: i32,
+    height: i32,
+) -> gdk::MemoryTexture {
     let mut st = state.borrow_mut();
     let w = width as u32;
     let h = height as u32;
     let margin_b = st.config.dock_margin_bottom as f32;
     let panel_x = ((st.screen_w as f32) - (w as f32)) * 0.5;
     let panel_y = (st.screen_h as f32) - (h as f32) - margin_b;
-    let radius = if st.config.dock_width >= (st.screen_w as i32 - 8)
-        && st.config.dock_margin_bottom == 0
-    {
-        0.0
-    } else {
-        -1.0
-    };
+    let is_flat =
+        st.config.dock_width >= (st.screen_w as i32 - 8) && st.config.dock_margin_bottom == 0;
+    let radius = if is_flat { 0.0 } else { -1.0 };
+    let blur_r = if is_flat { 0 } else { height / 2 };
+
+    // Apply real-time 60 FPS KWin GPU compositor blur behind the rounded dock (0 MB RAM!)
+    let blur_on = st.use_live_gpu_blur();
+    st.wayland_blur
+        .set_rounded_blur(win, blur_on, 0, 0, width, height, blur_r);
+
     let lg_type = st.config.type_for(Surface::Taskbar).cloned();
     let veil = st.config.veil_rgba(GlassMaterial::Thin);
-    let backdrop = st.active_glass_backdrop();
+    let backdrop = st.backdrop.clone();
     let int_a = st.glass_interior_alpha();
-    st.live_worker
-        .update_dock_band((h + st.config.dock_margin_bottom.max(0) as u32 + 8).max(40));
     let rendered = render_liquid_panel_alpha(
         &backdrop,
         panel_x,

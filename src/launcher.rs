@@ -5,7 +5,8 @@ use crate::liquid_glass::{
     render_liquid_panel_scaled, DesktopWidgetKind, GlassMaterial, LauncherSort, Surface,
 };
 use crate::state::{
-    image_buf_to_texture, make_app_icon, notify_pins_change, notify_widgets_change, SharedState,
+    image_buf_to_texture, make_app_icon, notify_pins_change, notify_widgets_change, trim_heap,
+    SharedState,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -80,6 +81,7 @@ pub fn build_launcher(
         let state_draw = state.clone();
         let pos_draw = card_pos.clone();
         let cache_draw = tex_cache.clone();
+        let win_blur = win.clone();
         glass_bg.set_draw_func(move |_area, cr, width, height| {
             if width < 4 || height < 4 {
                 return;
@@ -94,7 +96,8 @@ pub fn build_launcher(
                     if entry.key == key {
                         entry.tex.clone()
                     } else {
-                        let new_tex = render_launcher_tex(&state_draw, cx, cy, width, height);
+                        let new_tex =
+                            render_launcher_tex(&state_draw, &win_blur, cx, cy, width, height);
                         *cache = Some(CachedLauncherTex {
                             key,
                             tex: new_tex.clone(),
@@ -102,7 +105,8 @@ pub fn build_launcher(
                         new_tex
                     }
                 } else {
-                    let new_tex = render_launcher_tex(&state_draw, cx, cy, width, height);
+                    let new_tex =
+                        render_launcher_tex(&state_draw, &win_blur, cx, cy, width, height);
                     *cache = Some(CachedLauncherTex {
                         key,
                         tex: new_tex.clone(),
@@ -565,7 +569,7 @@ pub fn build_launcher(
     }
     win.add_controller(key_ctrl);
 
-    // On show: ensure safe centered/saved coords, pause live capture, populate lazily, focus search
+    // On show: ensure safe centered/saved coords, populate lazily, focus search
     {
         let search_f = search.clone();
         let glass_f = glass_bg.clone();
@@ -579,7 +583,6 @@ pub fn build_launcher(
             let p = compute_safe_pos(&st_s);
             pos_s.set(p);
             fixed_s.move_(&ov_s, p.0, p.1);
-            st_s.borrow().live_worker.set_paused(true);
             search_f.set_text("");
             if dirty_s.get() {
                 pop_s();
@@ -591,11 +594,18 @@ pub fn build_launcher(
     {
         let st_h = state.clone();
         let cache_h = tex_cache.clone();
+        let container_h = apps_container.clone();
+        let dirty_h = dirty_populate.clone();
+        let win_h = win.clone();
         win.connect_hide(move |_| {
-            // Release cached launcher texture when hidden to save RAM!
+            // Free ALL 150+ app tile widgets, cached texture, and GPU blur region on hide -> ~0 MB idle!
+            while let Some(ch) = container_h.first_child() {
+                container_h.remove(&ch);
+            }
+            dirty_h.set(true);
             *cache_h.borrow_mut() = None;
-            let st = st_h.borrow();
-            st.live_worker.set_paused(false);
+            st_h.borrow().wayland_blur.clear_surface(&win_h);
+            trim_heap();
         });
     }
 
@@ -657,17 +667,30 @@ fn compute_safe_pos(state: &SharedState) -> (f64, f64) {
 
 fn render_launcher_tex(
     state: &SharedState,
+    win: &gtk4::Window,
     cx: f64,
     cy: f64,
     width: i32,
     height: i32,
 ) -> gdk::MemoryTexture {
     let mut st = state.borrow_mut();
+    let blur_on = st.use_live_gpu_blur();
+    // Apply real-time KWin GPU blur ONLY inside the rounded Launcher card rectangle (cx, cy, W, H)!
+    st.wayland_blur.set_rounded_blur(
+        win,
+        blur_on,
+        cx.round() as i32,
+        cy.round() as i32,
+        width,
+        height,
+        26,
+    );
+
     let lg_type = st.config.type_for(Surface::Launcher).cloned();
     let veil = st.config.veil_rgba(GlassMaterial::Thin);
-    let backdrop = st.active_glass_backdrop();
+    let backdrop = st.backdrop.clone();
     let int_a = st.glass_interior_alpha();
-    // Half-resolution render (350x250 = 4x faster & 4x less RAM, silky smooth GPU upscale!)
+    // Half-resolution render (350x250 = 4x faster & 4x less RAM, silky smooth upscale!)
     let rendered = render_liquid_panel_scaled(
         &backdrop,
         cx as f32,

@@ -7,8 +7,8 @@ use crate::plasma_import::{
     is_natsuki_pet_running, read_plasma_pinned_apps, trigger_natsuki_pirouette,
 };
 use crate::state::{
-    image_buf_to_texture, notify_layout_change, notify_monitor_change, notify_pins_change,
-    notify_visual_change, notify_widgets_change, SharedState,
+    notify_layout_change, notify_monitor_change, notify_pins_change, notify_visual_change,
+    notify_widgets_change, rgb_buf_to_texture, trim_heap, SharedState,
 };
 use crate::wallpaper::{paint_grid, paint_waves, scale_buf, BackdropPyramid};
 use gtk4::gdk;
@@ -147,6 +147,7 @@ pub fn build_settings_window(
     // Destroy on close to release all preview bitmaps and GTK widgets back to the OS!
     win.connect_close_request(|w| {
         w.destroy();
+        trim_heap();
         gtk4::glib::Propagation::Stop
     });
 
@@ -226,7 +227,7 @@ pub fn build_settings_window(
             }
             drop(pv);
 
-            let tex = image_buf_to_texture(&frame);
+            let tex = rgb_buf_to_texture(&frame);
             let snap = gtk4::Snapshot::new();
             snap.append_texture(
                 &tex,
@@ -404,16 +405,21 @@ pub fn build_settings_window(
             });
             col_c.append(&dark_row);
 
-            // 2b. Live windows behind glass (refract real open windows, not just wallpaper!)
-            let (live_on, live_alpha) = {
+            // 2b. Live windows behind glass via native KWin ext_background_effect_v1 (0 MB RAM, 60 FPS GPU!)
+            let (live_on, live_alpha, gpu_blur_ok) = {
                 let st = state_c.borrow();
                 (
                     st.config.live_backdrop_enabled,
                     st.config.live_passthrough_alpha,
+                    st.wayland_blur.is_supported(),
                 )
             };
             col_c.append(&make_switch_row(
-                "Renderizar ventanas detrás (refracción en vivo, no solo wallpaper)",
+                if gpu_blur_ok {
+                    "Desenfoque GPU en vivo de ventanas detrás (KWin · 0 MB RAM)"
+                } else {
+                    "Translucidez en vivo sobre ventanas detrás"
+                },
                 live_on,
                 {
                     let st = state_c.clone();
@@ -423,7 +429,6 @@ pub fn build_settings_window(
                             let mut s = st.borrow_mut();
                             s.config.live_backdrop_enabled = on;
                             s.config.save();
-                            s.live_worker.set_enabled(on);
                         }
                         notify_visual_change(&st);
                         reb();
@@ -434,7 +439,7 @@ pub fn build_settings_window(
                 let cap_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 cap_row.set_margin_top(2);
                 cap_row.set_margin_bottom(4);
-                let cap_lbl = gtk4::Label::new(Some("Opacidad del cristal sobre ventanas reales"));
+                let cap_lbl = gtk4::Label::new(Some("Opacidad del tinte/refracción sobre el blur GPU"));
                 cap_lbl.set_halign(gtk4::Align::Start);
                 cap_lbl.set_hexpand(true);
                 let cap_val = gtk4::Label::new(Some(&format!("{} %", (live_alpha * 100.0).round() as i32)));
@@ -443,9 +448,9 @@ pub fn build_settings_window(
                 cap_row.append(&cap_val);
                 col_c.append(&cap_row);
 
-                let cap_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.45, 1.0, 0.01);
+                let cap_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.14, 0.92, 0.01);
                 cap_scale.set_draw_value(false);
-                cap_scale.set_value(live_alpha as f64);
+                cap_scale.set_value(live_alpha.clamp(0.14, 0.92) as f64);
                 {
                     let st = state_c.clone();
                     let val_l = cap_val.clone();
@@ -461,17 +466,6 @@ pub fn build_settings_window(
                     });
                 }
                 col_c.append(&cap_scale);
-
-                let refresh_cap_btn = gtk4::Button::with_label("Capturar ventanas detrás ahora");
-                refresh_cap_btn.add_css_class("chip-btn");
-                refresh_cap_btn.set_halign(gtk4::Align::Start);
-                {
-                    let st = state_c.clone();
-                    refresh_cap_btn.connect_clicked(move |_| {
-                        st.borrow().live_worker.trigger_refresh();
-                    });
-                }
-                col_c.append(&refresh_cap_btn);
             }
 
             // 3. Wallpaper selector row
@@ -970,8 +964,6 @@ pub fn build_settings_window(
                         btn.connect_clicked(move |_| {
                             let mg = mon_c.geometry();
                             st_m.borrow_mut().set_monitor_geometry(
-                                mg.x(),
-                                mg.y(),
                                 mg.width().max(640) as u32,
                                 mg.height().max(480) as u32,
                                 Some(conn_c.clone()),

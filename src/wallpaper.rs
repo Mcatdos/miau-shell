@@ -1,8 +1,8 @@
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, RgbImage};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Flat RGBA8 image stored row-major: 4 bytes per pixel (R, G, B, A).
+/// Flat RGBA8 image (used for rendered glass panels with alpha corners).
 #[derive(Clone)]
 pub struct ImageBuf {
     pub w: u32,
@@ -18,8 +18,26 @@ impl ImageBuf {
             data: vec![0; (w.max(1) * h.max(1) * 4) as usize],
         }
     }
+}
 
-    pub fn from_rgba_image(img: RgbaImage) -> Self {
+/// Compact 3-byte RGB8 image for opaque wallpapers & blur pyramids (25% less RAM than RGBA8!).
+#[derive(Clone)]
+pub struct RgbBuf {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+}
+
+impl RgbBuf {
+    pub fn new(w: u32, h: u32) -> Self {
+        Self {
+            w: w.max(1),
+            h: h.max(1),
+            data: vec![0; (w.max(1) * h.max(1) * 3) as usize],
+        }
+    }
+
+    pub fn from_rgb_image(img: RgbImage) -> Self {
         let (w, h) = img.dimensions();
         Self {
             w,
@@ -44,11 +62,11 @@ impl ImageBuf {
         let fx = cx - x0 as f32;
         let fy = cy - y0 as f32;
 
-        let stride = (self.w * 4) as usize;
-        let i00 = (y0 as usize) * stride + (x0 as usize) * 4;
-        let i10 = (y0 as usize) * stride + (x1 as usize) * 4;
-        let i01 = (y1 as usize) * stride + (x0 as usize) * 4;
-        let i11 = (y1 as usize) * stride + (x1 as usize) * 4;
+        let stride = (self.w * 3) as usize;
+        let i00 = (y0 as usize) * stride + (x0 as usize) * 3;
+        let i10 = (y0 as usize) * stride + (x1 as usize) * 3;
+        let i01 = (y1 as usize) * stride + (x0 as usize) * 3;
+        let i11 = (y1 as usize) * stride + (x1 as usize) * 3;
 
         let d = &self.data;
         let w00 = (1.0 - fx) * (1.0 - fy);
@@ -58,27 +76,36 @@ impl ImageBuf {
 
         const INV255: f32 = 1.0 / 255.0;
         [
-            (d[i00] as f32 * w00 + d[i10] as f32 * w10 + d[i01] as f32 * w01 + d[i11] as f32 * w11) * INV255,
-            (d[i00 + 1] as f32 * w00 + d[i10 + 1] as f32 * w10 + d[i01 + 1] as f32 * w01 + d[i11 + 1] as f32 * w11) * INV255,
-            (d[i00 + 2] as f32 * w00 + d[i10 + 2] as f32 * w10 + d[i01 + 2] as f32 * w01 + d[i11 + 2] as f32 * w11) * INV255,
+            (d[i00] as f32 * w00 + d[i10] as f32 * w10 + d[i01] as f32 * w01 + d[i11] as f32 * w11)
+                * INV255,
+            (d[i00 + 1] as f32 * w00
+                + d[i10 + 1] as f32 * w10
+                + d[i01 + 1] as f32 * w01
+                + d[i11 + 1] as f32 * w11)
+                * INV255,
+            (d[i00 + 2] as f32 * w00
+                + d[i10 + 2] as f32 * w10
+                + d[i01 + 2] as f32 * w01
+                + d[i11 + 2] as f32 * w11)
+                * INV255,
         ]
     }
 }
 
-/// Three-level backdrop pyramid matching MiauLauncher's `Glass.kt`:
+/// Three-level RGB backdrop pyramid matching MiauLauncher's `Glass.kt` (3 bytes/px -> ~3.4 MB total!):
 /// - `sharp`: full resolution center-cropped wallpaper
 /// - `soft`: 1/3 downscale + 2 passes box blur (radius 1)
 /// - `blur`: 1/8 downscale + 3 passes box blur (radius 4) + visionOS vibrancy
 #[derive(Clone)]
 pub struct BackdropPyramid {
-    pub sharp: ImageBuf,
-    pub soft: ImageBuf,
-    pub blur: ImageBuf,
+    pub sharp: RgbBuf,
+    pub soft: RgbBuf,
+    pub blur: RgbBuf,
     pub source_label: String,
 }
 
 impl BackdropPyramid {
-    pub fn from_sharp(sharp: ImageBuf, source_label: String) -> Self {
+    pub fn from_sharp(sharp: RgbBuf, source_label: String) -> Self {
         let soft = soft_of(&sharp);
         let blur = blur_of(&sharp);
         Self {
@@ -91,13 +118,11 @@ impl BackdropPyramid {
 
     pub fn load_for_screen(w: u32, h: u32, custom_path: Option<&str>) -> Self {
         if let Some(p) = custom_path {
-            if let Some(img) = load_image_path(Path::new(p)) {
-                let cropped = center_crop(&img, w, h);
+            if let Some(cropped) = load_cropped(Path::new(p), w, h) {
                 return Self::from_sharp(cropped, p.to_string());
             }
         }
-        if let Some((path, img)) = detect_system_wallpaper() {
-            let cropped = center_crop(&img, w, h);
+        if let Some((path, cropped)) = detect_system_wallpaper_cropped(w, h) {
             return Self::from_sharp(cropped, path.display().to_string());
         }
         let waves = paint_waves(w, h);
@@ -105,19 +130,32 @@ impl BackdropPyramid {
     }
 }
 
-/// Center-crop an image to exact `w x h` dimensions (matching `Glass.centerCrop`).
-pub fn center_crop(src: &DynamicImage, w: u32, h: u32) -> ImageBuf {
+fn load_cropped(path: &Path, w: u32, h: u32) -> Option<RgbBuf> {
+    let resolved = resolve_wallpaper_file(path)?;
+    let img = image::open(resolved).ok()?;
+    Some(center_crop(&img, w, h))
+}
+
+fn detect_system_wallpaper_cropped(w: u32, h: u32) -> Option<(PathBuf, RgbBuf)> {
+    let (path, img) = detect_system_wallpaper()?;
+    let cropped = center_crop(&img, w, h);
+    drop(img);
+    Some((path, cropped))
+}
+
+/// Center-crop an image to exact `w x h` dimensions (3-byte RGB8).
+pub fn center_crop(src: &DynamicImage, w: u32, h: u32) -> RgbBuf {
     let w = w.max(1);
     let h = h.max(1);
     let resized = src.resize_to_fill(w, h, image::imageops::FilterType::Triangle);
-    ImageBuf::from_rgba_image(resized.to_rgba8())
+    RgbBuf::from_rgb_image(resized.to_rgb8())
 }
 
-/// Resize an `ImageBuf` with bilinear filtering.
-pub fn scale_buf(src: &ImageBuf, new_w: u32, new_h: u32) -> ImageBuf {
+/// Resize an `RgbBuf` with bilinear filtering.
+pub fn scale_buf(src: &RgbBuf, new_w: u32, new_h: u32) -> RgbBuf {
     let new_w = new_w.max(1);
     let new_h = new_h.max(1);
-    let mut out = ImageBuf::new(new_w, new_h);
+    let mut out = RgbBuf::new(new_w, new_h);
     let sx = src.w as f32 / new_w as f32;
     let sy = src.h as f32 / new_h as f32;
     for y in 0..new_h {
@@ -125,38 +163,35 @@ pub fn scale_buf(src: &ImageBuf, new_w: u32, new_h: u32) -> ImageBuf {
         for x in 0..new_w {
             let fx = (x as f32 + 0.5) * sx - 0.5;
             let [r, g, b] = src.sample_rgb(fx, fy);
-            let idx = ((y * new_w + x) * 4) as usize;
+            let idx = ((y * new_w + x) * 3) as usize;
             out.data[idx] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
             out.data[idx + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
             out.data[idx + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.data[idx + 3] = 255;
         }
     }
     out
 }
 
 /// Light frost blur matching `Glass.softOf` (1/3 scale, 2 box-blur passes radius 1).
-pub fn soft_of(sharp: &ImageBuf) -> ImageBuf {
+pub fn soft_of(sharp: &RgbBuf) -> RgbBuf {
     let w = (sharp.w / 3).max(8);
     let h = (sharp.h / 3).max(8);
     let mut small = scale_buf(sharp, w, h);
     for _ in 0..2 {
-        box_blur(&mut small.data, w as usize, h as usize, 1);
+        box_blur_rgb(&mut small.data, w as usize, h as usize, 1);
     }
     small
 }
 
-/// Heavy frosted blur + vibrancy matching `Glass.makeBlur` (1/8 scale, 3 box-blur passes radius 4,
-/// saturation 1.45, brightness 1.04 * c + 6/255).
-pub fn blur_of(sharp: &ImageBuf) -> ImageBuf {
+/// Heavy frosted blur + vibrancy matching `Glass.makeBlur`.
+pub fn blur_of(sharp: &RgbBuf) -> RgbBuf {
     let w = (sharp.w / 8).max(8);
     let h = (sharp.h / 8).max(8);
     let mut small = scale_buf(sharp, w, h);
     for _ in 0..3 {
-        box_blur(&mut small.data, w as usize, h as usize, 4);
+        box_blur_rgb(&mut small.data, w as usize, h as usize, 4);
     }
-    // Vibrancy pass: saturation 1.45 + slight brightness boost
-    for px in small.data.chunks_exact_mut(4) {
+    for px in small.data.chunks_exact_mut(3) {
         let r = px[0] as f32 / 255.0;
         let g = px[1] as f32 / 255.0;
         let b = px[2] as f32 / 255.0;
@@ -168,13 +203,11 @@ pub fn blur_of(sharp: &ImageBuf) -> ImageBuf {
         px[0] = (r * 255.0).round() as u8;
         px[1] = (g * 255.0).round() as u8;
         px[2] = (b * 255.0).round() as u8;
-        px[3] = 255;
     }
     small
 }
 
-/// Separable O(n) running-sum box blur matching `Glass.boxBlur`.
-fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
+fn box_blur_rgb(px: &mut [u8], w: usize, h: usize, r: usize) {
     let mut tmp = vec![0u8; px.len()];
     let div = (2 * r + 1) as i32;
     let r_i = r as i32;
@@ -188,22 +221,21 @@ fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
         let row = y * w;
         for i in -r_i..=r_i {
             let cx = i.clamp(0, w_i - 1) as usize;
-            let idx = (row + cx) * 4;
+            let idx = (row + cx) * 3;
             sr += px[idx] as i32;
             sg += px[idx + 1] as i32;
             sb += px[idx + 2] as i32;
         }
         for x in 0..w {
-            let out_idx = (row + x) * 4;
+            let out_idx = (row + x) * 3;
             tmp[out_idx] = (sr / div) as u8;
             tmp[out_idx + 1] = (sg / div) as u8;
             tmp[out_idx + 2] = (sb / div) as u8;
-            tmp[out_idx + 3] = 255;
 
             let ax = (x as i32 - r_i).clamp(0, w_i - 1) as usize;
             let bx = (x as i32 + r_i + 1).clamp(0, w_i - 1) as usize;
-            let ai = (row + ax) * 4;
-            let bi = (row + bx) * 4;
+            let ai = (row + ax) * 3;
+            let bi = (row + bx) * 3;
             sr += px[bi] as i32 - px[ai] as i32;
             sg += px[bi + 1] as i32 - px[ai + 1] as i32;
             sb += px[bi + 2] as i32 - px[ai + 2] as i32;
@@ -216,22 +248,21 @@ fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
         let mut sb = 0i32;
         for i in -r_i..=r_i {
             let cy = i.clamp(0, h_i - 1) as usize;
-            let idx = (cy * w + x) * 4;
+            let idx = (cy * w + x) * 3;
             sr += tmp[idx] as i32;
             sg += tmp[idx + 1] as i32;
             sb += tmp[idx + 2] as i32;
         }
         for y in 0..h {
-            let out_idx = (y * w + x) * 4;
+            let out_idx = (y * w + x) * 3;
             px[out_idx] = (sr / div) as u8;
             px[out_idx + 1] = (sg / div) as u8;
             px[out_idx + 2] = (sb / div) as u8;
-            px[out_idx + 3] = 255;
 
             let ay = (y as i32 - r_i).clamp(0, h_i - 1) as usize;
             let by = (y as i32 + r_i + 1).clamp(0, h_i - 1) as usize;
-            let ai = (ay * w + x) * 4;
-            let bi = (by * w + x) * 4;
+            let ai = (ay * w + x) * 3;
+            let bi = (by * w + x) * 3;
             sr += tmp[bi] as i32 - tmp[ai] as i32;
             sg += tmp[bi + 1] as i32 - tmp[ai + 1] as i32;
             sb += tmp[bi + 2] as i32 - tmp[ai + 2] as i32;
@@ -239,9 +270,7 @@ fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
     }
 }
 
-/// Try to locate the user's current KDE Plasma or Hyprland wallpaper.
 pub fn detect_system_wallpaper() -> Option<(PathBuf, DynamicImage)> {
-    // 1. KDE Plasma 6 config
     if let Some(cfg_dir) = dirs::config_dir() {
         let plasma_rc = cfg_dir.join("plasma-org.kde.plasma.desktop-appletsrc");
         if let Ok(text) = fs::read_to_string(&plasma_rc) {
@@ -254,7 +283,6 @@ pub fn detect_system_wallpaper() -> Option<(PathBuf, DynamicImage)> {
                     }
                 }
             }
-            // Prefer the last configured wallpaper (usually the user's active desktop)
             for cand in candidates.into_iter().rev() {
                 if let Some(resolved) = resolve_wallpaper_file(&cand) {
                     if let Ok(img) = image::open(&resolved) {
@@ -264,7 +292,6 @@ pub fn detect_system_wallpaper() -> Option<(PathBuf, DynamicImage)> {
             }
         }
 
-        // 2. Hyprland hyprpaper.conf
         let hyprpaper = cfg_dir.join("hypr/hyprpaper.conf");
         if let Ok(text) = fs::read_to_string(&hyprpaper) {
             for line in text.lines() {
@@ -285,11 +312,6 @@ pub fn detect_system_wallpaper() -> Option<(PathBuf, DynamicImage)> {
     None
 }
 
-pub fn load_image_path(path: &Path) -> Option<DynamicImage> {
-    let resolved = resolve_wallpaper_file(path)?;
-    image::open(resolved).ok()
-}
-
 fn expand_tilde(s: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -299,8 +321,6 @@ fn expand_tilde(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Resolves either a direct image file or a KDE Plasma wallpaper package directory
-/// (which stores images inside `contents/images/`).
 fn resolve_wallpaper_file(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path.to_path_buf());
@@ -333,10 +353,9 @@ fn resolve_wallpaper_file(path: &Path) -> Option<PathBuf> {
 }
 
 // ------------------------------------------------------------------ procedural preview backdrops
-// Faithful ports of `LiquidPreview.paintGrid` and `LiquidPreview.paintWaves`.
 
-pub fn paint_grid(w: u32, h: u32) -> ImageBuf {
-    let mut buf = ImageBuf::new(w, h);
+pub fn paint_grid(w: u32, h: u32) -> RgbBuf {
+    let mut buf = RgbBuf::new(w, h);
     let wf = w as f32;
     let hf = h as f32;
     let step = 46.0f32;
@@ -345,13 +364,11 @@ pub fn paint_grid(w: u32, h: u32) -> ImageBuf {
         let yf = y as f32;
         for x in 0..w {
             let xf = x as f32;
-            // Diagonal gradient 0xFFEDEEF2 -> 0xFF8E95A2
             let t = ((xf / wf) + (yf / hf)) * 0.5;
             let mut r = lerp(237.0, 142.0, t);
             let mut g = lerp(238.0, 149.0, t);
             let mut b = lerp(242.0, 162.0, t);
 
-            // Grid lines every 46px
             let gx = ((xf - step * 0.5).rem_euclid(step) - step * 0.5).abs();
             let gy = ((yf - step * 0.5).rem_euclid(step) - step * 0.5).abs();
             if gx < 0.7 || gy < 0.7 {
@@ -361,38 +378,34 @@ pub fn paint_grid(w: u32, h: u32) -> ImageBuf {
                 b = lerp(b, 64.0, a);
             }
 
-            // Rainbow bar at y = 0.62*h .. 0.62*h + 40
             if inside_round_rect(xf, yf, -20.0, hf * 0.62, wf + 40.0, 40.0, 20.0) {
                 let [rr, rg, rb] = rainbow_color((xf / wf).clamp(0.0, 1.0));
                 r = rr;
                 g = rg;
                 b = rb;
             }
-            // Green pill
             if inside_round_rect(xf, yf, wf * 0.08, hf * 0.18, wf * 0.40, 56.0, 28.0) {
                 r = 76.0;
                 g = 200.0;
                 b = 90.0;
             }
-            // Blue pill
             if inside_round_rect(xf, yf, wf * 0.62, hf * 0.20, wf * 0.48, 22.0, 11.0) {
                 r = 59.0;
                 g = 140.0;
                 b = 240.0;
             }
 
-            let idx = ((y * w + x) * 4) as usize;
+            let idx = ((y * w + x) * 3) as usize;
             buf.data[idx] = r.round().clamp(0.0, 255.0) as u8;
             buf.data[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
             buf.data[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
-            buf.data[idx + 3] = 255;
         }
     }
     buf
 }
 
-pub fn paint_waves(w: u32, h: u32) -> ImageBuf {
-    let mut buf = ImageBuf::new(w, h);
+pub fn paint_waves(w: u32, h: u32) -> RgbBuf {
+    let mut buf = RgbBuf::new(w, h);
     let wf = w as f32;
     let hf = h as f32;
     let cols: [[f32; 3]; 4] = [
@@ -437,11 +450,10 @@ pub fn paint_waves(w: u32, h: u32) -> ImageBuf {
                 }
             }
 
-            let idx = ((y * w + x) * 4) as usize;
+            let idx = ((y * w + x) * 3) as usize;
             buf.data[idx] = r.round().clamp(0.0, 255.0) as u8;
             buf.data[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
             buf.data[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
-            buf.data[idx + 3] = 255;
         }
     }
     buf

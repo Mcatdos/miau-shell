@@ -1,4 +1,4 @@
-use crate::wallpaper::{BackdropPyramid, ImageBuf};
+use crate::wallpaper::{BackdropPyramid, ImageBuf, RgbBuf};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -350,7 +350,7 @@ impl LauncherSort {
 }
 
 fn default_live_passthrough() -> f32 {
-    1.0
+    0.38
 }
 
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
@@ -391,6 +391,8 @@ pub struct ShellConfig {
     pub launcher_sort: LauncherSort,
     #[serde(default)]
     pub monitor_connector: Option<String>,
+    #[serde(default)]
+    pub config_version: u32,
 }
 
 impl Default for ShellConfig {
@@ -421,6 +423,7 @@ impl Default for ShellConfig {
             launcher_y: None,
             launcher_sort: LauncherSort::NameAsc,
             monitor_connector: None,
+            config_version: 9,
         }
     }
 }
@@ -439,6 +442,17 @@ impl ShellConfig {
             .ok()
             .and_then(|s| serde_json::from_str::<ShellConfig>(&s).ok())
             .unwrap_or_default();
+
+        // One-time migration to v0.9 native KWin GPU blur (ext_background_effect_v1):
+        // old screenshot-based configs often had live_passthrough_alpha = 0.86..1.0 which
+        // would hide the real-time compositor blur behind the glass.
+        if cfg.config_version < 9 {
+            if cfg.live_passthrough_alpha > 0.80 {
+                cfg.live_passthrough_alpha = default_live_passthrough();
+            }
+            cfg.config_version = 9;
+            cfg.save();
+        }
 
         // Ensure all built-in types and surfaces exist
         for d in LgType::defaults() {
@@ -717,7 +731,7 @@ impl DispMap {
     }
 }
 
-/// Tightly bounded cache of precomputed displacement maps (max 6 entries -> < 5 MB RAM!).
+/// Tightly bounded cache of precomputed displacement maps (max 4 entries -> < 3 MB RAM!).
 #[derive(Default)]
 pub struct DispMapCache {
     maps: HashMap<String, DispMap>,
@@ -731,8 +745,9 @@ impl DispMapCache {
             radius.clamp(0.0, (w.min(h) as f32) * 0.5)
         };
         let key = DispMap::cache_key(w, h, r, t);
-        if self.maps.len() >= 6 && !self.maps.contains_key(&key) {
+        if self.maps.len() >= 4 && !self.maps.contains_key(&key) {
             self.maps.clear();
+            self.maps.shrink_to_fit();
         }
         self.maps
             .entry(key)
@@ -741,6 +756,7 @@ impl DispMapCache {
 
     pub fn clear(&mut self) {
         self.maps.clear();
+        self.maps.shrink_to_fit();
     }
 }
 
@@ -846,7 +862,7 @@ pub fn render_liquid_panel_scaled(
     let rw = ((w as f32 * sc).round() as u32).max(2);
     let rh = ((h as f32 * sc).round() as u32).max(2);
     let inv_sc = 1.0 / sc;
-    let interior_a = interior_alpha.clamp(0.35, 1.0);
+    let interior_a = interior_alpha.clamp(0.12, 1.0);
     let mut out = ImageBuf::new(rw, rh);
 
     let soft_sx = backdrop.soft.w as f32 / backdrop.sharp.w as f32;
@@ -945,7 +961,7 @@ pub fn render_liquid_panel_scaled(
                 ];
 
                 let idx = (row + x as usize) * 4;
-                let edge_boost = e.max(spec);
+                let edge_boost = (e * 0.85 + spec).clamp(0.0, 1.0);
                 let final_a = aa * (interior_a + (1.0 - interior_a) * edge_boost);
                 out.data[idx] = (col[0] * 255.0).round() as u8;
                 out.data[idx + 1] = (col[1] * 255.0).round() as u8;
@@ -1005,8 +1021,8 @@ pub fn render_liquid_panel_scaled(
     out
 }
 
-/// Composite `fg` (with alpha) onto `dst` at `(dst_x, dst_y)`.
-pub fn blit_over(dst: &mut ImageBuf, fg: &ImageBuf, dst_x: i32, dst_y: i32) {
+/// Composite RGBA `fg` onto RGB `dst` at `(dst_x, dst_y)` (used for Settings preview).
+pub fn blit_over(dst: &mut RgbBuf, fg: &ImageBuf, dst_x: i32, dst_y: i32) {
     for y in 0..fg.h as i32 {
         let ty = dst_y + y;
         if ty < 0 || ty >= dst.h as i32 {
@@ -1022,14 +1038,13 @@ pub fn blit_over(dst: &mut ImageBuf, fg: &ImageBuf, dst_x: i32, dst_y: i32) {
             if a <= 0.001 {
                 continue;
             }
-            let di = ((ty as u32 * dst.w + tx as u32) * 4) as usize;
+            let di = ((ty as u32 * dst.w + tx as u32) * 3) as usize;
             let inv = 1.0 - a;
             dst.data[di] = (fg.data[si] as f32 * a + dst.data[di] as f32 * inv).round() as u8;
             dst.data[di + 1] =
                 (fg.data[si + 1] as f32 * a + dst.data[di + 1] as f32 * inv).round() as u8;
             dst.data[di + 2] =
                 (fg.data[si + 2] as f32 * a + dst.data[di + 2] as f32 * inv).round() as u8;
-            dst.data[di + 3] = 255;
         }
     }
 }
