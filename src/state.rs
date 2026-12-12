@@ -1,6 +1,7 @@
 use crate::apps::{pick_default_pinned, scan_applications, DesktopApp};
 use crate::icons::{apply_kde_icon_theme, make_themed_icon};
 use crate::liquid_glass::{DesktopWidgetConfig, DesktopWidgetKind, DispMapCache, ShellConfig};
+use crate::live_backdrop::LiveBackdropWorker;
 use crate::plasma_import::read_plasma_pinned_apps;
 use crate::plasmoids::{scan_kde_plasmoids, KdePlasmoidInfo};
 use crate::wallpaper::{BackdropPyramid, ImageBuf};
@@ -16,6 +17,8 @@ pub type SharedState = Rc<RefCell<AppState>>;
 pub struct AppState {
     pub config: ShellConfig,
     pub backdrop: BackdropPyramid,
+    pub live_backdrop: Option<BackdropPyramid>,
+    pub live_worker: LiveBackdropWorker,
     pub screen_w: u32,
     pub screen_h: u32,
     pub apps: Vec<DesktopApp>,
@@ -51,12 +54,20 @@ impl AppState {
             screen_h,
             config.custom_wallpaper.as_deref(),
         );
+        let live_worker = LiveBackdropWorker::start(
+            screen_w,
+            screen_h,
+            config.live_backdrop_enabled,
+            backdrop.sharp.clone(),
+        );
         let window_tracker = WindowTracker::start();
         let (_, open_windows) = window_tracker.snapshot();
 
         Rc::new(RefCell::new(Self {
             config,
             backdrop,
+            live_backdrop: None,
+            live_worker,
             screen_w,
             screen_h,
             apps,
@@ -79,6 +90,27 @@ impl AppState {
             self.screen_h,
             self.config.custom_wallpaper.as_deref(),
         );
+        self.live_worker
+            .update_wallpaper_fallback(self.backdrop.sharp.clone());
+    }
+
+    /// Returns the live screen capture backdrop (including open windows!) when enabled and ready,
+    /// otherwise falls back to the wallpaper backdrop.
+    pub fn active_glass_backdrop(&self) -> BackdropPyramid {
+        if self.config.live_backdrop_enabled {
+            if let Some(live) = &self.live_backdrop {
+                return live.clone();
+            }
+        }
+        self.backdrop.clone()
+    }
+
+    pub fn glass_interior_alpha(&self) -> f32 {
+        if self.config.live_backdrop_enabled {
+            self.config.live_passthrough_alpha.clamp(0.40, 1.0)
+        } else {
+            1.0
+        }
     }
 
     pub fn reload_kde_icons(&mut self) -> String {
@@ -163,6 +195,23 @@ impl AppState {
                 self.config.save();
             }
         }
+    }
+
+    /// Reorders pinned apps via drag-and-drop: moves `from_id` to the position of `to_id`.
+    pub fn reorder_pinned(&mut self, from_id: &str, to_id: &str) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let Some(from_idx) = self.config.pinned_apps.iter().position(|p| p == from_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.config.pinned_apps.iter().position(|p| p == to_id) else {
+            return false;
+        };
+        let item = self.config.pinned_apps.remove(from_idx);
+        self.config.pinned_apps.insert(to_idx, item);
+        self.config.save();
+        true
     }
 
     /// Imports pinned apps from KDE PlasmaShell (`plasma-org.kde.plasma.desktop-appletsrc`).

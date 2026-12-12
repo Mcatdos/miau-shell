@@ -403,6 +403,76 @@ pub fn build_settings_window(
             });
             col_c.append(&dark_row);
 
+            // 2b. Live windows behind glass (refract real open windows, not just wallpaper!)
+            let (live_on, live_alpha) = {
+                let st = state_c.borrow();
+                (
+                    st.config.live_backdrop_enabled,
+                    st.config.live_passthrough_alpha,
+                )
+            };
+            col_c.append(&make_switch_row(
+                "Renderizar ventanas detrás (refracción en vivo, no solo wallpaper)",
+                live_on,
+                {
+                    let st = state_c.clone();
+                    let reb = trigger_rebuild.clone();
+                    move |on| {
+                        {
+                            let mut s = st.borrow_mut();
+                            s.config.live_backdrop_enabled = on;
+                            s.config.save();
+                            s.live_worker.set_enabled(on);
+                        }
+                        notify_visual_change(&st);
+                        reb();
+                    }
+                },
+            ));
+            if live_on {
+                let cap_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                cap_row.set_margin_top(2);
+                cap_row.set_margin_bottom(4);
+                let cap_lbl = gtk4::Label::new(Some("Opacidad del cristal sobre ventanas reales"));
+                cap_lbl.set_halign(gtk4::Align::Start);
+                cap_lbl.set_hexpand(true);
+                let cap_val = gtk4::Label::new(Some(&format!("{} %", (live_alpha * 100.0).round() as i32)));
+                cap_val.add_css_class("settings-value");
+                cap_row.append(&cap_lbl);
+                cap_row.append(&cap_val);
+                col_c.append(&cap_row);
+
+                let cap_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.45, 1.0, 0.01);
+                cap_scale.set_draw_value(false);
+                cap_scale.set_value(live_alpha as f64);
+                {
+                    let st = state_c.clone();
+                    let val_l = cap_val.clone();
+                    cap_scale.connect_value_changed(move |sc| {
+                        let v = sc.value() as f32;
+                        val_l.set_text(&format!("{} %", (v * 100.0).round() as i32));
+                        {
+                            let mut s = st.borrow_mut();
+                            s.config.live_passthrough_alpha = v;
+                            s.config.save();
+                        }
+                        notify_visual_change(&st);
+                    });
+                }
+                col_c.append(&cap_scale);
+
+                let refresh_cap_btn = gtk4::Button::with_label("Capturar ventanas detrás ahora");
+                refresh_cap_btn.add_css_class("chip-btn");
+                refresh_cap_btn.set_halign(gtk4::Align::Start);
+                {
+                    let st = state_c.clone();
+                    refresh_cap_btn.connect_clicked(move |_| {
+                        st.borrow().live_worker.trigger_refresh();
+                    });
+                }
+                col_c.append(&refresh_cap_btn);
+            }
+
             // 3. Wallpaper selector row
             let wall_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
             wall_box.set_margin_top(6);

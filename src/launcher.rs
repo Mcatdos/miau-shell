@@ -1,6 +1,6 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::launch_anim::LaunchAnimator;
-use crate::liquid_glass::{render_liquid_panel, DesktopWidgetKind, GlassMaterial, Surface};
+use crate::liquid_glass::{render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, Surface};
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_pins_change, notify_widgets_change, SharedState,
 };
@@ -21,13 +21,13 @@ pub fn build_launcher(
     animator: LaunchAnimator,
     on_open_settings: Rc<dyn Fn()>,
 ) -> gtk4::Window {
+    // Fullscreen transparent Overlay layer so clicking ANYWHERE outside the launcher card
+    // reliably dismisses it on both KWin Wayland and Hyprland!
     let win = gtk4::Window::builder()
         .application(app)
         .title("Aplicaciones — MiauShell")
         .decorated(false)
         .resizable(false)
-        .default_width(LAUNCHER_W)
-        .default_height(LAUNCHER_H)
         .build();
     win.add_css_class("transparent-window");
 
@@ -35,14 +35,51 @@ pub fn build_launcher(
         win.init_layer_shell();
         win.set_namespace(Some("miau-shell-launcher"));
         win.set_layer(Layer::Overlay);
+        win.set_anchor(Edge::Top, true);
         win.set_anchor(Edge::Bottom, true);
-        win.set_margin(Edge::Bottom, LAUNCHER_MARGIN_BOTTOM);
+        win.set_anchor(Edge::Left, true);
+        win.set_anchor(Edge::Right, true);
+        win.set_exclusive_zone(-1);
         win.set_keyboard_mode(KeyboardMode::OnDemand);
     }
 
-    let overlay = gtk4::Overlay::new();
+    // Fullscreen transparent backdrop container that catches outside clicks
+    let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    backdrop_catcher.set_hexpand(true);
+    backdrop_catcher.set_vexpand(true);
 
-    // Liquid Glass background panel
+    let overlay = gtk4::Overlay::new();
+    overlay.set_halign(gtk4::Align::Center);
+    overlay.set_valign(gtk4::Align::End);
+    overlay.set_margin_bottom(LAUNCHER_MARGIN_BOTTOM);
+    overlay.set_size_request(LAUNCHER_W, LAUNCHER_H);
+    overlay.set_vexpand(true);
+
+    // Click anywhere outside the launcher card -> close launcher (and any context menu)
+    {
+        let outside_click = gtk4::GestureClick::new();
+        outside_click.set_button(0);
+        let win_o = win.clone();
+        let menu_o = ctx_menu.clone();
+        let card_o = overlay.clone();
+        outside_click.connect_pressed(move |_, _, x, y| {
+            let inside_card = card_o
+                .compute_bounds(&win_o)
+                .map(|r| {
+                    let xf = x as f32;
+                    let yf = y as f32;
+                    xf >= r.x() && xf <= r.x() + r.width() && yf >= r.y() && yf <= r.y() + r.height()
+                })
+                .unwrap_or(false);
+            if !inside_card {
+                menu_o.hide();
+                win_o.set_visible(false);
+            }
+        });
+        backdrop_catcher.add_controller(outside_click);
+    }
+
+    // Liquid Glass background panel (samples REAL live windows behind the launcher!)
     let glass_bg = gtk4::DrawingArea::new();
     glass_bg.set_content_width(LAUNCHER_W);
     glass_bg.set_content_height(LAUNCHER_H);
@@ -61,8 +98,9 @@ pub fn build_launcher(
         let panel_y = (st.screen_h as f32) - (h as f32) - (LAUNCHER_MARGIN_BOTTOM as f32);
         let lg_type = st.config.type_for(Surface::Launcher).cloned();
         let veil = st.config.veil_rgba(GlassMaterial::Thin);
-        let backdrop = st.backdrop.clone();
-        let rendered = render_liquid_panel(
+        let backdrop = st.active_glass_backdrop();
+        let int_a = st.glass_interior_alpha();
+        let rendered = render_liquid_panel_alpha(
             &backdrop,
             panel_x,
             panel_y,
@@ -71,6 +109,7 @@ pub fn build_launcher(
             26.0,
             lg_type.as_ref(),
             veil,
+            int_a,
             &mut st.disp_cache,
         );
         drop(st);
@@ -131,7 +170,7 @@ pub fn build_launcher(
 
     // Hint label
     let hint = gtk4::Label::new(Some(
-        "Clic para abrir · Clic derecho para menú contextual (fijar en barra / escritorio)",
+        "Clic para abrir · Clic derecho para fijar · Clic fuera o Esc para cerrar",
     ));
     hint.add_css_class("launcher-hint");
     hint.set_halign(gtk4::Align::Start);
@@ -234,14 +273,12 @@ pub fn build_launcher(
                         let st = st_l.borrow();
                         (st.screen_w as f64, st.screen_h as f64)
                     };
-                    let l_left = (sw - LAUNCHER_W as f64) * 0.5;
-                    let l_top = sh - LAUNCHER_H as f64 - LAUNCHER_MARGIN_BOTTOM as f64;
                     let (ox, oy) = tile_l
                         .compute_bounds(&win_hide)
                         .map(|r| {
                             (
-                                l_left + r.x() as f64 + r.width() as f64 * 0.5,
-                                l_top + r.y() as f64 + r.height() as f64 * 0.5,
+                                r.x() as f64 + r.width() as f64 * 0.5,
+                                r.y() as f64 + r.height() as f64 * 0.5,
                             )
                         })
                         .unwrap_or((sw * 0.5, sh * 0.5));
@@ -259,16 +296,10 @@ pub fn build_launcher(
                 let app_r = app_entry.clone();
                 right_click.connect_pressed(move |g, _, x, y| {
                     g.set_state(gtk4::EventSequenceState::Claimed);
-                    let (sw, sh) = {
-                        let st = st_r.borrow();
-                        (st.screen_w as i32, st.screen_h as i32)
-                    };
-                    let l_left = (sw - LAUNCHER_W) / 2;
-                    let l_top = sh - LAUNCHER_H - LAUNCHER_MARGIN_BOTTOM;
                     let (tx, ty) = tile_r
                         .compute_bounds(&win_r)
                         .map(|r| (r.x() as i32 + x as i32, r.y() as i32 + y as i32))
-                        .unwrap_or((LAUNCHER_W / 2, LAUNCHER_H / 2));
+                        .unwrap_or((340, 240));
 
                     let pinned_now = st_r.borrow().is_pinned(&app_r.id);
                     let entries = vec![
@@ -334,7 +365,7 @@ pub fn build_launcher(
                             },
                         },
                     ];
-                    menu_r.show_at(l_left + tx, l_top + ty, false, entries);
+                    menu_r.show_at(tx, ty, false, entries);
                 });
                 tile.add_controller(right_click);
 
@@ -360,17 +391,21 @@ pub fn build_launcher(
         let state_e = state.clone();
         let q_ref = current_query.clone();
         let win_e = win.clone();
+        let anim_e = animator.clone();
         search.connect_activate(move |_| {
             let query = q_ref.borrow().clone();
-            let first = state_e
-                .borrow()
-                .apps
-                .iter()
-                .find(|a| a.matches_query(&query))
-                .cloned();
+            let (first, sw, sh) = {
+                let st = state_e.borrow();
+                let a = st
+                    .apps
+                    .iter()
+                    .find(|a| a.matches_query(&query))
+                    .cloned();
+                (a, st.screen_w as f64, st.screen_h as f64)
+            };
             if let Some(a) = first {
-                a.launch();
                 win_e.set_visible(false);
+                anim_e.launch_app(a, sw * 0.5, sh * 0.5, 48.0);
             }
         });
     }
@@ -391,20 +426,31 @@ pub fn build_launcher(
     }
     win.add_controller(key_ctrl);
 
-    // Focus search whenever launcher is shown
+    // Pause live screen capture while Launcher is open so it never captures itself!
     {
         let search_f = search.clone();
         let glass_f = glass_bg.clone();
+        let st_s = state.clone();
         win.connect_show(move |_| {
+            st_s.borrow().live_worker.set_paused(true);
             search_f.set_text("");
             search_f.grab_focus();
             glass_f.queue_draw();
         });
     }
+    {
+        let st_h = state.clone();
+        win.connect_hide(move |_| {
+            let st = st_h.borrow();
+            st.live_worker.set_paused(false);
+            st.live_worker.trigger_refresh();
+        });
+    }
 
     overlay.set_child(Some(&glass_bg));
     overlay.add_overlay(&vbox);
-    win.set_child(Some(&overlay));
+    backdrop_catcher.append(&overlay);
+    win.set_child(Some(&backdrop_catcher));
 
     // React to theme/glass changes & pin changes
     {

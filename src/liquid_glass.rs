@@ -317,6 +317,10 @@ impl Default for AnimationConfig {
     }
 }
 
+fn default_live_passthrough() -> f32 {
+    0.86
+}
+
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShellConfig {
@@ -343,6 +347,10 @@ pub struct ShellConfig {
     pub desktop_widgets: Vec<DesktopWidgetConfig>,
     #[serde(default)]
     pub animation: AnimationConfig,
+    #[serde(default = "default_true")]
+    pub live_backdrop_enabled: bool,
+    #[serde(default = "default_live_passthrough")]
+    pub live_passthrough_alpha: f32,
 }
 
 impl Default for ShellConfig {
@@ -367,6 +375,8 @@ impl Default for ShellConfig {
             desktop_enabled: true,
             desktop_widgets: default_desktop_widgets(),
             animation: AnimationConfig::default(),
+            live_backdrop_enabled: true,
+            live_passthrough_alpha: default_live_passthrough(),
         }
     }
 }
@@ -711,8 +721,30 @@ pub fn render_liquid_panel(
     veil_rgba: [f32; 4],
     cache: &mut DispMapCache,
 ) -> ImageBuf {
+    render_liquid_panel_alpha(
+        backdrop, panel_x, panel_y, w, h, radius, lg_type, veil_rgba, 1.0, cache,
+    )
+}
+
+/// Same as `render_liquid_panel`, with configurable `interior_alpha` (`0.4..=1.0`) so floating
+/// glass panels can combine optical live-backdrop refraction with live compositor pass-through
+/// of moving windows underneath while keeping the bevel rim crisp and glossy.
+#[allow(clippy::too_many_arguments)]
+pub fn render_liquid_panel_alpha(
+    backdrop: &BackdropPyramid,
+    panel_x: f32,
+    panel_y: f32,
+    w: u32,
+    h: u32,
+    radius: f32,
+    lg_type: Option<&LgType>,
+    veil_rgba: [f32; 4],
+    interior_alpha: f32,
+    cache: &mut DispMapCache,
+) -> ImageBuf {
     let w = w.max(2);
     let h = h.max(2);
+    let interior_a = interior_alpha.clamp(0.35, 1.0);
     let mut out = ImageBuf::new(w, h);
 
     let soft_sx = backdrop.soft.w as f32 / backdrop.sharp.w as f32;
@@ -807,10 +839,12 @@ pub fn render_liquid_panel(
                 ];
 
                 let idx = (row + x as usize) * 4;
+                let edge_boost = e.max(spec);
+                let final_a = aa * (interior_a + (1.0 - interior_a) * edge_boost);
                 out.data[idx] = (col[0] * 255.0).round() as u8;
                 out.data[idx + 1] = (col[1] * 255.0).round() as u8;
                 out.data[idx + 2] = (col[2] * 255.0).round() as u8;
-                out.data[idx + 3] = (aa * 255.0).round() as u8;
+                out.data[idx + 3] = (final_a * 255.0).round() as u8;
             }
         }
     } else {
@@ -854,10 +888,11 @@ pub fn render_liquid_panel(
                 }
 
                 let idx = (row + x as usize) * 4;
+                let final_a = aa * interior_a;
                 out.data[idx] = (col[0] * 255.0).round() as u8;
                 out.data[idx + 1] = (col[1] * 255.0).round() as u8;
                 out.data[idx + 2] = (col[2] * 255.0).round() as u8;
-                out.data[idx + 3] = (aa * 255.0).round() as u8;
+                out.data[idx + 3] = (final_a * 255.0).round() as u8;
             }
         }
     }

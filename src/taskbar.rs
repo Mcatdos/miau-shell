@@ -1,13 +1,14 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::icons::make_first_available_icon;
 use crate::launch_anim::LaunchAnimator;
-use crate::liquid_glass::{render_liquid_panel, DesktopWidgetKind, GlassMaterial, Surface};
+use crate::liquid_glass::{render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, Surface};
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_pins_change,
     notify_widgets_change, SharedState,
 };
 use crate::windows::OpenWindow;
 use chrono::Local;
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -71,8 +72,11 @@ pub fn build_taskbar(
         };
         let lg_type = st.config.type_for(Surface::Taskbar).cloned();
         let veil = st.config.veil_rgba(GlassMaterial::Thin);
-        let backdrop = st.backdrop.clone();
-        let rendered = render_liquid_panel(
+        let backdrop = st.active_glass_backdrop();
+        let int_a = st.glass_interior_alpha();
+        st.live_worker
+            .update_dock_band((h + st.config.dock_margin_bottom.max(0) as u32 + 8).max(40));
+        let rendered = render_liquid_panel_alpha(
             &backdrop,
             panel_x,
             panel_y,
@@ -81,6 +85,7 @@ pub fn build_taskbar(
             radius,
             lg_type.as_ref(),
             veil,
+            int_a,
             &mut st.disp_cache,
         );
         drop(st);
@@ -644,6 +649,59 @@ pub fn build_taskbar(
                         menu_r.show_at(sx, sy, true, entries);
                     });
                     btn.add_controller(rc);
+                }
+
+                // Drag-and-drop reordering of pinned icons on the taskbar!
+                {
+                    let drag_src = gtk4::DragSource::new();
+                    drag_src.set_actions(gdk::DragAction::MOVE);
+                    let drag_id = desktop_app.id.clone();
+                    drag_src.connect_prepare(move |_, _, _| {
+                        Some(gdk::ContentProvider::for_value(&drag_id.to_value()))
+                    });
+                    let drag_icon = desktop_app.icon.clone();
+                    drag_src.connect_drag_begin(move |src, _| {
+                        if let Some(display) = gdk::Display::default() {
+                            let theme = gtk4::IconTheme::for_display(&display);
+                            let paintable = theme.lookup_icon(
+                                &drag_icon,
+                                &[],
+                                36,
+                                1,
+                                gtk4::TextDirection::Ltr,
+                                gtk4::IconLookupFlags::empty(),
+                            );
+                            src.set_icon(Some(&paintable), 18, 18);
+                        }
+                    });
+                    btn.add_controller(drag_src);
+
+                    let drop_target =
+                        gtk4::DropTarget::new(glib::Type::STRING, gdk::DragAction::MOVE);
+                    let btn_enter = btn.clone();
+                    drop_target.connect_enter(move |_, _, _| {
+                        btn_enter.add_css_class("dock-drop-target");
+                        gdk::DragAction::MOVE
+                    });
+                    let btn_leave = btn.clone();
+                    drop_target.connect_leave(move |_| {
+                        btn_leave.remove_css_class("dock-drop-target");
+                    });
+                    let st_drop = state_p.clone();
+                    let target_id = desktop_app.id.clone();
+                    let btn_drop = btn.clone();
+                    drop_target.connect_drop(move |_, value, _, _| {
+                        btn_drop.remove_css_class("dock-drop-target");
+                        if let Ok(from_id) = value.get::<String>() {
+                            let moved = st_drop.borrow_mut().reorder_pinned(&from_id, &target_id);
+                            if moved {
+                                notify_pins_change(&st_drop);
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    btn.add_controller(drop_target);
                 }
 
                 strip_c.append(&btn);

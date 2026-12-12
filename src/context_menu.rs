@@ -1,5 +1,5 @@
 use crate::icons::make_themed_icon;
-use crate::liquid_glass::{render_liquid_panel, GlassMaterial, Surface};
+use crate::liquid_glass::{render_liquid_panel_alpha, GlassMaterial, Surface};
 use crate::state::{image_buf_to_texture, SharedState};
 use gtk4::gdk;
 use gtk4::glib;
@@ -74,8 +74,9 @@ impl GlassContextMenu {
                 let mut st = st_d.borrow_mut();
                 let lg_type = st.config.type_for(Surface::Menus).cloned();
                 let veil = st.config.veil_rgba(GlassMaterial::Thin);
-                let backdrop = st.backdrop.clone();
-                let rendered = render_liquid_panel(
+                let backdrop = st.active_glass_backdrop();
+                let int_a = st.glass_interior_alpha();
+                let rendered = render_liquid_panel_alpha(
                     &backdrop,
                     mx as f32,
                     my as f32,
@@ -84,6 +85,7 @@ impl GlassContextMenu {
                     18.0,
                     lg_type.as_ref(),
                     veil,
+                    int_a,
                     &mut st.disp_cache,
                 );
                 drop(st);
@@ -134,6 +136,16 @@ impl GlassContextMenu {
                 if !w.is_active() && !jo.get() && w.is_visible() {
                     w.set_visible(false);
                 }
+            });
+        }
+        {
+            let st_s = state.clone();
+            win.connect_show(move |_| {
+                st_s.borrow().live_worker.set_paused(true);
+            });
+            let st_h = state.clone();
+            win.connect_hide(move |_| {
+                st_h.borrow().live_worker.set_paused(false);
             });
         }
 

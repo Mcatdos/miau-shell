@@ -5,6 +5,7 @@ mod icons;
 mod launch_anim;
 mod launcher;
 mod liquid_glass;
+mod live_backdrop;
 mod plasma_import;
 mod plasmoids;
 mod settings;
@@ -59,6 +60,11 @@ window.transparent-window {
 
 .task-minimized {
     opacity: 0.65;
+}
+
+.dock-drop-target {
+    background: rgba(56, 189, 248, 0.30);
+    box-shadow: inset 3px 0 0 #38BDF8, 0 0 0 1px rgba(56, 189, 248, 0.65);
 }
 
 .task-title {
@@ -454,15 +460,29 @@ fn main() {
         );
         taskbar_win.present();
 
-        // Sync open windows from KWin Wayland / Hyprland background thread into GTK UI
+        // Sync open windows & live window backdrop captures into GTK UI
         let last_win_ver = Rc::new(Cell::new(0u64));
+        let last_live_ver = Rc::new(Cell::new(0u64));
         let st_poll = shared.clone();
         glib::timeout_add_local(Duration::from_millis(120), move || {
             let (ver, list) = st_poll.borrow().window_tracker.snapshot();
             if ver != last_win_ver.get() {
                 last_win_ver.set(ver);
-                st_poll.borrow_mut().open_windows = list;
+                {
+                    let mut st = st_poll.borrow_mut();
+                    st.open_windows = list;
+                    st.live_worker.trigger_refresh();
+                }
                 state::notify_windows_change(&st_poll);
+            }
+
+            let (lver, live_opt) = st_poll.borrow().live_worker.snapshot();
+            if lver != last_live_ver.get() {
+                last_live_ver.set(lver);
+                if let Some(pyr) = live_opt {
+                    st_poll.borrow_mut().live_backdrop = Some(pyr);
+                    state::notify_visual_change(&st_poll);
+                }
             }
             glib::ControlFlow::Continue
         });
