@@ -433,21 +433,22 @@ pub fn build_taskbar(
                 btn.set_child(Some(&make_tray_icon_widget(&item, tray_sz)));
 
                 // Left-click: Activate (or open menu if ItemIsMenu)
+                // IMPORTANT: use callback param `b` (NEVER clone `btn` into its own signal -> ref-cycle leak!)
                 {
                     let tm_l = tm.clone();
                     let item_l = item.clone();
                     let st_l = st_t.clone();
                     let win_l = win_t.clone();
-                    let btn_l = btn.clone();
                     let menu_l = menu_t.clone();
-                    btn.connect_clicked(move |_| {
+                    btn.connect_clicked(move |b| {
                         menu_l.hide();
-                        let (sx, sy) = compute_dock_anchor(&st_l, &win_l, &btn_l);
+                        let (sx, sy) = compute_dock_anchor(&st_l, &win_l, b);
                         tm_l.activate(&item_l, sx, sy, &menu_l);
                     });
                 }
 
                 // Right-click: Live DBusMenu rendered in Liquid Glass!
+                // Use weak ref to `btn` so removing `btn` frees 100% of its memory immediately!
                 {
                     let rc = gtk4::GestureClick::new();
                     rc.set_button(3);
@@ -455,12 +456,14 @@ pub fn build_taskbar(
                     let item_r = item.clone();
                     let st_r = st_t.clone();
                     let win_r = win_t.clone();
-                    let btn_r = btn.clone();
+                    let btn_w = btn.downgrade();
                     let menu_r = menu_t.clone();
                     rc.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
-                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &btn_r);
-                        tm_r.open_context_menu(&item_r, sx, sy, &menu_r);
+                        if let Some(b) = btn_w.upgrade() {
+                            let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &b);
+                            tm_r.open_context_menu(&item_r, sx, sy, &menu_r);
+                        }
                     });
                     btn.add_controller(rc);
                 }
@@ -474,11 +477,12 @@ pub fn build_taskbar(
         let rt = rebuild_tray.clone();
         tray_mgr.connect_changed(move || rt());
     }
-    // Lightweight periodic refresh for apps that update icons/tooltips dynamically
+    // Lightweight periodic fallback refresh (event-driven D-Bus signals handle register/unregister;
+    // TrayManager diffs fingerprints so unchanged icons cause ZERO widget rebuilds!)
     {
         let tm_p = tray_mgr.clone();
         let w_weak = win.downgrade();
-        glib::timeout_add_seconds_local(4, move || {
+        glib::timeout_add_seconds_local(12, move || {
             if w_weak.upgrade().is_none() {
                 return glib::ControlFlow::Break;
             }
@@ -701,7 +705,7 @@ pub fn build_taskbar(
 
         let tp = trigger_poll.clone();
         let w_weak1 = win.downgrade();
-        glib::timeout_add_local(Duration::from_millis(3500), move || {
+        glib::timeout_add_local(Duration::from_millis(5000), move || {
             if w_weak1.upgrade().is_none() {
                 return glib::ControlFlow::Break;
             }
@@ -711,6 +715,7 @@ pub fn build_taskbar(
 
         let w_weak2 = win.downgrade();
         let busy_r = busy.clone();
+        let last_sum: Rc<RefCell<Option<TrayStatusSummary>>> = Rc::new(RefCell::new(None));
         let ni_r = net_icon.clone();
         let nb_r = net_btn.clone();
         let vi_r = vol_icon.clone();
@@ -720,7 +725,7 @@ pub fn build_taskbar(
         let bi_r = bat_icon.clone();
         let bl_r = bat_lbl.clone();
         let bb_r = bat_btn.clone();
-        glib::timeout_add_local(Duration::from_millis(220), move || {
+        glib::timeout_add_local(Duration::from_millis(350), move || {
             if w_weak2.upgrade().is_none() {
                 return glib::ControlFlow::Break;
             }
@@ -730,6 +735,10 @@ pub fn build_taskbar(
             }
             if let Some(s) = latest {
                 busy_r.set(false);
+                if last_sum.borrow().as_ref() == Some(&s) {
+                    return glib::ControlFlow::Continue;
+                }
+                *last_sum.borrow_mut() = Some(s.clone());
                 ni_r.set_icon_name(Some(&s.net_icon));
                 nb_r.set_tooltip_text(Some(&s.net_tooltip));
 
@@ -1123,6 +1132,7 @@ pub fn build_taskbar(
     };
 
     // Rebuild pinned apps + open windows with PlasmaShell-style Liquid Glass context menus!
+    let last_tasks_fp = Rc::new(Cell::new(0u64));
     let rebuild_tasks: Rc<dyn Fn()> = {
         let state_p = state.clone();
         let strip_c = tasks_strip.clone();
@@ -1130,12 +1140,8 @@ pub fn build_taskbar(
         let menu_c = ctx_menu.clone();
         let anim_c = animator.clone();
         let pbtns_c = pinned_buttons.clone();
+        let fp_c = last_tasks_fp.clone();
         Rc::new(move || {
-            while let Some(child) = strip_c.first_child() {
-                strip_c.remove(&child);
-            }
-            pbtns_c.borrow_mut().clear();
-
             let (pinned_ids, open_windows, icon_sz, show_titles) = {
                 let st = state_p.borrow();
                 (
@@ -1145,6 +1151,39 @@ pub fn build_taskbar(
                     st.config.show_window_titles,
                 )
             };
+
+            // Compute visual fingerprint: skip tearing down & recreating 15-25 buttons when
+            // nothing visually changed (e.g. a browser tab title changed in icon-only mode)!
+            let mut fp = 0xcbf29ce484222325u64;
+            let mut mix = |bytes: &[u8]| {
+                for &b in bytes {
+                    fp ^= b as u64;
+                    fp = fp.wrapping_mul(0x100000001b3);
+                }
+                fp ^= 0xfe;
+            };
+            mix(&icon_sz.to_le_bytes());
+            mix(&[show_titles as u8]);
+            for id in &pinned_ids {
+                mix(id.as_bytes());
+            }
+            for w in &open_windows {
+                mix(w.id.as_bytes());
+                mix(w.app_id.as_bytes());
+                mix(&[w.active as u8, w.minimized as u8, w.urgent as u8]);
+                if show_titles {
+                    mix(w.title.as_bytes());
+                }
+            }
+            if fp == fp_c.get() && strip_c.first_child().is_some() {
+                return;
+            }
+            fp_c.set(fp);
+
+            while let Some(child) = strip_c.first_child() {
+                strip_c.remove(&child);
+            }
+            pbtns_c.borrow_mut().clear();
 
             let mut matched_win_ids: HashSet<String> = HashSet::new();
 
@@ -1194,13 +1233,12 @@ pub fn build_taskbar(
                     let menu_h = menu_c.clone();
                     let anim_l = anim_c.clone();
                     let win_l = win_c.clone();
-                    let btn_l = btn.clone();
-                    btn.connect_clicked(move |_| {
+                    btn.connect_clicked(move |b| {
                         menu_h.hide();
                         if let Some(wid) = &win_id {
                             st_l.borrow().window_tracker.toggle_or_activate(wid);
                         } else {
-                            let (ox, oy) = compute_dock_icon_center(&st_l, &win_l, &btn_l);
+                            let (ox, oy) = compute_dock_icon_center(&st_l, &win_l, b);
                             anim_l.launch_app(app_l.clone(), ox, oy, icon_sz as f64);
                         }
                     });
@@ -1215,13 +1253,13 @@ pub fn build_taskbar(
                     let first_wid = matching.first().map(|w| w.id.clone());
                     let anim_m = anim_c.clone();
                     let win_m = win_c.clone();
-                    let btn_m = btn.clone();
+                    let btn_w = btn.downgrade();
                     mid.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
                         if let Some(wid) = &first_wid {
                             st_m.borrow().window_tracker.close(wid);
-                        } else {
-                            let (ox, oy) = compute_dock_icon_center(&st_m, &win_m, &btn_m);
+                        } else if let Some(b) = btn_w.upgrade() {
+                            let (ox, oy) = compute_dock_icon_center(&st_m, &win_m, &b);
                             anim_m.launch_app(app_m.clone(), ox, oy, icon_sz as f64);
                         }
                     });
@@ -1235,13 +1273,16 @@ pub fn build_taskbar(
                     let st_r = state_p.clone();
                     let menu_r = menu_c.clone();
                     let win_r = win_c.clone();
-                    let btn_r = btn.clone();
+                    let btn_w = btn.downgrade();
                     let app_r = desktop_app.clone();
                     let matching_r = matching.clone();
                     let total_pins = pinned_ids.len();
                     rc.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
-                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &btn_r);
+                        let Some(b) = btn_w.upgrade() else {
+                            return;
+                        };
+                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &b);
                         let mut entries = Vec::new();
                         let sub = if matching_r.is_empty() {
                             Some("Fijada en la barra".to_string())
@@ -1467,13 +1508,16 @@ pub fn build_taskbar(
                     let st_r = state_p.clone();
                     let menu_r = menu_c.clone();
                     let win_r = win_c.clone();
-                    let btn_r = btn.clone();
+                    let btn_w = btn.downgrade();
                     let w_r = w.clone();
                     let icon_r = icon_name.clone();
                     let matched_r = matched_app.clone();
                     rc.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
-                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &btn_r);
+                        let Some(b) = btn_w.upgrade() else {
+                            return;
+                        };
+                        let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &b);
                         let mut entries = Vec::new();
 
                         let header_title = matched_r

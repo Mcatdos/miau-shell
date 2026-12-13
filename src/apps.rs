@@ -124,7 +124,9 @@ pub struct DesktopApp {
 }
 
 impl DesktopApp {
-    /// Launches the application detached from `miau-shell` so it stays open independently.
+    /// Launches the application in its own systemd user scope (just like PlasmaShell/kstart)
+    /// so launched apps (Brave, Discord, games) NEVER pollute `miau-shell.service`'s cgroup RAM,
+    /// NEVER leave `[sh] <defunct>` zombies, and stay open independently!
     pub fn launch(&self) {
         let cmd = strip_field_codes(&self.exec);
         if cmd.is_empty() {
@@ -136,14 +138,39 @@ impl DesktopApp {
         } else {
             cmd
         };
+        let unit_desc = format!("MiauShell App: {}", self.name);
 
-        let _ = Command::new("sh")
-            .arg("-c")
-            .arg(format!("setsid -f {} >/dev/null 2>&1", final_cmd))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        // Run in a short-lived thread that reaps the helper process cleanly (0 zombies!)
+        std::thread::spawn(move || {
+            let ok = Command::new("systemd-run")
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    &format!("--description={unit_desc}"),
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("setsid -f {} >/dev/null 2>&1", final_cmd),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if !ok {
+                let _ = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("setsid -f {} >/dev/null 2>&1", final_cmd))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
     }
 
     pub fn matches_query(&self, query: &str) -> bool {

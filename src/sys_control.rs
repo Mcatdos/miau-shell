@@ -960,7 +960,7 @@ pub fn mpris_action(bus_name: &str, method: &str) {
 //  LIGHTWEIGHT TASKBAR STATUS SUMMARY (polled gently in background thread)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayStatusSummary {
     pub vol_pct: u32,
     pub vol_muted: bool,

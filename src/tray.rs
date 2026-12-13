@@ -25,6 +25,7 @@ pub struct TrayItem {
     pub icon_texture: Option<gdk::MemoryTexture>,
     pub menu_path: String,
     pub item_is_menu: bool,
+    pub fingerprint: u64,
 }
 
 #[derive(Clone)]
@@ -104,11 +105,25 @@ impl TrayManager {
             }
         }
 
+        // Skip UI rebuild completely when tray items & icons did not change!
+        let changed = {
+            let cur = self.items.borrow();
+            cur.len() != parsed.len()
+                || cur
+                    .iter()
+                    .zip(parsed.iter())
+                    .any(|(a, b)| a.fingerprint != b.fingerprint)
+        };
+        if !changed {
+            return;
+        }
+
         *self.items.borrow_mut() = parsed;
         let cbs = self.on_update.borrow().clone();
         for cb in cbs {
             cb();
         }
+        crate::state::trim_heap();
     }
 
     /// Left-click action: Activate(x, y) or show its DBusMenu if ItemIsMenu == true.
@@ -355,9 +370,28 @@ fn fetch_tray_item(conn: &gio::DBusConnection, raw: &str) -> Option<TrayItem> {
         .unwrap_or_else(|| title.clone());
 
     // Decode IconPixmap a(iiay) -> best ARGB32 big-endian texture (essential for MiauMouse & Qt apps!)
-    let icon_texture = props
+    let (icon_texture, pixmap_hash) = props
         .lookup_value("IconPixmap", None)
-        .and_then(|v| decode_sni_pixmap(&v));
+        .and_then(|v| decode_sni_pixmap(&v))
+        .map(|(t, h)| (Some(t), h))
+        .unwrap_or((None, 0));
+
+    let mut fp = 0xcbf29ce484222325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            fp ^= b as u64;
+            fp = fp.wrapping_mul(0x100000001b3);
+        }
+        fp ^= 0xff;
+    };
+    mix(raw.as_bytes());
+    mix(title.as_bytes());
+    mix(tooltip.as_bytes());
+    mix(icon_name.as_bytes());
+    mix(icon_theme_path.as_bytes());
+    mix(menu_path.as_bytes());
+    mix(&[item_is_menu as u8]);
+    mix(&pixmap_hash.to_le_bytes());
 
     Some(TrayItem {
         raw_id: raw.to_string(),
@@ -370,12 +404,13 @@ fn fetch_tray_item(conn: &gio::DBusConnection, raw: &str) -> Option<TrayItem> {
         icon_texture,
         menu_path,
         item_is_menu,
+        fingerprint: fp,
     })
 }
 
 /// Converts SNI `a(iiay)` (network byte order ARGB32) into a crisp `gdk::MemoryTexture` (RGBA8),
-/// choosing the pixmap size closest to 24px.
-fn decode_sni_pixmap(val: &glib::Variant) -> Option<gdk::MemoryTexture> {
+/// choosing the pixmap size closest to 24px, along with a stable content hash.
+fn decode_sni_pixmap(val: &glib::Variant) -> Option<(gdk::MemoryTexture, u64)> {
     let n = val.n_children();
     if n == 0 {
         return None;
@@ -408,6 +443,7 @@ fn decode_sni_pixmap(val: &glib::Variant) -> Option<gdk::MemoryTexture> {
     }
 
     let (w, h, argb) = best?;
+    let mut hash = 0xcbf29ce484222325u64 ^ ((w as u64) << 32) ^ (h as u64);
     let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
     for px in 0..((w as usize) * (h as usize)) {
         let i = px * 4;
@@ -419,14 +455,21 @@ fn decode_sni_pixmap(val: &glib::Variant) -> Option<gdk::MemoryTexture> {
         rgba[i + 1] = g;
         rgba[i + 2] = b;
         rgba[i + 3] = a;
+        if (px & 3) == 0 {
+            hash ^= u32::from_le_bytes([r, g, b, a]) as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
     }
     let bytes = glib::Bytes::from_owned(rgba);
-    Some(gdk::MemoryTexture::new(
-        w,
-        h,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        (w as usize) * 4,
+    Some((
+        gdk::MemoryTexture::new(
+            w,
+            h,
+            gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            (w as usize) * 4,
+        ),
+        hash,
     ))
 }
 

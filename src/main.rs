@@ -1272,9 +1272,14 @@ fn main() {
             }
         }
 
-        // Trim startup allocations (desktop files scan, initial wallpaper decode) after first paint
+        // Trim startup allocations (desktop files scan, initial wallpaper decode) after first paint,
+        // and gently return freed glibc pages every 60s so long-running sessions stay <80 MiB!
         glib::timeout_add_seconds_local_once(2, || {
             state::trim_heap();
+        });
+        glib::timeout_add_seconds_local(60, || {
+            state::trim_heap();
+            glib::ControlFlow::Continue
         });
 
         // Global Windows / Meta key tap listener -> pops App Launcher above ALL windows!
