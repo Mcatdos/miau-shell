@@ -1,7 +1,8 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{
-    render_liquid_panel, DesktopWidgetConfig, DesktopWidgetKind, GlassMaterial, Surface,
+    render_liquid_panel, render_liquid_panel_scaled, DesktopWidgetConfig, DesktopWidgetKind,
+    GlassMaterial, Surface,
 };
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_visual_change,
@@ -11,10 +12,51 @@ use chrono::Local;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+struct DesktopWidgetItem {
+    id: String,
+    w: f64,
+    h: f64,
+    is_note: bool,
+    overlay: gtk4::Overlay,
+    glass: gtk4::DrawingArea,
+    pos: Rc<RefCell<(f64, f64)>>,
+    dragging_flag: Rc<Cell<bool>>,
+}
+
+struct BubbleDragState {
+    item_idx: usize,
+    widget_id: String,
+    w: f64,
+    h: f64,
+    overlay: gtk4::Overlay,
+    glass: gtk4::DrawingArea,
+    pos: Rc<RefCell<(f64, f64)>>,
+    dragging_flag: Rc<Cell<bool>>,
+    start_x: f64,
+    start_y: f64,
+    cur_x: f64,
+    cur_y: f64,
+    target_x: f64,
+    target_y: f64,
+    vel_x: f64,
+    vel_y: f64,
+    sx: f64,
+    sy: f64,
+    rot: f64,
+    vsx: f64,
+    vsy: f64,
+    vrot: f64,
+    holding: bool,
+    engaged: bool,
+    anim_running: bool,
+    last_glass_draw: Instant,
+}
 
 /// Fullscreen Wayland Background desktop surface: renders the wallpaper + draggable
 /// Liquid Glass widgets, KDE Plasmoids, and app shortcuts + Liquid Glass right-click menu.
@@ -204,26 +246,290 @@ pub fn build_desktop(
         wall_area.add_controller(right_click);
     }
 
-    // Rebuild all desktop widgets on canvas
-    let widget_draw_areas: Rc<RefCell<Vec<gtk4::DrawingArea>>> = Rc::new(RefCell::new(Vec::new()));
+    // Rebuild all desktop widgets on canvas + registry for stationary 60 FPS bubble drag physics!
+    let widget_items: Rc<RefCell<Vec<DesktopWidgetItem>>> = Rc::new(RefCell::new(Vec::new()));
+    let bubble_css = gtk4::CssProvider::new();
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &bubble_css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+        );
+    }
+
+    let bubble_state: Rc<RefCell<Option<BubbleDragState>>> = Rc::new(RefCell::new(None));
+
+    // Stationary GestureDrag on `canvas` (NEVER moves -> 1:1 smooth tracking, ZERO jitter!)
+    // Drives real spring-damper squash/stretch/tilt soap-bubble physics at 60 FPS on GPU!
+    {
+        let drag = gtk4::GestureDrag::new();
+        drag.set_button(1);
+        drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
+
+        // Begin: hit-test widgets top-to-bottom without blocking buttons/close/notes until dragged >= 6px
+        {
+            let items_b = widget_items.clone();
+            let bs_b = bubble_state.clone();
+            let css_b = bubble_css.clone();
+            let menu_b = ctx_menu.clone();
+            drag.connect_drag_begin(move |g, x, y| {
+                menu_b.hide();
+                // Finish any previous settling bubble cleanly before picking a new one
+                if let Some(prev) = bs_b.borrow_mut().take() {
+                    prev.overlay.remove_css_class("desktop-widget-bubble");
+                    prev.dragging_flag.set(false);
+                    prev.glass.queue_draw();
+                    css_b.load_from_string("");
+                }
+
+                let items = items_b.borrow();
+                let mut picked = None;
+                for (i, it) in items.iter().enumerate().rev() {
+                    let (px, py) = *it.pos.borrow();
+                    if x >= px && x <= px + it.w && y >= py && y <= py + it.h {
+                        // Don't hijack clicks on the top-right close button `×`
+                        if x >= px + it.w - 34.0 && y <= py + 34.0 {
+                            g.set_state(gtk4::EventSequenceState::Denied);
+                            return;
+                        }
+                        // For Note widgets, let clicks in the text body edit text; drag from top bar (42px)
+                        if it.is_note && y > py + 42.0 {
+                            g.set_state(gtk4::EventSequenceState::Denied);
+                            return;
+                        }
+                        picked = Some((i, px, py, it));
+                        break;
+                    }
+                }
+
+                if let Some((idx, px, py, it)) = picked {
+                    *bs_b.borrow_mut() = Some(BubbleDragState {
+                        item_idx: idx,
+                        widget_id: it.id.clone(),
+                        w: it.w,
+                        h: it.h,
+                        overlay: it.overlay.clone(),
+                        glass: it.glass.clone(),
+                        pos: it.pos.clone(),
+                        dragging_flag: it.dragging_flag.clone(),
+                        start_x: px,
+                        start_y: py,
+                        cur_x: px,
+                        cur_y: py,
+                        target_x: px,
+                        target_y: py,
+                        vel_x: 0.0,
+                        vel_y: 0.0,
+                        sx: 1.0,
+                        sy: 1.0,
+                        rot: 0.0,
+                        vsx: 0.0,
+                        vsy: 0.0,
+                        vrot: 0.0,
+                        holding: true,
+                        engaged: false,
+                        anim_running: false,
+                        last_glass_draw: Instant::now(),
+                    });
+                } else {
+                    g.set_state(gtk4::EventSequenceState::Denied);
+                }
+            });
+        }
+
+        // Update: engage after 6px drag threshold -> claim gesture, lift bubble, launch 60 FPS spring loop!
+        {
+            let bs_u = bubble_state.clone();
+            let canvas_u = canvas.clone();
+            let st_u = state.clone();
+            let css_u = bubble_css.clone();
+            drag.connect_drag_update(move |g, ox, oy| {
+                let mut guard = bs_u.borrow_mut();
+                let Some(bs) = guard.as_mut() else {
+                    return;
+                };
+                if !bs.engaged {
+                    if ox.hypot(oy) < 6.0 {
+                        return;
+                    }
+                    bs.engaged = true;
+                    g.set_state(gtk4::EventSequenceState::Claimed);
+                    bs.dragging_flag.set(true);
+                    bs.overlay.add_css_class("desktop-widget-bubble");
+                    // Initial bubble-lift pop impulse!
+                    bs.vsx = 0.032;
+                    bs.vsy = 0.032;
+                }
+
+                let (sw, sh, dock_res) = {
+                    let st = st_u.borrow();
+                    (
+                        st.screen_w as f64,
+                        st.screen_h as f64,
+                        st.dock_reserved_bottom as f64,
+                    )
+                };
+                let max_x = (sw - bs.w - 8.0).max(8.0);
+                let max_y = (sh - dock_res.min(84.0) - bs.h - 6.0).max(8.0);
+                bs.target_x = (bs.start_x + ox).clamp(8.0, max_x);
+                bs.target_y = (bs.start_y + oy).clamp(8.0, max_y);
+
+                if !bs.anim_running {
+                    bs.anim_running = true;
+                    let bs_loop = bs_u.clone();
+                    let canvas_loop = canvas_u.clone();
+                    let st_loop = st_u.clone();
+                    let css_loop = css_u.clone();
+                    glib::timeout_add_local(Duration::from_millis(16), move || {
+                        let mut finished_info: Option<(String, f64, f64)> = None;
+                        {
+                            let mut guard = bs_loop.borrow_mut();
+                            let Some(bs) = guard.as_mut() else {
+                                css_loop.load_from_string("");
+                                return glib::ControlFlow::Break;
+                            };
+
+                            // Smooth bubble follow + velocity calculation
+                            let follow = if bs.holding { 0.40 } else { 0.24 };
+                            let next_x = bs.cur_x + (bs.target_x - bs.cur_x) * follow;
+                            let next_y = bs.cur_y + (bs.target_y - bs.cur_y) * follow;
+                            let dx = next_x - bs.cur_x;
+                            let dy = next_y - bs.cur_y;
+                            bs.vel_x = bs.vel_x * 0.45 + dx * 0.55;
+                            bs.vel_y = bs.vel_y * 0.45 + dy * 0.55;
+                            bs.cur_x = next_x;
+                            bs.cur_y = next_y;
+
+                            // Volume-preserving soap-bubble squash & stretch + gentle directional tilt!
+                            let (goal_sx, goal_sy, goal_rot) = if bs.holding {
+                                let vx = bs.vel_x.abs();
+                                let vy = bs.vel_y.abs();
+                                let stretch_x = (vx * 0.0058 - vy * 0.0036).clamp(-0.10, 0.14);
+                                let stretch_y = (vy * 0.0058 - vx * 0.0036).clamp(-0.10, 0.14);
+                                let tilt = (bs.vel_x * 0.26).clamp(-6.5, 6.5);
+                                (1.045 + stretch_x, 1.045 + stretch_y, tilt)
+                            } else {
+                                (1.0, 1.0, 0.0)
+                            };
+
+                            // Under-damped spring-damper for organic jelly bubble wobble!
+                            let stiffness = if bs.holding { 0.28 } else { 0.23 };
+                            let damping = if bs.holding { 0.68 } else { 0.72 };
+                            bs.vsx = (bs.vsx + (goal_sx - bs.sx) * stiffness) * damping;
+                            bs.vsy = (bs.vsy + (goal_sy - bs.sy) * stiffness) * damping;
+                            bs.vrot = (bs.vrot + (goal_rot - bs.rot) * stiffness) * damping;
+                            bs.sx = (bs.sx + bs.vsx).clamp(0.86, 1.20);
+                            bs.sy = (bs.sy + bs.vsy).clamp(0.86, 1.20);
+                            bs.rot = (bs.rot + bs.vrot).clamp(-9.0, 9.0);
+
+                            *bs.pos.borrow_mut() = (bs.cur_x, bs.cur_y);
+                            canvas_loop.move_(&bs.overlay, bs.cur_x, bs.cur_y);
+
+                            // GPU-accelerated bubble deformation transform
+                            css_loop.load_from_string(&format!(
+                                ".desktop-widget-bubble {{ transform: scale({:.4}, {:.4}) rotate({:.2}deg); }}",
+                                bs.sx, bs.sy, bs.rot
+                            ));
+
+                            // Live Liquid Glass refraction throttled to ~28ms (at 0.5x scale = <0.5ms!)
+                            let now = Instant::now();
+                            if now.duration_since(bs.last_glass_draw) >= Duration::from_millis(28) {
+                                bs.last_glass_draw = now;
+                                bs.glass.queue_draw();
+                            }
+
+                            if !bs.holding {
+                                let pos_settled = (bs.target_x - bs.cur_x).abs() < 0.35
+                                    && (bs.target_y - bs.cur_y).abs() < 0.35;
+                                let scale_settled = (bs.sx - 1.0).abs() < 0.0025
+                                    && (bs.sy - 1.0).abs() < 0.0025
+                                    && bs.vsx.abs() < 0.002
+                                    && bs.vsy.abs() < 0.002
+                                    && bs.rot.abs() < 0.08
+                                    && bs.vrot.abs() < 0.08;
+                                if pos_settled && scale_settled {
+                                    bs.cur_x = bs.target_x;
+                                    bs.cur_y = bs.target_y;
+                                    *bs.pos.borrow_mut() = (bs.cur_x, bs.cur_y);
+                                    canvas_loop.move_(&bs.overlay, bs.cur_x, bs.cur_y);
+                                    bs.overlay.remove_css_class("desktop-widget-bubble");
+                                    bs.dragging_flag.set(false);
+                                    bs.glass.queue_draw();
+                                    finished_info = Some((bs.widget_id.clone(), bs.cur_x, bs.cur_y));
+                                }
+                            }
+                        }
+
+                        if let Some((wid, nx, ny)) = finished_info {
+                            *bs_loop.borrow_mut() = None;
+                            css_loop.load_from_string("");
+                            st_loop.borrow_mut().move_desktop_widget(&wid, nx, ny);
+                            let _ = &wid;
+                            return glib::ControlFlow::Break;
+                        }
+                        glib::ControlFlow::Continue
+                    });
+                }
+            });
+        }
+
+        // End: release with subtle bubble momentum + jelly bounce-back!
+        {
+            let bs_e = bubble_state.clone();
+            let st_e = state.clone();
+            drag.connect_drag_end(move |_, _, _| {
+                let mut guard = bs_e.borrow_mut();
+                let Some(bs) = guard.as_mut() else {
+                    return;
+                };
+                if !bs.engaged {
+                    *guard = None;
+                    return;
+                }
+                bs.holding = false;
+                let (sw, sh, dock_res) = {
+                    let st = st_e.borrow();
+                    (
+                        st.screen_w as f64,
+                        st.screen_h as f64,
+                        st.dock_reserved_bottom as f64,
+                    )
+                };
+                let max_x = (sw - bs.w - 8.0).max(8.0);
+                let max_y = (sh - dock_res.min(84.0) - bs.h - 6.0).max(8.0);
+                // Gentle bubble glide inertia on release
+                bs.target_x = (bs.cur_x + bs.vel_x * 2.4).clamp(8.0, max_x);
+                bs.target_y = (bs.cur_y + bs.vel_y * 2.4).clamp(8.0, max_y);
+                // Subtle landing squash impulse for satisfying soap-bubble settle
+                bs.vsx -= 0.022;
+                bs.vsy += 0.022;
+                let _ = bs.item_idx;
+            });
+        }
+
+        canvas.add_controller(drag);
+    }
 
     let rebuild_widgets: Rc<dyn Fn()> = {
         let state_w = state.clone();
         let canvas_c = canvas.clone();
-        let areas_c = widget_draw_areas.clone();
+        let items_c = widget_items.clone();
+        let bs_c = bubble_state.clone();
+        let css_c = bubble_css.clone();
         let anim_c = animator.clone();
         Rc::new(move || {
+            *bs_c.borrow_mut() = None;
+            css_c.load_from_string("");
             while let Some(child) = canvas_c.first_child() {
                 canvas_c.remove(&child);
             }
-            areas_c.borrow_mut().clear();
+            items_c.borrow_mut().clear();
 
             let widgets_list = state_w.borrow().config.desktop_widgets.clone();
             for wcfg in widgets_list {
-                let (widget_node, glass_area) =
-                    build_single_desktop_widget(&wcfg, &canvas_c, state_w.clone(), anim_c.clone());
-                canvas_c.put(&widget_node, wcfg.x, wcfg.y);
-                areas_c.borrow_mut().push(glass_area);
+                let item = build_single_desktop_widget(&wcfg, state_w.clone(), anim_c.clone());
+                canvas_c.put(&item.overlay, wcfg.x, wcfg.y);
+                items_c.borrow_mut().push(item);
             }
         })
     };
@@ -237,7 +543,7 @@ pub fn build_desktop(
     // Register listeners
     {
         let wall_c = wall_area.clone();
-        let areas_c = widget_draw_areas.clone();
+        let items_c = widget_items.clone();
         let win_c = win.clone();
         let st_c = state.clone();
         let wcache_c = wall_tex_cache.clone();
@@ -258,8 +564,8 @@ pub fn build_desktop(
                 win_c.add_css_class("light-glass-text");
             }
             wall_c.queue_draw();
-            for a in areas_c.borrow().iter() {
-                a.queue_draw();
+            for it in items_c.borrow().iter() {
+                it.glass.queue_draw();
             }
         });
         on_vis();
@@ -477,16 +783,19 @@ pub fn build_secondary_desktop(
 
 fn build_single_desktop_widget(
     cfg: &DesktopWidgetConfig,
-    canvas: &gtk4::Fixed,
     state: SharedState,
     animator: LaunchAnimator,
-) -> (gtk4::Overlay, gtk4::DrawingArea) {
+) -> DesktopWidgetItem {
     let overlay = gtk4::Overlay::new();
+    overlay.add_css_class("desktop-widget-card");
     overlay.set_size_request(cfg.w, cfg.h);
 
     let pos = Rc::new(RefCell::new((cfg.x, cfg.y)));
+    let dragging_flag = Rc::new(Cell::new(false));
 
-    // Liquid Glass card background sampling exact (x, y) on the desktop wallpaper!
+    // Liquid Glass bubble background sampling exact (x, y) on the desktop wallpaper!
+    // Uses ultra-smooth organic corner radius (pill/bubble feel) and 0.5x fast scale during drag
+    // -> 60 FPS locked while bending the background, 1.0x crisp on settle!
     let glass = gtk4::DrawingArea::new();
     glass.set_content_width(cfg.w);
     glass.set_content_height(cfg.h);
@@ -496,64 +805,38 @@ fn build_single_desktop_widget(
     {
         let st_d = state.clone();
         let pos_d = pos.clone();
+        let drag_d = dragging_flag.clone();
         let radius = if matches!(cfg.kind, DesktopWidgetKind::AppShortcut { .. }) {
-            20.0
+            (cfg.w.min(cfg.h) as f32 * 0.36).clamp(28.0, 40.0)
         } else {
-            24.0
+            (cfg.w.min(cfg.h) as f32 * 0.32).clamp(32.0, 46.0)
         };
-        let wtex_cache: Rc<RefCell<Option<((u64, i32, i32), gtk4::gdk::MemoryTexture)>>> =
+        let wtex_cache: Rc<RefCell<Option<((u64, i32, i32, bool), gtk4::gdk::MemoryTexture)>>> =
             Rc::new(RefCell::new(None));
         glass.set_draw_func(move |_area, cr, width, height| {
             if width < 4 || height < 4 {
                 return;
             }
             let (px, py) = *pos_d.borrow();
+            let is_drag = drag_d.get();
             let ver = st_d.borrow().visual_version;
-            let key = (ver, px.round() as i32, py.round() as i32);
+            let key = (ver, px.round() as i32, py.round() as i32, is_drag);
             let tex = {
                 let mut cache = wtex_cache.borrow_mut();
                 if let Some((k, t)) = cache.as_ref() {
                     if *k == key {
                         t.clone()
                     } else {
-                        let mut st = st_d.borrow_mut();
-                        let lg_type = st.config.type_for(Surface::Widgets).cloned();
-                        let veil = st.config.veil_rgba(GlassMaterial::Thin);
-                        let backdrop = st.backdrop.clone();
-                        let rendered = render_liquid_panel(
-                            &backdrop,
-                            px as f32,
-                            py as f32,
-                            width as u32,
-                            height as u32,
-                            radius,
-                            lg_type.as_ref(),
-                            veil,
-                            &mut st.disp_cache,
+                        let t = render_widget_glass(
+                            &st_d, px, py, width, height, radius, is_drag,
                         );
-                        drop(st);
-                        let t = image_buf_to_texture(&rendered);
                         *cache = Some((key, t.clone()));
                         t
                     }
                 } else {
-                    let mut st = st_d.borrow_mut();
-                    let lg_type = st.config.type_for(Surface::Widgets).cloned();
-                    let veil = st.config.veil_rgba(GlassMaterial::Thin);
-                    let backdrop = st.backdrop.clone();
-                    let rendered = render_liquid_panel(
-                        &backdrop,
-                        px as f32,
-                        py as f32,
-                        width as u32,
-                        height as u32,
-                        radius,
-                        lg_type.as_ref(),
-                        veil,
-                        &mut st.disp_cache,
+                    let t = render_widget_glass(
+                        &st_d, px, py, width, height, radius, is_drag,
                     );
-                    drop(st);
-                    let t = image_buf_to_texture(&rendered);
                     *cache = Some((key, t.clone()));
                     t
                 }
@@ -570,12 +853,12 @@ fn build_single_desktop_widget(
         });
     }
 
-    // Content container
+    // Content container with generous concentric padding inside the rounded bubble edges
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    content.set_margin_top(10);
-    content.set_margin_bottom(10);
-    content.set_margin_start(14);
-    content.set_margin_end(14);
+    content.set_margin_top(13);
+    content.set_margin_bottom(13);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
 
     // Top mini-bar with subtle close button
     let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -859,53 +1142,60 @@ fn build_single_desktop_widget(
     overlay.set_child(Some(&glass));
     overlay.add_overlay(&content);
 
-    // Drag gesture to move the widget anywhere on the desktop (updates Liquid Glass live!)
-    let drag = gtk4::GestureDrag::new();
-    let drag_start = Rc::new(RefCell::new((cfg.x, cfg.y)));
-    {
-        let pos_b = pos.clone();
-        let ds_b = drag_start.clone();
-        drag.connect_drag_begin(move |_, _, _| {
-            *ds_b.borrow_mut() = *pos_b.borrow();
-        });
+    DesktopWidgetItem {
+        id: cfg.id.clone(),
+        w: cfg.w as f64,
+        h: cfg.h as f64,
+        is_note: matches!(cfg.kind, DesktopWidgetKind::Note { .. }),
+        overlay,
+        glass,
+        pos,
+        dragging_flag,
     }
-    {
-        let pos_u = pos.clone();
-        let ds_u = drag_start.clone();
-        let canvas_u = canvas.clone();
-        let overlay_w = overlay.downgrade();
-        let glass_w = glass.downgrade();
-        let st_u = state.clone();
-        let w_w = cfg.w as f64;
-        let w_h = cfg.h as f64;
-        drag.connect_drag_update(move |_, ox, oy| {
-            let (Some(overlay_u), Some(glass_u)) = (overlay_w.upgrade(), glass_w.upgrade()) else {
-                return;
-            };
-            let (sx, sy) = *ds_u.borrow();
-            let (sw, sh) = {
-                let st = st_u.borrow();
-                (st.screen_w as f64, st.screen_h as f64)
-            };
-            let nx = (sx + ox).clamp(4.0, (sw - w_w - 4.0).max(4.0));
-            let ny = (sy + oy).clamp(4.0, (sh - w_h - 4.0).max(4.0));
-            *pos_u.borrow_mut() = (nx, ny);
-            canvas_u.move_(&overlay_u, nx, ny);
-            glass_u.queue_draw();
-        });
-    }
-    {
-        let pos_e = pos.clone();
-        let st_e = state.clone();
-        let wid = cfg.id.clone();
-        drag.connect_drag_end(move |_, _, _| {
-            let (nx, ny) = *pos_e.borrow();
-            st_e.borrow_mut().move_desktop_widget(&wid, nx, ny);
-        });
-    }
-    overlay.add_controller(drag);
+}
 
-    (overlay, glass)
+fn render_widget_glass(
+    st_d: &SharedState,
+    px: f64,
+    py: f64,
+    width: i32,
+    height: i32,
+    radius: f32,
+    is_drag: bool,
+) -> gtk4::gdk::MemoryTexture {
+    let mut st = st_d.borrow_mut();
+    let lg_type = st.config.type_for(Surface::Widgets).cloned();
+    let veil = st.config.veil_rgba(GlassMaterial::Thin);
+    let backdrop = st.backdrop.clone();
+    let rendered = if is_drag {
+        render_liquid_panel_scaled(
+            &backdrop,
+            px as f32,
+            py as f32,
+            width as u32,
+            height as u32,
+            radius,
+            lg_type.as_ref(),
+            veil,
+            1.0,
+            0.5,
+            &mut st.disp_cache,
+        )
+    } else {
+        render_liquid_panel(
+            &backdrop,
+            px as f32,
+            py as f32,
+            width as u32,
+            height as u32,
+            radius,
+            lg_type.as_ref(),
+            veil,
+            &mut st.disp_cache,
+        )
+    };
+    drop(st);
+    image_buf_to_texture(&rendered)
 }
 
 fn widget_header_label(kind: &DesktopWidgetKind) -> &'static str {

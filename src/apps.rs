@@ -139,6 +139,22 @@ impl DesktopApp {
             cmd
         };
         let unit_desc = format!("MiauShell App: {}", self.name);
+        let slug: String = self
+            .id
+            .trim_end_matches(".desktop")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .take(40)
+            .collect();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() % 1_000_000)
+            .unwrap_or(0);
+        let unit_name = format!(
+            "app-{}-{}",
+            if slug.is_empty() { "miau" } else { &slug },
+            ts
+        );
 
         // Run in a short-lived thread that reaps the helper process cleanly (0 zombies!)
         std::thread::spawn(move || {
@@ -148,6 +164,7 @@ impl DesktopApp {
                     "--scope",
                     "--quiet",
                     "--collect",
+                    &format!("--unit={unit_name}"),
                     &format!("--description={unit_desc}"),
                     "--",
                     "sh",

@@ -398,6 +398,16 @@ gridview.launcher-grid > child:selected {
     color: rgba(255, 255, 255, 0.94);
 }
 
+.desktop-widget-card {
+    border-radius: 36px;
+    transition: box-shadow 180ms ease;
+}
+
+.desktop-widget-bubble {
+    border-radius: 36px;
+    box-shadow: 0 18px 38px rgba(0, 0, 0, 0.34), 0 0 22px rgba(125, 211, 252, 0.24);
+}
+
 .desktop-widget-header {
     font-size: 11px;
     font-weight: 700;
@@ -405,12 +415,12 @@ gridview.launcher-grid > child:selected {
 }
 
 .desktop-widget-close {
-    background: transparent;
+    background: rgba(255, 255, 255, 0.10);
     border: none;
-    min-width: 20px;
-    min-height: 20px;
+    min-width: 22px;
+    min-height: 22px;
     padding: 0 5px;
-    border-radius: 10px;
+    border-radius: 9999px;
     color: rgba(255, 255, 255, 0.65);
 }
 
