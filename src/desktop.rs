@@ -389,7 +389,7 @@ pub fn build_desktop(
                             bs.last_frame_us = now_us;
 
                             // Smooth bubble follow + frame-rate-independent velocity
-                            let base_follow = if bs.holding { 0.44 } else { 0.25 };
+                            let base_follow: f64 = if bs.holding { 0.44 } else { 0.25 };
                             let follow = 1.0 - (1.0 - base_follow).powf(dt_scale);
                             let next_x = bs.cur_x + (bs.target_x - bs.cur_x) * follow;
                             let next_y = bs.cur_y + (bs.target_y - bs.cur_y) * follow;
@@ -414,7 +414,8 @@ pub fn build_desktop(
 
                             // Under-damped spring-damper for organic jelly bubble wobble!
                             let stiffness = if bs.holding { 0.28 } else { 0.23 };
-                            let damping = (if bs.holding { 0.68 } else { 0.72 }).powf(dt_scale);
+                            let base_damp: f64 = if bs.holding { 0.68 } else { 0.72 };
+                            let damping = base_damp.powf(dt_scale);
                             bs.vsx = (bs.vsx + (goal_sx - bs.sx) * stiffness * dt_scale) * damping;
                             bs.vsy = (bs.vsy + (goal_sy - bs.sy) * stiffness * dt_scale) * damping;
                             bs.vrot = (bs.vrot + (goal_rot - bs.rot) * stiffness * dt_scale) * damping;
