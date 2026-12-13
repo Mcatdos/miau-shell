@@ -190,6 +190,7 @@ impl AppState {
         let gy = self.mon_y + local_y;
         if let Some(pyr) = crate::kwin_capture::capture_area_pyramid(gx, gy, w, h) {
             self.live_menu_backdrop = Some((Arc::new(pyr), local_x, local_y));
+            self.visual_version += 1;
         }
     }
 

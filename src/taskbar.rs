@@ -508,11 +508,10 @@ pub fn build_taskbar(
         let qp = quick_panel.clone();
         let st_n = state.clone();
         let win_n = win.clone();
-        let btn_n = net_btn.clone();
         let menu_h = ctx_menu.clone();
-        net_btn.connect_clicked(move |_| {
+        net_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_n, &win_n, &btn_n);
+            let (sx, sy) = compute_dock_anchor(&st_n, &win_n, b);
             qp.toggle_at(QuickTab::Network, sx, sy);
         });
     }
@@ -530,11 +529,10 @@ pub fn build_taskbar(
         let qp = quick_panel.clone();
         let st_v = state.clone();
         let win_v = win.clone();
-        let btn_v = vol_btn.clone();
         let menu_h = ctx_menu.clone();
-        vol_btn.connect_clicked(move |_| {
+        vol_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_v, &win_v, &btn_v);
+            let (sx, sy) = compute_dock_anchor(&st_v, &win_v, b);
             qp.toggle_at(QuickTab::Audio, sx, sy);
         });
     }
@@ -551,22 +549,25 @@ pub fn build_taskbar(
     // Mouse wheel over volume button adjusts master volume smoothly (+/- 5%)
     {
         let vscroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-        let vic_s = vol_icon.clone();
-        let vbtn_s = vol_btn.clone();
+        let vic_w = vol_icon.downgrade();
+        let vbtn_w = vol_btn.downgrade();
         vscroll.connect_scroll(move |_, _, dy| {
             let delta = if dy < 0.0 { 5 } else { -5 };
             sys_control::bump_default_sink_volume(delta);
-            let vic2 = vic_s.clone();
-            let vbtn2 = vbtn_s.clone();
+            let vic2 = vic_w.clone();
+            let vbtn2 = vbtn_w.clone();
             glib::timeout_add_local_once(Duration::from_millis(90), move || {
+                let (Some(vic), Some(vbtn)) = (vic2.upgrade(), vbtn2.upgrade()) else {
+                    return;
+                };
                 let (pct, muted) = sys_control::fetch_default_volume_fast();
-                vic2.set_icon_name(Some(sys_control::volume_icon_name(pct, muted)));
+                vic.set_icon_name(Some(sys_control::volume_icon_name(pct, muted)));
                 let st_txt = if muted {
                     format!("Audio: Silenciado ({pct}%) · Rueda para ajustar")
                 } else {
                     format!("Audio: {pct}% · Rueda para ajustar · Clic: mezclador por app")
                 };
-                vbtn2.set_tooltip_text(Some(&st_txt));
+                vbtn.set_tooltip_text(Some(&st_txt));
             });
             glib::Propagation::Stop
         });
@@ -586,11 +587,10 @@ pub fn build_taskbar(
         let qp = quick_panel.clone();
         let st_b = state.clone();
         let win_b = win.clone();
-        let btn_b = bt_btn.clone();
         let menu_h = ctx_menu.clone();
-        bt_btn.connect_clicked(move |_| {
+        bt_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_b, &win_b, &btn_b);
+            let (sx, sy) = compute_dock_anchor(&st_b, &win_b, b);
             qp.toggle_at(QuickTab::Bluetooth, sx, sy);
         });
     }
@@ -614,11 +614,10 @@ pub fn build_taskbar(
         let qp = quick_panel.clone();
         let st_p = state.clone();
         let win_p = win.clone();
-        let btn_p = bat_btn.clone();
         let menu_h = ctx_menu.clone();
-        bat_btn.connect_clicked(move |_| {
+        bat_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_p, &win_p, &btn_p);
+            let (sx, sy) = compute_dock_anchor(&st_p, &win_p, b);
             qp.toggle_at(QuickTab::Power, sx, sy);
         });
     }
@@ -642,11 +641,10 @@ pub fn build_taskbar(
         let qp = quick_panel.clone();
         let st_f = state.clone();
         let win_f = win.clone();
-        let btn_f = notif_btn.clone();
         let menu_h = ctx_menu.clone();
-        notif_btn.connect_clicked(move |_| {
+        notif_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_f, &win_f, &btn_f);
+            let (sx, sy) = compute_dock_anchor(&st_f, &win_f, b);
             qp.toggle_at(QuickTab::Notifications, sx, sy);
         });
     }

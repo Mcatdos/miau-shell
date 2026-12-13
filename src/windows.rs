@@ -225,29 +225,45 @@ impl Dispatch<OrgKdePlasmaWindow, String> for PlasmaWaylandState {
         match event {
             org_kde_plasma_window::Event::TitleChanged { title } => {
                 if let Some(e) = state.entries.get_mut(key) {
-                    e.info.title = title;
-                    state.dirty = true;
+                    if e.info.title != title {
+                        e.info.title = title;
+                        state.dirty = true;
+                    }
                 }
             }
             org_kde_plasma_window::Event::AppIdChanged { app_id } => {
                 if let Some(e) = state.entries.get_mut(key) {
-                    e.info.app_id = app_id;
-                    state.dirty = true;
+                    if e.info.app_id != app_id {
+                        e.info.app_id = app_id;
+                        state.dirty = true;
+                    }
                 }
             }
             org_kde_plasma_window::Event::ThemedIconNameChanged { name } => {
                 if let Some(e) = state.entries.get_mut(key) {
-                    e.info.icon_name = name;
-                    state.dirty = true;
+                    if e.info.icon_name != name {
+                        e.info.icon_name = name;
+                        state.dirty = true;
+                    }
                 }
             }
             org_kde_plasma_window::Event::StateChanged { flags } => {
                 if let Some(e) = state.entries.get_mut(key) {
-                    e.info.active = (flags & STATE_ACTIVE) != 0;
-                    e.info.minimized = (flags & STATE_MINIMIZED) != 0;
-                    e.info.urgent = (flags & STATE_DEMANDS_ATTENTION) != 0;
-                    e.info.skip_taskbar = (flags & STATE_SKIP_TASKBAR) != 0;
-                    state.dirty = true;
+                    let active = (flags & STATE_ACTIVE) != 0;
+                    let minimized = (flags & STATE_MINIMIZED) != 0;
+                    let urgent = (flags & STATE_DEMANDS_ATTENTION) != 0;
+                    let skip_taskbar = (flags & STATE_SKIP_TASKBAR) != 0;
+                    if e.info.active != active
+                        || e.info.minimized != minimized
+                        || e.info.urgent != urgent
+                        || e.info.skip_taskbar != skip_taskbar
+                    {
+                        e.info.active = active;
+                        e.info.minimized = minimized;
+                        e.info.urgent = urgent;
+                        e.info.skip_taskbar = skip_taskbar;
+                        state.dirty = true;
+                    }
                 }
             }
             org_kde_plasma_window::Event::Unmapped => {

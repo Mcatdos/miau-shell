@@ -82,41 +82,38 @@ impl QuickPanel {
         let glass_bg = gtk4::DrawingArea::new();
         glass_bg.set_hexpand(true);
         glass_bg.set_vexpand(true);
+        let tex_cache: Rc<RefCell<Option<((u64, i32, i32, i32, i32), gdk::MemoryTexture)>>> =
+            Rc::new(RefCell::new(None));
 
         {
             let st_d = state.clone();
             let pos_d = pos.clone();
+            let cache_d = tex_cache.clone();
             glass_bg.set_draw_func(move |_area, cr, width, height| {
                 if width < 4 || height < 4 {
                     return;
                 }
                 let (mx, my) = *pos_d.borrow();
-                let mut st = st_d.borrow_mut();
-                let lg_type = st.config.type_for(Surface::Menus).cloned();
-                let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
-                // Preserve real Liquid Glass refraction while keeping text crisp & 100% readable
-                veil[3] = veil[3].clamp(0.46, 0.78);
-                let (backdrop, sample_x, sample_y, int_a) =
-                    if let Some((live_pyr, ox, oy)) = st.live_menu_backdrop.clone() {
-                        (live_pyr, (mx - ox) as f32, (my - oy) as f32, 1.0)
-                    } else {
-                        (st.backdrop.clone(), mx as f32, my as f32, 1.0)
-                    };
-                let rendered = render_liquid_panel_alpha(
-                    &backdrop,
-                    sample_x,
-                    sample_y,
-                    width as u32,
-                    height as u32,
-                    22.0,
-                    lg_type.as_ref(),
-                    veil,
-                    int_a,
-                    &mut st.disp_cache,
-                );
-                drop(st);
+                let vis_ver = st_d.borrow().visual_version;
+                let key = (vis_ver, mx, my, width, height);
 
-                let tex = image_buf_to_texture(&rendered);
+                let tex = {
+                    let mut cache = cache_d.borrow_mut();
+                    if let Some((k, t)) = cache.as_ref() {
+                        if *k == key {
+                            t.clone()
+                        } else {
+                            let new_t = render_qp_tex(&st_d, mx, my, width, height);
+                            *cache = Some((key, new_t.clone()));
+                            new_t
+                        }
+                    } else {
+                        let new_t = render_qp_tex(&st_d, mx, my, width, height);
+                        *cache = Some((key, new_t.clone()));
+                        new_t
+                    }
+                };
+
                 let snap = gtk4::Snapshot::new();
                 snap.append_texture(
                     &tex,
@@ -248,11 +245,13 @@ impl QuickPanel {
             let body_h = body_box.clone();
             let st_h = state.clone();
             let ov_h = on_vis_change.clone();
+            let cache_h = tex_cache.clone();
             win.connect_hide(move |_| {
                 st_h.borrow_mut().quick_panel_visible = false;
                 while let Some(c) = body_h.first_child() {
                     body_h.remove(&c);
                 }
+                *cache_h.borrow_mut() = None;
                 st_h.borrow_mut().clear_live_menu();
                 for cb in ov_h.borrow().clone() {
                     cb(false);
@@ -1671,24 +1670,31 @@ where
     pct_lbl.set_xalign(1.0);
 
     {
-        let pl = pct_lbl.clone();
-        let mb = mute_btn.clone();
+        let pl = pct_lbl.downgrade();
+        let mb = mute_btn.downgrade();
         let mc = muted_cell.clone();
         scale.connect_value_changed(move |s| {
             let v = s.value().round() as u32;
-            pl.set_text(&format!("{v}%"));
-            mb.set_icon_name(icon_for(v, mc.get(), is_mic));
+            if let Some(lbl) = pl.upgrade() {
+                lbl.set_text(&format!("{v}%"));
+            }
+            if let Some(btn) = mb.upgrade() {
+                btn.set_icon_name(icon_for(v, mc.get(), is_mic));
+            }
             on_volume(v);
         });
     }
 
     {
         let mc = muted_cell.clone();
-        let sc = scale.clone();
+        let sc = scale.downgrade();
         mute_btn.connect_clicked(move |b| {
             let next = !mc.get();
             mc.set(next);
-            let v = sc.value().round() as u32;
+            let v = sc
+                .upgrade()
+                .map(|s| s.value().round() as u32)
+                .unwrap_or(initial_pct);
             b.set_icon_name(icon_for(v, next, is_mic));
             on_mute();
         });
@@ -1698,4 +1704,37 @@ where
     row.append(&scale);
     row.append(&pct_lbl);
     row
+}
+
+fn render_qp_tex(
+    state: &SharedState,
+    mx: i32,
+    my: i32,
+    width: i32,
+    height: i32,
+) -> gdk::MemoryTexture {
+    let mut st = state.borrow_mut();
+    let lg_type = st.config.type_for(Surface::Menus).cloned();
+    let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
+    veil[3] = veil[3].clamp(0.46, 0.78);
+    let (backdrop, sample_x, sample_y, int_a) =
+        if let Some((live_pyr, ox, oy)) = st.live_menu_backdrop.clone() {
+            (live_pyr, (mx - ox) as f32, (my - oy) as f32, 1.0)
+        } else {
+            (st.backdrop.clone(), mx as f32, my as f32, 1.0)
+        };
+    let rendered = render_liquid_panel_alpha(
+        &backdrop,
+        sample_x,
+        sample_y,
+        width as u32,
+        height as u32,
+        22.0,
+        lg_type.as_ref(),
+        veil,
+        int_a,
+        &mut st.disp_cache,
+    );
+    drop(st);
+    image_buf_to_texture(&rendered)
 }

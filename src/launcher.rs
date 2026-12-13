@@ -541,7 +541,7 @@ pub fn build_launcher(
             tile.add_controller(lc);
         }
 
-        // Right-click: Liquid Glass context menu
+        // Right-click: Liquid Glass context menu (use weak ref to `tile` -> ZERO ref-cycle!)
         {
             let rc = gtk4::GestureClick::new();
             rc.set_button(3);
@@ -551,12 +551,15 @@ pub fn build_launcher(
             let menu_r = menu_bind.clone();
             let anim_r = anim_bind.clone();
             let pos_r = pos_bind.clone();
-            let tile_r = tile.clone();
+            let tile_w = tile.downgrade();
             rc.connect_pressed(move |g, _, x, y| {
                 g.set_state(gtk4::EventSequenceState::Claimed);
-                let (tx, ty) = tile_r
-                    .translate_coordinates(&win_r, x, y)
-                    .map(|(gx, gy)| (gx as i32, gy as i32))
+                let (tx, ty) = tile_w
+                    .upgrade()
+                    .and_then(|t| {
+                        t.compute_point(&win_r, &gtk4::graphene::Point::new(x as f32, y as f32))
+                    })
+                    .map(|pt| (pt.x() as i32, pt.y() as i32))
                     .unwrap_or((360, 260));
                 let pinned_now = st_r.borrow().is_pinned(&app_r.id);
                 let entries = vec![
@@ -629,6 +632,26 @@ pub fn build_launcher(
                 menu_r.show_at(tx, ty, false, entries);
             });
             tile.add_controller(rc);
+        }
+    });
+
+    // Cleanly detach gesture controllers & closures whenever a tile is unbound or the launcher closes!
+    factory.connect_unbind(move |_, obj| {
+        let Some(list_item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(tile) = list_item.child().and_downcast::<gtk4::Box>() else {
+            return;
+        };
+        let mut to_remove = Vec::new();
+        let ctrls = tile.observe_controllers();
+        for i in 0..ctrls.n_items() {
+            if let Some(c) = ctrls.item(i).and_downcast::<gtk4::EventController>() {
+                to_remove.push(c);
+            }
+        }
+        for c in to_remove {
+            tile.remove_controller(&c);
         }
     });
 

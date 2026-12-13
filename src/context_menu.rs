@@ -69,39 +69,38 @@ impl GlassContextMenu {
         let glass_bg = gtk4::DrawingArea::new();
         glass_bg.set_hexpand(true);
         glass_bg.set_vexpand(true);
+        let tex_cache: Rc<RefCell<Option<((u64, i32, i32, i32, i32), gdk::MemoryTexture)>>> =
+            Rc::new(RefCell::new(None));
 
         {
             let st_d = state.clone();
             let pos_d = pos.clone();
+            let cache_d = tex_cache.clone();
             glass_bg.set_draw_func(move |_area, cr, width, height| {
                 if width < 4 || height < 4 {
                     return;
                 }
                 let (mx, my) = *pos_d.borrow();
-                let mut st = st_d.borrow_mut();
-                let lg_type = st.config.type_for(Surface::Menus).cloned();
-                let veil = st.config.veil_rgba(GlassMaterial::Thin);
-                let (backdrop, sample_x, sample_y, int_a) =
-                    if let Some((live_pyr, ox, oy)) = st.live_menu_backdrop.clone() {
-                        (live_pyr, (mx - ox) as f32, (my - oy) as f32, 1.0)
-                    } else {
-                        (st.backdrop.clone(), mx as f32, my as f32, st.glass_interior_alpha())
-                    };
-                let rendered = render_liquid_panel_alpha(
-                    &backdrop,
-                    sample_x,
-                    sample_y,
-                    width as u32,
-                    height as u32,
-                    18.0,
-                    lg_type.as_ref(),
-                    veil,
-                    int_a,
-                    &mut st.disp_cache,
-                );
-                drop(st);
+                let vis_ver = st_d.borrow().visual_version;
+                let key = (vis_ver, mx, my, width, height);
 
-                let tex = image_buf_to_texture(&rendered);
+                let tex = {
+                    let mut cache = cache_d.borrow_mut();
+                    if let Some((k, t)) = cache.as_ref() {
+                        if *k == key {
+                            t.clone()
+                        } else {
+                            let new_t = render_ctx_tex(&st_d, mx, my, width, height);
+                            *cache = Some((key, new_t.clone()));
+                            new_t
+                        }
+                    } else {
+                        let new_t = render_ctx_tex(&st_d, mx, my, width, height);
+                        *cache = Some((key, new_t.clone()));
+                        new_t
+                    }
+                };
+
                 let snap = gtk4::Snapshot::new();
                 snap.append_texture(
                     &tex,
@@ -152,10 +151,12 @@ impl GlassContextMenu {
         {
             let box_h = content_box.clone();
             let st_h = state.clone();
+            let cache_h = tex_cache.clone();
             win.connect_hide(move |_| {
                 while let Some(c) = box_h.first_child() {
                     box_h.remove(&c);
                 }
+                *cache_h.borrow_mut() = None;
                 st_h.borrow_mut().clear_live_menu();
                 trim_heap();
             });
@@ -341,4 +342,36 @@ impl GlassContextMenu {
     pub fn is_visible(&self) -> bool {
         self.win.is_visible()
     }
+}
+
+fn render_ctx_tex(
+    state: &SharedState,
+    mx: i32,
+    my: i32,
+    width: i32,
+    height: i32,
+) -> gdk::MemoryTexture {
+    let mut st = state.borrow_mut();
+    let lg_type = st.config.type_for(Surface::Menus).cloned();
+    let veil = st.config.veil_rgba(GlassMaterial::Thin);
+    let (backdrop, sample_x, sample_y, int_a) =
+        if let Some((live_pyr, ox, oy)) = st.live_menu_backdrop.clone() {
+            (live_pyr, (mx - ox) as f32, (my - oy) as f32, 1.0)
+        } else {
+            (st.backdrop.clone(), mx as f32, my as f32, st.glass_interior_alpha())
+        };
+    let rendered = render_liquid_panel_alpha(
+        &backdrop,
+        sample_x,
+        sample_y,
+        width as u32,
+        height as u32,
+        18.0,
+        lg_type.as_ref(),
+        veil,
+        int_a,
+        &mut st.disp_cache,
+    );
+    drop(st);
+    image_buf_to_texture(&rendered)
 }

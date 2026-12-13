@@ -791,13 +791,35 @@ fn build_single_desktop_widget(
             open_btn.set_halign(gtk4::Align::Start);
             let pid = plugin_id.clone();
             open_btn.connect_clicked(move |_| {
-                let _ = Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("setsid -f plasmawindowed {pid} >/dev/null 2>&1"))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                let p = pid.clone();
+                std::thread::spawn(move || {
+                    let ok = Command::new("systemd-run")
+                        .args([
+                            "--user",
+                            "--scope",
+                            "--quiet",
+                            "--collect",
+                            "--",
+                            "sh",
+                            "-c",
+                            &format!("setsid -f plasmawindowed {p} >/dev/null 2>&1"),
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !ok {
+                        let _ = Command::new("sh")
+                            .arg("-c")
+                            .arg(format!("setsid -f plasmawindowed {p} >/dev/null 2>&1"))
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                });
             });
             info_col.append(&open_btn);
             row.append(&info_col);
@@ -851,12 +873,15 @@ fn build_single_desktop_widget(
         let pos_u = pos.clone();
         let ds_u = drag_start.clone();
         let canvas_u = canvas.clone();
-        let overlay_u = overlay.clone();
-        let glass_u = glass.clone();
+        let overlay_w = overlay.downgrade();
+        let glass_w = glass.downgrade();
         let st_u = state.clone();
         let w_w = cfg.w as f64;
         let w_h = cfg.h as f64;
         drag.connect_drag_update(move |_, ox, oy| {
+            let (Some(overlay_u), Some(glass_u)) = (overlay_w.upgrade(), glass_w.upgrade()) else {
+                return;
+            };
             let (sx, sy) = *ds_u.borrow();
             let (sw, sh) = {
                 let st = st_u.borrow();

@@ -272,8 +272,11 @@ pub fn build_settings_window(
     }
     {
         let pv_u = preview_state.clone();
-        let area_u = preview_area.clone();
+        let area_w = preview_area.downgrade();
         drag.connect_drag_update(move |_, ox, oy| {
+            let Some(area_u) = area_w.upgrade() else {
+                return;
+            };
             let mut pv = pv_u.borrow_mut();
             let w = area_u.width().max(1) as f32;
             let h = area_u.height().max(1) as f32;
@@ -1525,10 +1528,13 @@ pub fn build_settings_window(
             }
             {
                 let st_u = state_c.clone();
-                let area_u = curve_area.clone();
+                let area_w = curve_area.downgrade();
                 let dw = drag_which.clone();
                 let do_ref = drag_origin.clone();
                 bez_drag.connect_drag_update(move |_, ox, oy| {
+                    let Some(area_u) = area_w.upgrade() else {
+                        return;
+                    };
                     let which = dw.get();
                     if which == 0 {
                         return;
@@ -1555,13 +1561,16 @@ pub fn build_settings_window(
             curve_area.add_controller(bez_drag);
             col_c.append(&curve_area);
 
-            // Animate the preview dot continuously while the curve widget is mapped
+            // Animate the preview dot continuously while the curve widget is mapped (weak ref -> 0 leak!)
             {
-                let area_anim = curve_area.clone();
+                let area_w = curve_area.downgrade();
                 let st_anim = state_c.clone();
                 let phase_anim = graph_phase.clone();
                 let start_anim = graph_start.clone();
                 glib::timeout_add_local(Duration::from_millis(24), move || {
+                    let Some(area_anim) = area_w.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
                     if area_anim.root().is_none() {
                         return glib::ControlFlow::Break;
                     }
