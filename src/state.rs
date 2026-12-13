@@ -138,6 +138,7 @@ impl AppState {
         }))
     }
 
+    /// Explicit user monitor choice from Settings: updates BOTH active monitor AND persisted preference!
     pub fn set_monitor_geometry(
         &mut self,
         mon_x: i32,
@@ -153,6 +154,25 @@ impl AppState {
         self.primary_connector = connector.clone();
         self.config.monitor_connector = connector;
         self.config.save();
+        self.reload_wallpaper();
+    }
+
+    /// Automatic monitor fallback / return on hotplug: moves the active primary shell windows
+    /// WITHOUT overwriting `config.monitor_connector`, so when the originally programmed screen
+    /// reconnects, the taskbar returns to it automatically!
+    pub fn apply_active_monitor_geometry(
+        &mut self,
+        mon_x: i32,
+        mon_y: i32,
+        w: u32,
+        h: u32,
+        connector: Option<String>,
+    ) {
+        self.mon_x = mon_x;
+        self.mon_y = mon_y;
+        self.screen_w = w.max(640);
+        self.screen_h = h.max(480);
+        self.primary_connector = connector;
         self.reload_wallpaper();
     }
 

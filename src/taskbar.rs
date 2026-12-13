@@ -39,6 +39,7 @@ pub fn build_taskbar(
         .decorated(false)
         .resizable(false)
         .build();
+    win.set_hide_on_close(true);
     win.add_css_class("transparent-window");
 
     if gtk4_layer_shell::is_supported() {
@@ -1918,6 +1919,7 @@ pub fn build_secondary_taskbar(
         .decorated(false)
         .resizable(false)
         .build();
+    win.set_hide_on_close(true);
     win.add_css_class("transparent-window");
 
     if gtk4_layer_shell::is_supported() {

@@ -75,6 +75,7 @@ pub fn build_desktop(
         .title("MiauShell Desktop")
         .decorated(false)
         .build();
+    win.set_hide_on_close(true);
     win.add_css_class("transparent-window");
 
     if gtk4_layer_shell::is_supported() {
@@ -611,6 +612,7 @@ pub fn build_secondary_desktop(
         .title(&format!("MiauShell Desktop ({connector})"))
         .decorated(false)
         .build();
+    win.set_hide_on_close(true);
     win.add_css_class("transparent-window");
 
     if gtk4_layer_shell::is_supported() {

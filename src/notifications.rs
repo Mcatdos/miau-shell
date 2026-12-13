@@ -92,6 +92,7 @@ impl NotificationCenter {
             .decorated(false)
             .resizable(false)
             .build();
+        toast_win.set_hide_on_close(true);
         toast_win.add_css_class("transparent-window");
 
         if gtk4_layer_shell::is_supported() {

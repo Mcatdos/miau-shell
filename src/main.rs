@@ -24,8 +24,9 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const APP_ID: &str = "dev.obed.MiauShell";
 
@@ -1245,39 +1246,177 @@ fn main() {
         );
         taskbar_win.present();
 
-        // Spawn independent wallpaper desktop + optional customizable taskbar for every monitor!
-        // Each secondary window automatically hides itself if its monitor is currently primary.
-        if let Some(display) = gdk::Display::default() {
-            let monitors = display.monitors();
-            for i in 0..monitors.n_items() {
-                if let Some(obj) = monitors.item(i) {
-                    if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
-                        let conn = mon
-                            .connector()
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("Monitor {}", i + 1));
-                        let _sec_desk = desktop::build_secondary_desktop(
-                            app,
-                            shared.clone(),
-                            &mon,
-                            conn.clone(),
-                            ctx_menu.clone(),
-                            on_open_settings.clone(),
-                        );
-                        let _sec_dock = taskbar::build_secondary_taskbar(
-                            app,
-                            shared.clone(),
-                            &mon,
-                            conn,
-                            ctx_menu.clone(),
-                            animator.clone(),
-                            on_toggle_launcher.clone(),
-                            on_open_widgets.clone(),
-                            on_open_settings.clone(),
-                        );
+        // Track secondary desktop + taskbar windows by connector so hotplugged/reconnected monitors
+        // reuse their windows cleanly (ZERO duplicate windows, ZERO leaked callbacks!)
+        let secondary_wins: Rc<
+            RefCell<HashMap<String, (gdk::Monitor, gtk4::Window, gtk4::ApplicationWindow)>>,
+        > = Rc::new(RefCell::new(HashMap::new()));
+        let active_mon_ref: Rc<RefCell<Option<gdk::Monitor>>> =
+            Rc::new(RefCell::new(primary_mon.clone()));
+
+        let reconcile_monitors: Rc<dyn Fn()> = {
+            let app_m = app.clone();
+            let st_m = shared.clone();
+            let tb_m = taskbar_win.clone();
+            let active_m = active_mon_ref.clone();
+            let sec_map = secondary_wins.clone();
+            let menu_m = ctx_menu.clone();
+            let anim_m = animator.clone();
+            let cb_toggle = on_toggle_launcher.clone();
+            let cb_widgets = on_open_widgets.clone();
+            let cb_settings = on_open_settings.clone();
+            Rc::new(move || {
+                let Some(display) = gdk::Display::default() else {
+                    return;
+                };
+                let monitors = display.monitors();
+                let mut valid_mons: Vec<(gdk::Monitor, String, gdk::Rectangle)> = Vec::new();
+                for i in 0..monitors.n_items() {
+                    if let Some(obj) = monitors.item(i) {
+                        if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
+                            let g = mon.geometry();
+                            if mon.is_valid() && g.width() > 0 && g.height() > 0 {
+                                let conn = mon
+                                    .connector()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| format!("Monitor {}", i + 1));
+                                valid_mons.push((mon, conn, g));
+                            }
+                        }
                     }
                 }
-            }
+                if valid_mons.is_empty() {
+                    return;
+                }
+
+                // 1. Ensure secondary desktop + taskbar exist and are bound to the latest gdk::Monitor object
+                let mut sec_changed = false;
+                for (mon, conn, _) in &valid_mons {
+                    let mut map = sec_map.borrow_mut();
+                    if let Some((old_mon, s_desk, s_dock)) = map.get_mut(conn) {
+                        if old_mon != mon {
+                            *old_mon = mon.clone();
+                            sec_changed = true;
+                            if gtk4_layer_shell::is_supported() {
+                                s_desk.set_visible(false);
+                                s_desk.set_monitor(Some(mon));
+                                s_dock.set_visible(false);
+                                s_dock.set_monitor(Some(mon));
+                            }
+                        }
+                    } else {
+                        sec_changed = true;
+                        let s_desk = desktop::build_secondary_desktop(
+                            &app_m,
+                            st_m.clone(),
+                            mon,
+                            conn.clone(),
+                            menu_m.clone(),
+                            cb_settings.clone(),
+                        );
+                        let s_dock = taskbar::build_secondary_taskbar(
+                            &app_m,
+                            st_m.clone(),
+                            mon,
+                            conn.clone(),
+                            menu_m.clone(),
+                            anim_m.clone(),
+                            cb_toggle.clone(),
+                            cb_widgets.clone(),
+                            cb_settings.clone(),
+                        );
+                        map.insert(conn.clone(), (mon.clone(), s_desk, s_dock));
+                    }
+                }
+
+                // Hide secondary windows belonging to disconnected monitors
+                {
+                    let live_conns: std::collections::HashSet<&str> =
+                        valid_mons.iter().map(|(_, c, _)| c.as_str()).collect();
+                    for (conn, (_, s_desk, s_dock)) in sec_map.borrow().iter() {
+                        if !live_conns.contains(conn.as_str()) {
+                            if s_desk.is_visible() || s_dock.is_visible() {
+                                sec_changed = true;
+                            }
+                            s_desk.set_visible(false);
+                            s_dock.set_visible(false);
+                        }
+                    }
+                }
+
+                // 2. Persistent primary taskbar placement:
+                //    - Always prefer the user's originally configured monitor (`config.monitor_connector`).
+                //    - If that monitor is powered off / unplugged, automatically fall back to whichever
+                //      monitor remains connected WITHOUT overwriting `config.monitor_connector`.
+                //    - The moment the originally programmed monitor comes back, automatically return to it!
+                let (preferred, cur_conn, cur_x, cur_y, cur_w, cur_h) = {
+                    let st = st_m.borrow();
+                    (
+                        st.config.monitor_connector.clone(),
+                        st.primary_connector.clone(),
+                        st.mon_x,
+                        st.mon_y,
+                        st.screen_w as i32,
+                        st.screen_h as i32,
+                    )
+                };
+
+                let chosen = preferred
+                    .as_deref()
+                    .and_then(|pref| valid_mons.iter().find(|(_, c, _)| c == pref))
+                    .or_else(|| valid_mons.iter().find(|(_, _, g)| g.x() == 0 && g.y() == 0))
+                    .or_else(|| valid_mons.first())
+                    .cloned();
+
+                let Some((target_mon, target_conn, tg)) = chosen else {
+                    return;
+                };
+
+                let mon_obj_changed = active_m.borrow().as_ref() != Some(&target_mon);
+                let geom_changed = cur_conn.as_deref() != Some(target_conn.as_str())
+                    || cur_x != tg.x()
+                    || cur_y != tg.y()
+                    || cur_w != tg.width()
+                    || cur_h != tg.height();
+                let dock_hidden = !tb_m.is_visible();
+
+                if mon_obj_changed || geom_changed || dock_hidden {
+                    *active_m.borrow_mut() = Some(target_mon.clone());
+                    st_m.borrow_mut().apply_active_monitor_geometry(
+                        tg.x(),
+                        tg.y(),
+                        tg.width() as u32,
+                        tg.height() as u32,
+                        Some(target_conn),
+                    );
+                    state::notify_monitor_change(&st_m, &target_mon);
+                } else if sec_changed {
+                    state::notify_secondary_change(&st_m);
+                }
+            })
+        };
+
+        // Initial secondary windows setup + react immediately to hotplug / monitor power off & on!
+        reconcile_monitors();
+        if let Some(display) = gdk::Display::default() {
+            let monitors = display.monitors();
+            let rec_ev = reconcile_monitors.clone();
+            monitors.connect_items_changed(move |_, _, _, _| {
+                rec_ev();
+                // Follow-up check after 350ms once KWin finishes updating wl_output geometry
+                let rec_later = rec_ev.clone();
+                glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                    rec_later();
+                });
+            });
+        }
+        // Lightweight 1.5s safety reconciliation in case DPMS/kscreen toggles a monitor without items-changed
+        {
+            let rec_poll = reconcile_monitors.clone();
+            glib::timeout_add_local(Duration::from_millis(1500), move || {
+                rec_poll();
+                glib::ControlFlow::Continue
+            });
         }
 
         // Trim startup allocations (desktop files scan, initial wallpaper decode) after first paint,
@@ -1290,9 +1429,10 @@ fn main() {
             glib::ControlFlow::Continue
         });
 
-        // Global Windows / Meta key tap listener -> pops App Launcher above ALL windows!
+        // Global Windows / Meta key tap listener (hotplug evdev + KWin D-Bus activateLauncherMenu)
         let meta_listener = hotkey::MetaKeyListener::start();
         let last_meta = Rc::new(Cell::new(meta_listener.count()));
+        let last_meta_fire = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
 
         // Sync open windows and Windows/Meta key into GTK UI (0 child processes, 0 polling screenshots!)
         let last_win_ver = Rc::new(Cell::new(0u64));
@@ -1302,7 +1442,12 @@ fn main() {
             let mcount = meta_listener.count();
             if mcount != last_meta.get() {
                 last_meta.set(mcount);
-                toggle_meta();
+                // 220ms debounce so simultaneous evdev + KWin D-Bus events never double-toggle!
+                let now = Instant::now();
+                if now.duration_since(last_meta_fire.get()) >= Duration::from_millis(220) {
+                    last_meta_fire.set(now);
+                    toggle_meta();
+                }
             }
 
             let (ver, list) = st_poll.borrow().window_tracker.snapshot();
