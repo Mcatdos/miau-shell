@@ -1110,21 +1110,28 @@ pub fn build_taskbar(
             let reserved_h = (icon_sz + pad * 2 + 18 + margin_b).max(58);
             state_l.borrow_mut().dock_reserved_bottom = reserved_h;
 
+            let horiz_margins = ((pad + 10).max(14)) * 2;
             if dock_w <= 0 {
                 // Compact auto mode: keeps the taskbar sleek with generous room for system widgets
-                // so you can smoothly wheel-scroll through 30+ pinned apps without stretching the dock!
-                let compact_viewport = ((icon_sz + 18) * 9).clamp(240, (max_w - 430).max(180));
+                // and NEVER exceeds `screen_w - 16` so KWin never leaks exclusive_zone onto adjacent monitors!
+                let safe_scroll_cap = (max_w - 520).max(140);
+                let compact_viewport = ((icon_sz + 18) * 9).clamp(140, safe_scroll_cap);
                 bar_l.set_size_request(-1, -1);
                 scroll_l.set_propagate_natural_width(true);
+                scroll_l.set_min_content_width(64);
                 scroll_l.set_max_content_width(compact_viewport);
-                scroll_l.set_min_content_width(-1);
                 win_l.set_default_size(-1, -1);
             } else {
-                let target = dock_w.clamp(380, screen_w);
-                bar_l.set_size_request(target, -1);
+                // Clamp strictly inside the primary monitor (`screen_w - 12`) so the dock NEVER
+                // spills even 1px into an adjacent monitor (which would apply a bottom strut to it!).
+                let target = dock_w.clamp(380, (screen_w - 12).max(380));
+                let inner_target = (target - horiz_margins).max(320);
+                bar_l.set_size_request(inner_target, -1);
                 scroll_l.set_propagate_natural_width(false);
-                scroll_l.set_min_content_width((target - 420).max(120));
-                scroll_l.set_max_content_width((target - 400).max(140));
+                // Keep min_content_width small so `hexpand(true)` fills remaining space cleanly
+                // without EVER pushing the window wider than `target` or `screen_w`!
+                scroll_l.set_min_content_width(64);
+                scroll_l.set_max_content_width((inner_target - 180).max(120));
                 win_l.set_default_size(target, -1);
             }
         })
@@ -1931,7 +1938,8 @@ pub fn build_secondary_taskbar(
         let mb = state.borrow().config.dock_margin_bottom;
         win.set_margin(Edge::Bottom, mb);
         win.set_keyboard_mode(KeyboardMode::None);
-        win.auto_exclusive_zone_enable();
+        // Start with 0 exclusive zone so a disabled secondary dock NEVER reserves bottom space!
+        win.set_exclusive_zone(0);
     }
 
     let overlay = gtk4::Overlay::new();
@@ -2140,8 +2148,14 @@ pub fn build_secondary_taskbar(
                 || sec.show_settings;
             let show_win = sec.enabled && !is_primary && any_content;
             if !show_win {
+                if gtk4_layer_shell::is_supported() {
+                    win_r.set_exclusive_zone(0);
+                }
                 win_r.set_visible(false);
                 return;
+            }
+            if gtk4_layer_shell::is_supported() {
+                win_r.auto_exclusive_zone_enable();
             }
             if !win_r.is_visible() {
                 win_r.present();

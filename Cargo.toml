@@ -1,6 +1,6 @@
 [package]
 name = "miau-shell"
-version = "0.16.0"
+version = "0.16.1"
 edition = "2021"
 description = "Ultra-light Wayland desktop shell in Rust with MiauLauncher Liquid Glass, native KWin GPU blur, desktop widgets, and Plasma/Hyprland window tracking"
 
