@@ -1,15 +1,18 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::icons::make_first_available_icon;
 use crate::launch_anim::LaunchAnimator;
-use crate::liquid_glass::{render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, Surface};
+use crate::liquid_glass::{
+    render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, SectionMode, Surface,
+};
 use crate::notifications::NotificationCenter;
+use crate::overflow_drawer::OverflowDrawer;
 use crate::quick_panel::{QuickPanel, QuickTab};
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_pins_change,
     notify_widgets_change, SharedState,
 };
 use crate::sys_control::{self, TrayStatusSummary};
-use crate::tray::{make_tray_icon_widget, TrayManager};
+use crate::tray::{make_tray_icon_widget, TrayItem, TrayManager};
 use crate::windows::OpenWindow;
 use chrono::Local;
 use gtk4::gdk;
@@ -21,12 +24,14 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_taskbar(
     app: &gtk4::Application,
     state: SharedState,
     monitor: Option<&gdk::Monitor>,
     ctx_menu: GlassContextMenu,
     quick_panel: QuickPanel,
+    overflow_drawer: OverflowDrawer,
     notifs: NotificationCenter,
     animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
@@ -397,36 +402,119 @@ pub fn build_taskbar(
     sep2.add_css_class("dock-sep");
     bar.append(&sep2);
 
-    // 2b. System Tray (StatusNotifierItem + DBusMenu: MiauMouse, Discord, Telegram, Qt/GTK apps!)
+    // 2b. System Tray (StatusNotifierItem + DBusMenu: MiauMouse, GPU Screen Recorder, Discord, etc.)
+    //     + Collapsible Liquid Glass Overflow Tab `▴` for tray & any collapsed sections!
     let tray_mgr = TrayManager::new();
     let tray_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     tray_box.add_css_class("tray-box");
     tray_box.set_valign(gtk4::Align::Center);
+
+    let overflow_tray_items: Rc<RefCell<Vec<TrayItem>>> = Rc::new(RefCell::new(Vec::new()));
+    let overflow_btn = gtk4::Button::new();
+    overflow_btn.add_css_class("dock-overflow-tab");
+    overflow_btn.set_valign(gtk4::Align::Center);
+    overflow_btn.set_tooltip_text(Some("Desplegar iconos y secciones en pestañita"));
+    let overflow_lbl = gtk4::Label::new(Some("▴"));
+    overflow_lbl.add_css_class("dock-overflow-lbl");
+    overflow_btn.set_child(Some(&overflow_lbl));
+    overflow_btn.set_visible(false);
+    {
+        let ov_d = overflow_drawer.clone();
+        let ov_items = overflow_tray_items.clone();
+        let tm_o = tray_mgr.clone();
+        let st_o = state.clone();
+        let win_o = win.clone();
+        let menu_o = ctx_menu.clone();
+        let qp_o = quick_panel.clone();
+        let cb_l = on_toggle_launcher.clone();
+        let cb_w = on_open_widgets.clone();
+        let cb_s = on_open_settings.clone();
+        overflow_btn.connect_clicked(move |b| {
+            menu_o.hide();
+            qp_o.hide();
+            let (sx, sy) = compute_dock_anchor(&st_o, &win_o, b);
+            ov_d.toggle_at(
+                sx,
+                sy,
+                ov_items.borrow().clone(),
+                tm_o.clone(),
+                menu_o.clone(),
+                qp_o.clone(),
+                cb_l.clone(),
+                cb_w.clone(),
+                cb_s.clone(),
+            );
+        });
+    }
+
     let tray_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
     tray_sep.add_css_class("dock-sep");
     bar.append(&tray_box);
+    bar.append(&overflow_btn);
     bar.append(&tray_sep);
 
     let rebuild_tray: Rc<dyn Fn()> = {
         let tm = tray_mgr.clone();
         let tb = tray_box.clone();
         let ts = tray_sep.clone();
+        let ob = overflow_btn.clone();
+        let ol = overflow_lbl.clone();
+        let ov_items = overflow_tray_items.clone();
         let st_t = state.clone();
         let win_t = win.clone();
         let menu_t = ctx_menu.clone();
+        let ov_h = overflow_drawer.clone();
         Rc::new(move || {
             while let Some(c) = tb.first_child() {
                 tb.remove(&c);
             }
+            let (icon_sz_cfg, sec) = {
+                let s = st_t.borrow();
+                (s.config.dock_icon_size, s.config.dock_sections.clone())
+            };
             let items = tm.items();
-            let has_items = !items.is_empty();
-            tb.set_visible(has_items);
-            ts.set_visible(has_items);
-            if !has_items {
+
+            let (inline_items, collapsed_items): (Vec<TrayItem>, Vec<TrayItem>) =
+                match sec.tray_mode {
+                    SectionMode::Hidden => (Vec::new(), Vec::new()),
+                    SectionMode::Collapsed => (Vec::new(), items),
+                    SectionMode::Visible => {
+                        let max_in = sec.tray_max_inline.max(0) as usize;
+                        if max_in > 0 && items.len() > max_in {
+                            let mut all = items;
+                            let rest = all.split_off(max_in);
+                            (all, rest)
+                        } else {
+                            (items, Vec::new())
+                        }
+                    }
+                };
+
+            *ov_items.borrow_mut() = collapsed_items.clone();
+
+            let other_collapsed = sec.launcher_mode == SectionMode::Collapsed
+                || sec.sys_mode == SectionMode::Collapsed
+                || sec.widgets_mode == SectionMode::Collapsed
+                || sec.clock_mode == SectionMode::Collapsed
+                || sec.settings_mode == SectionMode::Collapsed;
+            let show_overflow = !collapsed_items.is_empty() || other_collapsed;
+            ob.set_visible(show_overflow);
+            if !collapsed_items.is_empty() {
+                ol.set_text(&format!("▴{}", collapsed_items.len()));
+            } else {
+                ol.set_text("▴");
+            }
+
+            let has_inline = !inline_items.is_empty();
+            tb.set_visible(has_inline);
+            ts.set_visible(has_inline || show_overflow);
+
+            if !has_inline {
                 return;
             }
-            let tray_sz = (st_t.borrow().config.dock_icon_size - 10).clamp(16, 24);
-            for item in items {
+            let base_tray = (icon_sz_cfg - 8).clamp(14, 24) as f32;
+            let tray_sz = (base_tray * sec.tray_scale.clamp(0.60, 1.35)).round() as i32;
+            for item in inline_items {
                 let btn = gtk4::Button::new();
                 btn.add_css_class("tray-btn");
                 btn.set_valign(gtk4::Align::Center);
@@ -434,22 +522,22 @@ pub fn build_taskbar(
                 btn.set_child(Some(&make_tray_icon_widget(&item, tray_sz)));
 
                 // Left-click: Activate (or open menu if ItemIsMenu)
-                // IMPORTANT: use callback param `b` (NEVER clone `btn` into its own signal -> ref-cycle leak!)
                 {
                     let tm_l = tm.clone();
                     let item_l = item.clone();
                     let st_l = st_t.clone();
                     let win_l = win_t.clone();
                     let menu_l = menu_t.clone();
+                    let ov_l = ov_h.clone();
                     btn.connect_clicked(move |b| {
                         menu_l.hide();
+                        ov_l.hide();
                         let (sx, sy) = compute_dock_anchor(&st_l, &win_l, b);
                         tm_l.activate(&item_l, sx, sy, &menu_l);
                     });
                 }
 
                 // Right-click: Live DBusMenu rendered in Liquid Glass!
-                // Use weak ref to `btn` so removing `btn` frees 100% of its memory immediately!
                 {
                     let rc = gtk4::GestureClick::new();
                     rc.set_button(3);
@@ -459,8 +547,10 @@ pub fn build_taskbar(
                     let win_r = win_t.clone();
                     let btn_w = btn.downgrade();
                     let menu_r = menu_t.clone();
+                    let ov_r = ov_h.clone();
                     rc.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
+                        ov_r.hide();
                         if let Some(b) = btn_w.upgrade() {
                             let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &b);
                             tm_r.open_context_menu(&item_r, sx, sy, &menu_r);
@@ -714,6 +804,7 @@ pub fn build_taskbar(
 
         let w_weak2 = win.downgrade();
         let busy_r = busy.clone();
+        let st_bat_txt = state.clone();
         let last_sum: Rc<RefCell<Option<TrayStatusSummary>>> = Rc::new(RefCell::new(None));
         let ni_r = net_icon.clone();
         let nb_r = net_btn.clone();
@@ -768,7 +859,7 @@ pub fn build_taskbar(
                     s.bat_pct,
                     s.bat_charging,
                 )));
-                if s.bat_present {
+                if s.bat_present && st_bat_txt.borrow().config.dock_sections.sys_show_bat_text {
                     bl_r.set_text(&format!("{}%", s.bat_pct));
                     bl_r.set_visible(true);
                 } else {
@@ -1047,17 +1138,28 @@ pub fn build_taskbar(
         tasks_strip.add_controller(drag_ctrl);
     }
 
-    // Apply layout (icon size, padding, dock width, bottom margin, KDE system icons)
+    // Apply layout (icon size, padding, dock width, bottom margin, per-section scales, shares & modes!)
     let apply_layout: Rc<dyn Fn()> = {
         let state_l = state.clone();
         let win_l = win.clone();
         let bar_l = bar.clone();
         let scroll_l = tasks_scroll.clone();
         let apps_btn_l = apps_btn.clone();
+        let sep1_l = sep1.clone();
+        let sys_pill_l = sys_pill.clone();
+        let sys_sep_l = sys_sep.clone();
+        let net_ic_l = net_icon.clone();
+        let vol_ic_l = vol_icon.clone();
+        let bt_ic_l = bt_icon.clone();
+        let bat_ic_l = bat_icon.clone();
+        let bat_lbl_l = bat_lbl.clone();
+        let notif_ic_l = notif_icon.clone();
         let widgets_btn_l = widgets_btn.clone();
+        let clock_box_l = clock_box.clone();
+        let date_lbl_l = date_lbl.clone();
         let settings_btn_l = settings_btn.clone();
         Rc::new(move || {
-            let (icon_sz, pad, dock_w, margin_b, screen_w) = {
+            let (icon_sz, pad, dock_w, margin_b, screen_w, sec) = {
                 let st = state_l.borrow();
                 (
                     st.config.dock_icon_size.clamp(18, 56),
@@ -1065,6 +1167,7 @@ pub fn build_taskbar(
                     st.config.dock_width,
                     st.config.dock_margin_bottom.clamp(0, 48),
                     st.screen_w as i32,
+                    st.config.dock_sections.clone(),
                 )
             };
 
@@ -1075,10 +1178,15 @@ pub fn build_taskbar(
             bar_l.set_margin_start((pad + 10).max(14));
             bar_l.set_margin_end((pad + 10).max(14));
 
-            let sys_icon_sz = (icon_sz - 6).clamp(16, 36);
-            let cap_sz = (sys_icon_sz + 14).max(30);
-            apps_btn_l.set_size_request(cap_sz, cap_sz);
-            settings_btn_l.set_size_request(cap_sz, cap_sz);
+            let base_sys = (icon_sz - 6).clamp(16, 36) as f32;
+
+            // 1. Launcher section
+            let show_launcher = sec.launcher_mode == SectionMode::Visible;
+            apps_btn_l.set_visible(show_launcher);
+            sep1_l.set_visible(show_launcher);
+            let l_ic_sz = (base_sys * sec.launcher_scale.clamp(0.65, 1.35)).round() as i32;
+            let l_cap_sz = (l_ic_sz + 12).max(24);
+            apps_btn_l.set_size_request(l_cap_sz, l_cap_sz);
             apps_btn_l.set_child(Some(&make_first_available_icon(
                 &[
                     "start-here-kde-plasma",
@@ -1086,8 +1194,32 @@ pub fn build_taskbar(
                     "view-app-grid-symbolic",
                     "application-menu",
                 ],
-                sys_icon_sz,
+                l_ic_sz,
             )));
+
+            // 2. System Indicators section (Internet, Audio, BT, Battery, Notifications)
+            let show_sys = sec.sys_mode == SectionMode::Visible;
+            sys_pill_l.set_visible(show_sys);
+            let sys_px = (17.0 * sec.sys_scale.clamp(0.65, 1.35)).round().clamp(11.0, 24.0) as i32;
+            net_ic_l.set_pixel_size(sys_px);
+            vol_ic_l.set_pixel_size(sys_px);
+            bt_ic_l.set_pixel_size((sys_px - 1).max(11));
+            bat_ic_l.set_pixel_size(sys_px);
+            notif_ic_l.set_pixel_size(sys_px);
+            if !sec.sys_show_bat_text {
+                bat_lbl_l.set_visible(false);
+            } else if !bat_lbl_l.text().is_empty() {
+                bat_lbl_l.set_visible(true);
+            }
+            sys_pill_l.remove_css_class("sys-pill-compact");
+            if sec.sys_scale <= 0.85 {
+                sys_pill_l.add_css_class("sys-pill-compact");
+            }
+
+            // 3. Widgets button section
+            let show_widgets = sec.widgets_mode == SectionMode::Visible;
+            widgets_btn_l.set_visible(show_widgets);
+            let w_ic_sz = (base_sys * sec.widgets_scale.clamp(0.65, 1.35)).round() as i32;
             widgets_btn_l.set_child(Some(&make_first_available_icon(
                 &[
                     "plasma",
@@ -1095,43 +1227,93 @@ pub fn build_taskbar(
                     "view-grid-symbolic",
                     "list-add",
                 ],
-                sys_icon_sz,
+                w_ic_sz,
             )));
+
+            // 4. Clock & Date section
+            let show_clock = sec.clock_mode == SectionMode::Visible;
+            clock_box_l.set_visible(show_clock);
+            date_lbl_l.set_visible(sec.clock_show_date);
+            clock_box_l.remove_css_class("dock-clock-sm");
+            clock_box_l.remove_css_class("dock-clock-lg");
+            if sec.clock_scale < 0.88 {
+                clock_box_l.add_css_class("dock-clock-sm");
+            } else if sec.clock_scale > 1.12 {
+                clock_box_l.add_css_class("dock-clock-lg");
+            }
+
+            // 5. Settings button section
+            let show_settings = sec.settings_mode == SectionMode::Visible;
+            settings_btn_l.set_visible(show_settings);
+            let s_ic_sz = (base_sys * sec.settings_scale.clamp(0.65, 1.35)).round() as i32;
+            let s_cap_sz = (s_ic_sz + 12).max(24);
+            settings_btn_l.set_size_request(s_cap_sz, s_cap_sz);
             settings_btn_l.set_child(Some(&make_first_available_icon(
                 &["configure", "preferences-system", "emblem-system-symbolic"],
-                sys_icon_sz,
+                s_ic_sz,
             )));
+
+            sys_sep_l.set_visible(show_sys && (show_widgets || show_clock || show_settings));
 
             if gtk4_layer_shell::is_supported() {
                 win_l.set_margin(Edge::Bottom, margin_b);
             }
 
+            // Estimate non-tasks chrome width so tasks section gets its exact share
+            // while NEVER overflowing `screen_w - 12` (protects adjacent monitors from KWin strut leak!)
             let max_w = (screen_w - 16).max(320);
-            let reserved_h = (icon_sz + pad * 2 + 18 + margin_b).max(58);
+            let task_icon_sz =
+                ((icon_sz as f32) * sec.tasks_scale.clamp(0.70, 1.40)).round().clamp(16.0, 58.0) as i32;
+            let reserved_h = (task_icon_sz.max(icon_sz) + pad * 2 + 18 + margin_b).max(56);
             state_l.borrow_mut().dock_reserved_bottom = reserved_h;
 
             let horiz_margins = ((pad + 10).max(14)) * 2;
+            let share_frac = (sec.tasks_share_pct.clamp(35, 92) as f32) / 100.0;
+            let est_side_w = (if show_launcher { l_cap_sz + 16 } else { 0 })
+                + (if show_sys {
+                    ((165.0 * sec.sys_scale).round() as i32)
+                        + if sec.sys_show_bat_text { 32 } else { 0 }
+                } else {
+                    0
+                })
+                + (if show_widgets { w_ic_sz + 18 } else { 0 })
+                + (if show_clock {
+                    (54.0 * sec.clock_scale).round() as i32
+                } else {
+                    0
+                })
+                + (if show_settings { s_cap_sz + 10 } else { 0 })
+                + (if sec.tray_mode == SectionMode::Visible {
+                    let n = if sec.tray_max_inline > 0 {
+                        sec.tray_max_inline
+                    } else {
+                        4
+                    };
+                    n * ((26.0 * sec.tray_scale).round() as i32) + 28
+                } else {
+                    34
+                })
+                + 72;
+
             if dock_w <= 0 {
-                // Compact auto mode: keeps the taskbar sleek with generous room for system widgets
-                // and NEVER exceeds `screen_w - 16` so KWin never leaks exclusive_zone onto adjacent monitors!
-                let safe_scroll_cap = (max_w - 520).max(140);
-                let compact_viewport = ((icon_sz + 18) * 9).clamp(140, safe_scroll_cap);
+                let safe_max = (max_w - est_side_w).clamp(140, (max_w - 110).max(160));
+                let desired = ((max_w as f32) * share_frac) as i32;
+                let viewport = desired.clamp(140, safe_max);
                 bar_l.set_size_request(-1, -1);
                 scroll_l.set_propagate_natural_width(true);
                 scroll_l.set_min_content_width(64);
-                scroll_l.set_max_content_width(compact_viewport);
+                scroll_l.set_max_content_width(viewport);
                 win_l.set_default_size(-1, -1);
             } else {
-                // Clamp strictly inside the primary monitor (`screen_w - 12`) so the dock NEVER
-                // spills even 1px into an adjacent monitor (which would apply a bottom strut to it!).
                 let target = dock_w.clamp(380, (screen_w - 12).max(380));
                 let inner_target = (target - horiz_margins).max(320);
+                let max_tasks_w = ((inner_target as f32) * share_frac)
+                    .round()
+                    .clamp(120.0, (inner_target - 80).max(120) as f32) as i32;
                 bar_l.set_size_request(inner_target, -1);
                 scroll_l.set_propagate_natural_width(false);
-                // Keep min_content_width small so `hexpand(true)` fills remaining space cleanly
-                // without EVER pushing the window wider than `target` or `screen_w`!
                 scroll_l.set_min_content_width(64);
-                scroll_l.set_max_content_width((inner_target - 180).max(120));
+                scroll_l.set_max_content_width(max_tasks_w);
                 win_l.set_default_size(target, -1);
             }
         })
@@ -1150,10 +1332,14 @@ pub fn build_taskbar(
         Rc::new(move || {
             let (pinned_ids, open_windows, icon_sz, show_titles) = {
                 let st = state_p.borrow();
+                let base_sz = st.config.dock_icon_size.clamp(18, 56) as f32;
+                let scaled = (base_sz * st.config.dock_sections.tasks_scale.clamp(0.70, 1.40))
+                    .round()
+                    .clamp(16.0, 58.0) as i32;
                 (
                     st.config.pinned_apps.clone(),
                     st.open_windows.clone(),
-                    st.config.dock_icon_size.clamp(18, 56),
+                    scaled,
                     st.config.show_window_titles,
                 )
             };
@@ -1677,11 +1863,13 @@ pub fn build_taskbar(
         st.on_windows_change.push(rebuild_tasks.clone());
         let apply_and_rebuild: Rc<dyn Fn()> = {
             let al = apply_layout.clone();
+            let rtr = rebuild_tray.clone();
             let rt = rebuild_tasks.clone();
             let g = glass_bg.clone();
             let ub = update_blur_css;
             Rc::new(move || {
                 al();
+                rtr();
                 rt();
                 ub();
                 g.queue_draw();

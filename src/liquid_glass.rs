@@ -354,6 +354,104 @@ fn default_live_passthrough() -> f32 {
 }
 
 /// Customizable configuration for the optional taskbar on secondary monitors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SectionMode {
+    /// Shown directly inside the taskbar
+    Visible,
+    /// Collapsed behind the Liquid Glass `▴` overflow drawer tab
+    Collapsed,
+    /// Hidden completely
+    Hidden,
+}
+
+impl Default for SectionMode {
+    fn default() -> Self {
+        Self::Visible
+    }
+}
+
+fn default_mode_visible() -> SectionMode {
+    SectionMode::Visible
+}
+
+fn default_scale_100() -> f32 {
+    1.0
+}
+
+fn default_tasks_share_pct() -> i32 {
+    70
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DockSectionsConfig {
+    #[serde(default = "default_mode_visible")]
+    pub launcher_mode: SectionMode,
+    #[serde(default = "default_scale_100")]
+    pub launcher_scale: f32,
+
+    /// Percentage of total taskbar width dedicated to pinned/open apps (35..92%)
+    #[serde(default = "default_tasks_share_pct")]
+    pub tasks_share_pct: i32,
+    #[serde(default = "default_scale_100")]
+    pub tasks_scale: f32,
+
+    #[serde(default = "default_mode_visible")]
+    pub tray_mode: SectionMode,
+    /// Max background tray icons shown directly in the bar when Visible (0 = all inline; 1..8 = show N + overflow `▴`)
+    #[serde(default)]
+    pub tray_max_inline: i32,
+    #[serde(default = "default_scale_100")]
+    pub tray_scale: f32,
+
+    #[serde(default = "default_mode_visible")]
+    pub sys_mode: SectionMode,
+    #[serde(default = "default_scale_100")]
+    pub sys_scale: f32,
+    #[serde(default = "default_true")]
+    pub sys_show_bat_text: bool,
+
+    #[serde(default = "default_mode_visible")]
+    pub widgets_mode: SectionMode,
+    #[serde(default = "default_scale_100")]
+    pub widgets_scale: f32,
+
+    #[serde(default = "default_mode_visible")]
+    pub clock_mode: SectionMode,
+    #[serde(default = "default_scale_100")]
+    pub clock_scale: f32,
+    #[serde(default = "default_true")]
+    pub clock_show_date: bool,
+
+    #[serde(default = "default_mode_visible")]
+    pub settings_mode: SectionMode,
+    #[serde(default = "default_scale_100")]
+    pub settings_scale: f32,
+}
+
+impl Default for DockSectionsConfig {
+    fn default() -> Self {
+        Self {
+            launcher_mode: SectionMode::Visible,
+            launcher_scale: 1.0,
+            tasks_share_pct: default_tasks_share_pct(),
+            tasks_scale: 1.0,
+            tray_mode: SectionMode::Visible,
+            tray_max_inline: 0,
+            tray_scale: 1.0,
+            sys_mode: SectionMode::Visible,
+            sys_scale: 1.0,
+            sys_show_bat_text: true,
+            widgets_mode: SectionMode::Visible,
+            widgets_scale: 1.0,
+            clock_mode: SectionMode::Visible,
+            clock_scale: 1.0,
+            clock_show_date: true,
+            settings_mode: SectionMode::Visible,
+            settings_scale: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SecondaryDockConfig {
     #[serde(default)]
@@ -433,6 +531,8 @@ pub struct ShellConfig {
     #[serde(default)]
     pub secondary_dock: SecondaryDockConfig,
     #[serde(default)]
+    pub dock_sections: DockSectionsConfig,
+    #[serde(default)]
     pub config_version: u32,
 }
 
@@ -466,6 +566,7 @@ impl Default for ShellConfig {
             launcher_sort: LauncherSort::NameAsc,
             monitor_connector: None,
             secondary_dock: SecondaryDockConfig::default(),
+            dock_sections: DockSectionsConfig::default(),
             config_version: 11,
         }
     }

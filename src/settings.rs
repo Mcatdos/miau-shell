@@ -1,7 +1,7 @@
 use crate::launch_anim::{evaluate_curve, LaunchAnimator};
 use crate::liquid_glass::{
-    blit_over, render_liquid_panel, AnimCurve, DispMapCache, GlassMaterial, LaunchColorMode,
-    LaunchStyle, LgType, Surface, CLASSIC_ID,
+    blit_over, render_liquid_panel, AnimCurve, DispMapCache, DockSectionsConfig, GlassMaterial,
+    LaunchColorMode, LaunchStyle, LgType, SectionMode, Surface, CLASSIC_ID,
 };
 use crate::plasma_import::{
     is_natsuki_pet_running, read_plasma_pinned_apps, trigger_natsuki_pirouette,
@@ -1271,6 +1271,315 @@ pub fn build_settings_window(
                 false,
                 |c, v| c.dock_margin_bottom = v,
             );
+
+            // 8b. Per-Section Sizing & Collapsible Overflow Tab (`▴`) Customization!
+            col_c.append(&make_section_label(
+                "Secciones de la barra (tamaño y pestañita desplegable ▴)",
+            ));
+            let sec_hint = gtk4::Label::new(Some(
+                "Elige cuánto espacio y tamaño tiene cada parte de la barra, o guárdala en una pestañita desplegable ▴ para dar más lugar a tus apps.",
+            ));
+            sec_hint.add_css_class("settings-subtext");
+            sec_hint.set_halign(gtk4::Align::Start);
+            sec_hint.set_wrap(true);
+            col_c.append(&sec_hint);
+
+            let cur_sec = state_c.borrow().config.dock_sections.clone();
+
+            // Quick layout presets for 1-click setup!
+            let sec_presets = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            sec_presets.set_margin_top(6);
+            sec_presets.set_margin_bottom(8);
+            let preset_defs: [(&str, fn() -> DockSectionsConfig); 3] = [
+                ("Máximo Apps (Compacto)", || DockSectionsConfig {
+                    launcher_mode: SectionMode::Visible,
+                    launcher_scale: 0.85,
+                    tasks_share_pct: 82,
+                    tasks_scale: 1.05,
+                    tray_mode: SectionMode::Collapsed,
+                    tray_max_inline: 0,
+                    tray_scale: 0.80,
+                    sys_mode: SectionMode::Visible,
+                    sys_scale: 0.82,
+                    sys_show_bat_text: false,
+                    widgets_mode: SectionMode::Collapsed,
+                    widgets_scale: 0.85,
+                    clock_mode: SectionMode::Visible,
+                    clock_scale: 0.85,
+                    clock_show_date: false,
+                    settings_mode: SectionMode::Visible,
+                    settings_scale: 0.85,
+                }),
+                ("Equilibrado", DockSectionsConfig::default),
+                ("Minimalista (todo en ▴)", || DockSectionsConfig {
+                    launcher_mode: SectionMode::Collapsed,
+                    launcher_scale: 0.90,
+                    tasks_share_pct: 88,
+                    tasks_scale: 1.05,
+                    tray_mode: SectionMode::Collapsed,
+                    tray_max_inline: 0,
+                    tray_scale: 0.85,
+                    sys_mode: SectionMode::Collapsed,
+                    sys_scale: 0.85,
+                    sys_show_bat_text: false,
+                    widgets_mode: SectionMode::Collapsed,
+                    widgets_scale: 0.85,
+                    clock_mode: SectionMode::Visible,
+                    clock_scale: 0.85,
+                    clock_show_date: false,
+                    settings_mode: SectionMode::Collapsed,
+                    settings_scale: 0.85,
+                }),
+            ];
+            for (lbl, make_preset) in preset_defs {
+                let b = gtk4::Button::with_label(lbl);
+                b.add_css_class("chip-btn");
+                let st = state_c.clone();
+                let reb = trigger_rebuild.clone();
+                b.connect_clicked(move |_| {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.config.dock_sections = make_preset();
+                        s.config.save();
+                    }
+                    notify_layout_change(&st);
+                    reb();
+                });
+                sec_presets.append(&b);
+            }
+            col_c.append(&sec_presets);
+
+            // Section 1: Applications (central strip)
+            col_c.append(&make_sub_label("1. Aplicaciones (fijadas y abiertas)"));
+            add_int_slider(
+                &col_c,
+                &state_c,
+                "Espacio asignado a Aplicaciones",
+                cur_sec.tasks_share_pct,
+                35,
+                92,
+                "%",
+                false,
+                |c, v| c.dock_sections.tasks_share_pct = v,
+            );
+            add_int_slider(
+                &col_c,
+                &state_c,
+                "Tamaño de iconos de Aplicaciones",
+                (cur_sec.tasks_scale * 100.0).round() as i32,
+                70,
+                140,
+                "%",
+                false,
+                |c, v| c.dock_sections.tasks_scale = (v as f32) / 100.0,
+            );
+
+            // Helper closure for adding a 3-mode row (En barra | Pestañita ▴ | Oculta)
+            let add_mode_row = |col: &gtk4::Box,
+                                title: &str,
+                                current: SectionMode,
+                                setter: fn(&mut DockSectionsConfig, SectionMode)| {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                row.set_margin_top(6);
+                row.set_margin_bottom(2);
+                let l = gtk4::Label::new(Some(title));
+                l.set_halign(gtk4::Align::Start);
+                l.set_hexpand(true);
+                l.add_css_class("slider-label");
+                row.append(&l);
+
+                for (mode, m_lbl) in [
+                    (SectionMode::Visible, "En barra"),
+                    (SectionMode::Collapsed, "Pestañita ▴"),
+                    (SectionMode::Hidden, "Oculta"),
+                ] {
+                    let b = gtk4::Button::with_label(m_lbl);
+                    b.add_css_class("chip-btn");
+                    if current == mode {
+                        b.add_css_class("chip-selected");
+                    }
+                    let st = state_c.clone();
+                    let reb = trigger_rebuild.clone();
+                    b.connect_clicked(move |_| {
+                        {
+                            let mut s = st.borrow_mut();
+                            setter(&mut s.config.dock_sections, mode);
+                            s.config.save();
+                        }
+                        notify_layout_change(&st);
+                        reb();
+                    });
+                    row.append(&b);
+                }
+                col.append(&row);
+            };
+
+            // Section 2: Tray (MiauMouse, GPU Screen Recorder, Discord...)
+            add_mode_row(
+                &col_c,
+                "2. Bandeja (MiauMouse, GPU Recorder...)",
+                cur_sec.tray_mode,
+                |ds, m| ds.tray_mode = m,
+            );
+            if cur_sec.tray_mode == SectionMode::Visible {
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Iconos de bandeja en barra (0 = todos; resto en ▴)",
+                    cur_sec.tray_max_inline,
+                    0,
+                    8,
+                    "",
+                    false,
+                    |c, v| c.dock_sections.tray_max_inline = v,
+                );
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Tamaño de iconos de bandeja",
+                    (cur_sec.tray_scale * 100.0).round() as i32,
+                    60,
+                    135,
+                    "%",
+                    false,
+                    |c, v| c.dock_sections.tray_scale = (v as f32) / 100.0,
+                );
+            }
+
+            // Section 3: System Indicators (Internet, Audio, BT, Battery, Notifications)
+            add_mode_row(
+                &col_c,
+                "3. Sistema (Red, Audio, BT, Batería, Avisos)",
+                cur_sec.sys_mode,
+                |ds, m| ds.sys_mode = m,
+            );
+            if cur_sec.sys_mode == SectionMode::Visible {
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Tamaño de indicadores del sistema",
+                    (cur_sec.sys_scale * 100.0).round() as i32,
+                    65,
+                    135,
+                    "%",
+                    false,
+                    |c, v| c.dock_sections.sys_scale = (v as f32) / 100.0,
+                );
+                col_c.append(&make_switch_row(
+                    "Mostrar % junto al icono de batería",
+                    cur_sec.sys_show_bat_text,
+                    {
+                        let st = state_c.clone();
+                        move |active| {
+                            {
+                                let mut s = st.borrow_mut();
+                                s.config.dock_sections.sys_show_bat_text = active;
+                                s.config.save();
+                            }
+                            notify_layout_change(&st);
+                        }
+                    },
+                ));
+            }
+
+            // Section 4: Launcher (Home button)
+            add_mode_row(
+                &col_c,
+                "4. Botón Inicio (Cajón de apps)",
+                cur_sec.launcher_mode,
+                |ds, m| ds.launcher_mode = m,
+            );
+            if cur_sec.launcher_mode == SectionMode::Visible {
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Tamaño botón Inicio",
+                    (cur_sec.launcher_scale * 100.0).round() as i32,
+                    65,
+                    135,
+                    "%",
+                    false,
+                    |c, v| c.dock_sections.launcher_scale = (v as f32) / 100.0,
+                );
+            }
+
+            // Section 5: Widgets button
+            add_mode_row(
+                &col_c,
+                "5. Botón de Widgets",
+                cur_sec.widgets_mode,
+                |ds, m| ds.widgets_mode = m,
+            );
+            if cur_sec.widgets_mode == SectionMode::Visible {
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Tamaño botón Widgets",
+                    (cur_sec.widgets_scale * 100.0).round() as i32,
+                    65,
+                    135,
+                    "%",
+                    false,
+                    |c, v| c.dock_sections.widgets_scale = (v as f32) / 100.0,
+                );
+            }
+
+            // Section 6: Clock & Date
+            add_mode_row(
+                &col_c,
+                "6. Reloj y Fecha",
+                cur_sec.clock_mode,
+                |ds, m| ds.clock_mode = m,
+            );
+            if cur_sec.clock_mode == SectionMode::Visible {
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Tamaño del reloj",
+                    (cur_sec.clock_scale * 100.0).round() as i32,
+                    70,
+                    135,
+                    "%",
+                    false,
+                    |c, v| c.dock_sections.clock_scale = (v as f32) / 100.0,
+                );
+                col_c.append(&make_switch_row(
+                    "Mostrar fecha debajo de la hora",
+                    cur_sec.clock_show_date,
+                    {
+                        let st = state_c.clone();
+                        move |active| {
+                            {
+                                let mut s = st.borrow_mut();
+                                s.config.dock_sections.clock_show_date = active;
+                                s.config.save();
+                            }
+                            notify_layout_change(&st);
+                        }
+                    },
+                ));
+            }
+
+            // Section 7: Settings button
+            add_mode_row(
+                &col_c,
+                "7. Botón de Ajustes",
+                cur_sec.settings_mode,
+                |ds, m| ds.settings_mode = m,
+            );
+            if cur_sec.settings_mode == SectionMode::Visible {
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Tamaño botón Ajustes",
+                    (cur_sec.settings_scale * 100.0).round() as i32,
+                    65,
+                    135,
+                    "%",
+                    false,
+                    |c, v| c.dock_sections.settings_scale = (v as f32) / 100.0,
+                );
+            }
 
             // KDE icon theme sync row
             let kde_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);

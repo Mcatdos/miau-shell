@@ -8,6 +8,7 @@ mod launch_anim;
 mod launcher;
 mod liquid_glass;
 mod notifications;
+mod overflow_drawer;
 mod plasma_import;
 mod plasmoids;
 mod quick_panel;
@@ -1028,6 +1029,76 @@ gridview.launcher-grid > child:selected {
     background: rgba(248, 250, 255, 0.85);
     border-color: rgba(15, 23, 42, 0.16);
 }
+
+/* ── Collapsible Overflow Tab (`▴`) + Per-Section Compact Scales ── */
+.dock-overflow-tab {
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 9999px;
+    padding: 3px 7px;
+    min-width: 24px;
+    min-height: 24px;
+    color: #FFFFFF;
+    transition: background 120ms ease, transform 130ms ease;
+}
+
+.dock-overflow-tab:hover {
+    background: rgba(56, 189, 248, 0.34);
+    border-color: rgba(125, 211, 252, 0.72);
+    transform: translateY(-2px) scale(1.06);
+}
+
+.light-glass-text .dock-overflow-tab {
+    background: rgba(15, 23, 42, 0.10);
+    border-color: rgba(15, 23, 42, 0.18);
+    color: #0F172A;
+}
+
+.dock-overflow-lbl {
+    font-size: 11px;
+    font-weight: 800;
+}
+
+.overflow-item-btn {
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    padding: 6px 8px;
+}
+
+.overflow-item-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+}
+
+.light-glass-text .overflow-item-btn:hover {
+    background: rgba(15, 23, 42, 0.08);
+}
+
+.sys-pill-compact {
+    padding: 1px 4px;
+}
+
+.sys-pill-compact .sys-btn {
+    padding: 2px 4px;
+    min-width: 20px;
+    min-height: 22px;
+}
+
+.dock-clock-sm .dock-time {
+    font-size: 11px;
+}
+
+.dock-clock-sm .dock-date {
+    font-size: 9px;
+}
+
+.dock-clock-lg .dock-time {
+    font-size: 16px;
+}
+
+.dock-clock-lg .dock-date {
+    font-size: 11px;
+}
 "#;
 
 fn detect_primary_monitor(preferred_connector: Option<&str>) -> (Option<gdk::Monitor>, i32, i32, u32, u32) {
@@ -1123,6 +1194,8 @@ fn main() {
             primary_mon.as_ref(),
             notif_center.clone(),
         );
+        let overflow_drawer =
+            overflow_drawer::OverflowDrawer::new(app, shared.clone(), primary_mon.as_ref());
         let animator =
             launch_anim::LaunchAnimator::new(app, shared.clone(), primary_mon.as_ref());
 
@@ -1238,6 +1311,7 @@ fn main() {
             primary_mon.as_ref(),
             ctx_menu.clone(),
             quick_panel.clone(),
+            overflow_drawer.clone(),
             notif_center.clone(),
             animator.clone(),
             on_toggle_launcher.clone(),
