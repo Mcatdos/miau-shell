@@ -29,6 +29,7 @@ pub fn build_taskbar(
     app: &gtk4::Application,
     state: SharedState,
     monitor: Option<&gdk::Monitor>,
+    tray_mgr: TrayManager,
     ctx_menu: GlassContextMenu,
     quick_panel: QuickPanel,
     overflow_drawer: OverflowDrawer,
@@ -404,7 +405,7 @@ pub fn build_taskbar(
 
     // 2b. System Tray (StatusNotifierItem + DBusMenu: MiauMouse, GPU Screen Recorder, Discord, etc.)
     //     + Collapsible Liquid Glass Overflow Tab `▴` for tray & any collapsed sections!
-    let tray_mgr = TrayManager::new();
+    //     Uses the single shared `tray_mgr` instance across all monitors!
     let tray_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     tray_box.add_css_class("tray-box");
     tray_box.set_valign(gtk4::Align::Center);
@@ -2098,6 +2099,7 @@ pub fn build_secondary_taskbar(
     state: SharedState,
     monitor: &gdk::Monitor,
     connector: String,
+    tray_mgr: TrayManager,
     ctx_menu: GlassContextMenu,
     animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
@@ -2215,8 +2217,7 @@ pub fn build_secondary_taskbar(
     sep2.add_css_class("dock-sep");
     bar.append(&sep2);
 
-    // 3. Optional Tray
-    let tray_mgr = TrayManager::new();
+    // 3. Optional Tray (reuses single shared `tray_mgr` -> 0 duplicate D-Bus calls!)
     let tray_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     tray_box.add_css_class("tray-box");
     tray_box.set_valign(gtk4::Align::Center);
@@ -2251,16 +2252,22 @@ pub fn build_secondary_taskbar(
     {
         let tl = time_lbl.downgrade();
         let dl = date_lbl.downgrade();
+        let ww = win.downgrade();
         let tick = move || -> bool {
-            let (Some(t), Some(d)) = (tl.upgrade(), dl.upgrade()) else {
+            let (Some(w), Some(t), Some(d)) = (ww.upgrade(), tl.upgrade(), dl.upgrade()) else {
                 return false;
             };
+            if !w.is_visible() {
+                return true;
+            }
             let now = Local::now();
             t.set_text(&now.format("%H:%M").to_string());
             d.set_text(&now.format("%d/%m").to_string());
             true
         };
-        tick();
+        let now = Local::now();
+        time_lbl.set_text(&now.format("%H:%M").to_string());
+        date_lbl.set_text(&now.format("%d/%m").to_string());
         glib::timeout_add_seconds_local(1, move || {
             if tick() {
                 glib::ControlFlow::Continue
@@ -2307,6 +2314,7 @@ pub fn build_secondary_taskbar(
         let clk_r = clock_box.clone();
         let set_r = settings_btn.clone();
         let glass_r = glass_bg.clone();
+        let cache_r = tex_cache.clone();
         let menu_r = ctx_menu.clone();
         let anim_r = animator.clone();
         let conn_r = connector.clone();
@@ -2340,6 +2348,13 @@ pub fn build_secondary_taskbar(
                     win_r.set_exclusive_zone(0);
                 }
                 win_r.set_visible(false);
+                *cache_r.borrow_mut() = None;
+                while let Some(c) = strip_r.first_child() {
+                    strip_r.remove(&c);
+                }
+                while let Some(c) = tray_r.first_child() {
+                    tray_r.remove(&c);
+                }
                 return;
             }
             if gtk4_layer_shell::is_supported() {

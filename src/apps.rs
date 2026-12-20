@@ -110,6 +110,7 @@ impl AppCategory {
 pub struct DesktopApp {
     pub id: String,
     pub name: String,
+    pub name_lower: String,
     pub generic_name: String,
     pub comment: String,
     pub exec: String,
@@ -118,6 +119,7 @@ pub struct DesktopApp {
     pub terminal: bool,
     pub categories: String,
     pub category: AppCategory,
+    pub search_haystack: String,
     /// Unix timestamp (seconds) of the newest modification between the `.desktop` file
     /// and its target executable (tracks install / update date).
     pub modified_secs: u64,
@@ -191,16 +193,12 @@ impl DesktopApp {
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim().to_lowercase();
+        let q = query.trim();
         if q.is_empty() {
             return true;
         }
-        self.name.to_lowercase().contains(&q)
-            || self.generic_name.to_lowercase().contains(&q)
-            || self.comment.to_lowercase().contains(&q)
-            || self.exec.to_lowercase().contains(&q)
-            || self.categories.to_lowercase().contains(&q)
-            || self.category.section_label().to_lowercase().contains(&q)
+        let q_low = q.to_lowercase();
+        self.search_haystack.contains(&q_low)
     }
 
     pub fn formatted_date(&self) -> String {
@@ -230,7 +228,7 @@ pub fn scan_applications() -> Vec<DesktopApp> {
         collect_desktop_files(&dir, &dir, &mut seen_ids, &mut apps);
     }
 
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     apps
 }
 
@@ -345,9 +343,21 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
     let bin_mtime = exec_binary_mtime(&exec);
     let modified_secs = desktop_mtime.max(bin_mtime);
 
+    let name_lower = name.to_lowercase();
+    let search_haystack = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        name_lower,
+        generic_name.to_lowercase(),
+        comment.to_lowercase(),
+        exec.to_lowercase(),
+        categories.to_lowercase(),
+        category.section_label().to_lowercase()
+    );
+
     Some(DesktopApp {
         id,
         name,
+        name_lower,
         generic_name,
         comment,
         exec,
@@ -356,6 +366,7 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
         terminal,
         categories,
         category,
+        search_haystack,
         modified_secs,
     })
 }
@@ -456,16 +467,12 @@ fn strip_field_codes(exec: &str) -> String {
 }
 
 fn find_terminal() -> &'static str {
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
     for term in ["konsole", "kitty", "alacritty", "foot", "wezterm", "xterm"] {
-        if Command::new("which")
-            .arg(term)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return term;
+        for dir in std::env::split_paths(&path_env) {
+            if dir.join(term).is_file() {
+                return term;
+            }
         }
     }
     "xterm"

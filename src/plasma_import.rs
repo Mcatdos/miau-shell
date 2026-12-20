@@ -131,9 +131,21 @@ pub fn is_natsuki_pet_running() -> bool {
         .unwrap_or(false)
 }
 
-/// Calls Natsuki Pet's D-Bus `pirouette` method as a fun live connection test!
+/// Calls Natsuki Pet's D-Bus `pirouette` method natively via GIO (0 subprocesses, 0 zombies!).
 pub fn trigger_natsuki_pirouette() {
-    let _ = Command::new("qdbus6")
-        .args(["org.natsuki.Pet", "/Pet", "org.natsuki.Pet.pirouette"])
-        .spawn();
+    use gtk4::gio;
+    if let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        conn.call(
+            Some("org.natsuki.Pet"),
+            "/Pet",
+            "org.natsuki.Pet",
+            "pirouette",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            500,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
 }

@@ -12,15 +12,44 @@ pub struct KdePlasmoidInfo {
 }
 
 impl KdePlasmoidInfo {
-    /// Launches this KDE Plasma 6 widget standalone via `plasmawindowed`.
+    /// Launches this KDE Plasma 6 widget standalone via `plasmawindowed` in its own
+    /// systemd user scope (0 zombies, 0 command injection!).
     pub fn launch(&self) {
-        let _ = Command::new("sh")
-            .arg("-c")
-            .arg(format!("setsid -f plasmawindowed {} >/dev/null 2>&1", self.plugin_id))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let pid = self.plugin_id.clone();
+        std::thread::spawn(move || {
+            let ok = Command::new("systemd-run")
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--",
+                    "sh",
+                    "-c",
+                    "setsid -f plasmawindowed \"$1\" >/dev/null 2>&1",
+                    "_",
+                    &pid,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = Command::new("sh")
+                    .args([
+                        "-c",
+                        "setsid -f plasmawindowed \"$1\" >/dev/null 2>&1",
+                        "_",
+                        &pid,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
     }
 }
 

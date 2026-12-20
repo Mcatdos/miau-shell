@@ -45,6 +45,7 @@ pub struct AudioSnapshot {
 fn run_cmd_stdout(prog: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(prog)
         .args(args)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -766,6 +767,14 @@ pub fn fetch_bluetooth_snapshot() -> BluetoothSnapshot {
         .lines()
         .any(|l| l.trim().eq_ignore_ascii_case("Powered: yes"));
 
+    if !powered {
+        return BluetoothSnapshot {
+            available: true,
+            powered: false,
+            devices: Vec::new(),
+        };
+    }
+
     let mut connected_macs = std::collections::HashSet::new();
     if let Some(conn) = run_cmd_stdout("bluetoothctl", &["devices", "Connected"]) {
         for line in conn.lines() {
@@ -799,6 +808,22 @@ pub fn fetch_bluetooth_snapshot() -> BluetoothSnapshot {
         powered,
         devices,
     }
+}
+
+fn fetch_bt_summary_fast() -> (bool, bool, usize) {
+    let Some(show) = run_cmd_stdout("bluetoothctl", &["show"]) else {
+        return (false, false, 0);
+    };
+    let powered = show
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("Powered: yes"));
+    if !powered {
+        return (true, false, 0);
+    }
+    let connected = run_cmd_stdout("bluetoothctl", &["devices", "Connected"])
+        .map(|s| s.lines().filter(|l| l.starts_with("Device ")).count())
+        .unwrap_or(0);
+    (true, true, connected)
 }
 
 pub fn set_bt_power(on: bool) {
@@ -1057,8 +1082,7 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
         ),
     };
 
-    let bt = fetch_bluetooth_snapshot();
-    let bt_connected_count = bt.devices.iter().filter(|d| d.connected).count();
+    let (bt_available, bt_powered, bt_connected_count) = fetch_bt_summary_fast();
 
     TrayStatusSummary {
         vol_pct,
@@ -1070,8 +1094,8 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
         bat_charging,
         bat_tooltip,
         power_profile,
-        bt_available: bt.available,
-        bt_powered: bt.powered,
+        bt_available,
+        bt_powered,
         bt_connected_count,
     }
 }

@@ -6,7 +6,7 @@ use crate::liquid_glass::{
 };
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_visual_change,
-    notify_widgets_change, rgb_buf_to_texture, trim_heap, SharedState,
+    notify_widgets_change, rgb_buf_to_texture, schedule_config_save, trim_heap, SharedState,
 };
 use chrono::Local;
 use gtk4::glib;
@@ -1001,33 +1001,63 @@ fn build_single_desktop_widget(
 
             let tl_w = track_l.downgrade();
             let al_w = artist_l.downgrade();
-            let update_media = move || -> bool {
-                let (Some(tl), Some(al)) = (tl_w.upgrade(), al_w.upgrade()) else {
+            let media_busy = Rc::new(Cell::new(false));
+            let trigger_media_poll = move || -> bool {
+                if tl_w.upgrade().is_none() || al_w.upgrade().is_none() {
                     return false;
-                };
-                let out = Command::new("playerctl")
-                    .args(["metadata", "--format", "{{title}}\n{{artist}}"])
-                    .output();
-                if let Ok(o) = out {
-                    if o.status.success() {
-                        let s = String::from_utf8_lossy(&o.stdout);
-                        let mut lines = s.lines();
-                        let t = lines.next().unwrap_or("").trim();
-                        let a = lines.next().unwrap_or("").trim();
-                        if !t.is_empty() {
-                            tl.set_text(t);
-                            al.set_text(a);
-                            return true;
-                        }
-                    }
                 }
-                tl.set_text("Sin reproducción");
-                al.set_text("Inicia música o video");
+                if media_busy.get() {
+                    return true;
+                }
+                media_busy.set(true);
+                let busy_c = media_busy.clone();
+                let tl_c = tl_w.clone();
+                let al_c = al_w.clone();
+                let (tx, rx) = std::sync::mpsc::channel::<Option<(String, String)>>();
+                std::thread::spawn(move || {
+                    let res = Command::new("playerctl")
+                        .args(["metadata", "--format", "{{title}}\n{{artist}}"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .and_then(|o| {
+                            if !o.status.success() {
+                                return None;
+                            }
+                            let s = String::from_utf8_lossy(&o.stdout);
+                            let mut lines = s.lines();
+                            let t = lines.next().unwrap_or("").trim().to_string();
+                            let a = lines.next().unwrap_or("").trim().to_string();
+                            if t.is_empty() { None } else { Some((t, a)) }
+                        });
+                    let _ = tx.send(res);
+                });
+                glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
+                    Ok(res) => {
+                        busy_c.set(false);
+                        if let (Some(tl), Some(al)) = (tl_c.upgrade(), al_c.upgrade()) {
+                            if let Some((t, a)) = res {
+                                tl.set_text(&t);
+                                al.set_text(&a);
+                            } else {
+                                tl.set_text("Sin reproducción");
+                                al.set_text("Inicia música o video");
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(_) => {
+                        busy_c.set(false);
+                        glib::ControlFlow::Break
+                    }
+                });
                 true
             };
-            update_media();
+            trigger_media_poll();
             glib::timeout_add_seconds_local(2, move || {
-                if update_media() {
+                if trigger_media_poll() {
                     glib::ControlFlow::Continue
                 } else {
                     glib::ControlFlow::Break
@@ -1046,6 +1076,7 @@ fn build_single_desktop_widget(
             tv.buffer().connect_changed(move |buf| {
                 let t = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
                 st_n.borrow_mut().update_note_widget(&wid, t);
+                schedule_config_save(&st_n);
             });
             let sc = gtk4::ScrolledWindow::builder()
                 .vexpand(true)
@@ -1091,7 +1122,9 @@ fn build_single_desktop_widget(
                             "--",
                             "sh",
                             "-c",
-                            &format!("setsid -f plasmawindowed {p} >/dev/null 2>&1"),
+                            "setsid -f plasmawindowed \"$1\" >/dev/null 2>&1",
+                            "_",
+                            &p,
                         ])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -1101,8 +1134,12 @@ fn build_single_desktop_widget(
                         .unwrap_or(false);
                     if !ok {
                         let _ = Command::new("sh")
-                            .arg("-c")
-                            .arg(format!("setsid -f plasmawindowed {p} >/dev/null 2>&1"))
+                            .args([
+                                "-c",
+                                "setsid -f plasmawindowed \"$1\" >/dev/null 2>&1",
+                                "_",
+                                &p,
+                            ])
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
@@ -1470,8 +1507,11 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
 // ------------------------------------------------------------------ system stats helpers
 
 fn read_cpu_totals() -> (u64, u64) {
-    if let Ok(text) = fs::read_to_string("/proc/stat") {
-        if let Some(line) = text.lines().next() {
+    use std::io::BufRead;
+    if let Ok(file) = fs::File::open("/proc/stat") {
+        let mut line = String::new();
+        let mut reader = std::io::BufReader::new(file);
+        if reader.read_line(&mut line).is_ok() {
             let nums: Vec<u64> = line
                 .split_whitespace()
                 .skip(1)
@@ -1550,10 +1590,13 @@ fn read_battery_summary() -> String {
 }
 
 fn run_playerctl(cmd: &str) {
-    let _ = Command::new("playerctl")
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let arg = cmd.to_string();
+    std::thread::spawn(move || {
+        let _ = Command::new("playerctl")
+            .arg(&arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
 }

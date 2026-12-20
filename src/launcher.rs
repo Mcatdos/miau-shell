@@ -727,16 +727,16 @@ pub fn build_launcher(
 
             match active_sort {
                 LauncherSort::NameAsc => {
-                    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                    list.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
                 }
                 LauncherSort::NameDesc => {
-                    list.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase()));
+                    list.sort_by(|a, b| b.name_lower.cmp(&a.name_lower));
                 }
                 LauncherSort::Recent => {
                     list.sort_by(|a, b| {
                         b.modified_secs
                             .cmp(&a.modified_secs)
-                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                            .then_with(|| a.name_lower.cmp(&b.name_lower))
                     });
                 }
                 LauncherSort::Category => {
@@ -744,7 +744,7 @@ pub fn build_launcher(
                         a.category
                             .short_label()
                             .cmp(b.category.short_label())
-                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                            .then_with(|| a.name_lower.cmp(&b.name_lower))
                     });
                 }
             }

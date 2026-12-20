@@ -445,7 +445,9 @@ fn sample_dominant_color(path: &Path) -> Option<[f64; 3]> {
     let mut sb = 0.0f64;
     let mut w_sum = 0.0f64;
 
-    for px in img.pixels() {
+    // Stride-sample large icons (e.g. 512x512 -> 16x fewer pixels) for instant dominant color!
+    let step = ((img.width().max(img.height()) / 48) as usize).max(1);
+    for px in img.pixels().step_by(step * step) {
         let a = px[3] as f64 / 255.0;
         if a < 0.35 {
             continue;

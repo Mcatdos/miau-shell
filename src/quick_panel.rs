@@ -916,35 +916,46 @@ impl QuickPanel {
         let target_ssid: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
         {
             let ssid_c = target_ssid.clone();
-            let entry_c = pw_entry.clone();
-            let st_l = status_lbl.clone();
-            let pb = pw_box.clone();
+            let entry_w = pw_entry.downgrade();
+            let st_w = status_lbl.downgrade();
+            let pb_w = pw_box.downgrade();
             let p = self.clone();
             let do_connect = Rc::new(move || {
                 let s = ssid_c.borrow().clone();
+                let Some(entry_c) = entry_w.upgrade() else {
+                    return;
+                };
                 let pw = entry_c.text().to_string();
                 if s.is_empty() {
                     return;
                 }
-                st_l.set_text(&format!("Conectando a {s}..."));
-                st_l.set_visible(true);
+                if let Some(st_l) = st_w.upgrade() {
+                    st_l.set_text(&format!("Conectando a {s}..."));
+                    st_l.set_visible(true);
+                }
                 let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
                 sys_control::connect_wifi_async(s, Some(pw), move |r| {
                     let _ = tx.send(r);
                 });
-                let st_l2 = st_l.clone();
-                let pb2 = pb.clone();
+                let st_w2 = st_w.clone();
+                let pb_w2 = pb_w.clone();
                 let p2 = p.clone();
                 glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
                     Ok(Ok(())) => {
-                        pb2.set_visible(false);
-                        st_l2.set_text("Conectado correctamente");
+                        if let Some(pb2) = pb_w2.upgrade() {
+                            pb2.set_visible(false);
+                        }
+                        if let Some(st_l2) = st_w2.upgrade() {
+                            st_l2.set_text("Conectado correctamente");
+                        }
                         p2.load_network_tab(false);
                         glib::ControlFlow::Break
                     }
                     Ok(Err(e)) => {
-                        st_l2.set_text(&e);
-                        st_l2.set_visible(true);
+                        if let Some(st_l2) = st_w2.upgrade() {
+                            st_l2.set_text(&e);
+                            st_l2.set_visible(true);
+                        }
                         glib::ControlFlow::Break
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -1241,11 +1252,24 @@ impl QuickPanel {
             pct_lbl.set_xalign(1.0);
 
             {
-                let pl = pct_lbl.clone();
+                let pl = pct_lbl.downgrade();
+                let pending_br = Rc::new(Cell::new(br));
+                let br_gen = Rc::new(Cell::new(0u64));
                 scale.connect_value_changed(move |s| {
                     let v = s.value().round() as u32;
-                    pl.set_text(&format!("{v}%"));
-                    sys_control::set_brightness_pct(v);
+                    if let Some(lbl) = pl.upgrade() {
+                        lbl.set_text(&format!("{v}%"));
+                    }
+                    pending_br.set(v);
+                    let g = br_gen.get().wrapping_add(1);
+                    br_gen.set(g);
+                    let pb = pending_br.clone();
+                    let bg = br_gen.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(35), move || {
+                        if bg.get() == g {
+                            sys_control::set_brightness_pct(pb.get());
+                        }
+                    });
                 });
             }
             brow.append(&scale);
@@ -1452,78 +1476,99 @@ impl QuickPanel {
     fn load_notifications_tab(&self) {
         self.clear_body();
 
-        // 1. Live MPRIS media controls card (if Brave/Spotify/etc. is active)
-        if let Some(media) = sys_control::fetch_mpris_info() {
-            let mcard = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            mcard.add_css_class("qp-card");
-            mcard.add_css_class("qp-card-active");
-
-            let mic = gtk4::Image::from_icon_name("audio-x-generic-symbolic");
-            mic.set_pixel_size(22);
-            mcard.append(&mic);
-
-            let mcol = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-            mcol.set_hexpand(true);
-            let t = gtk4::Label::new(Some(if media.title.is_empty() {
-                &media.player_name
-            } else {
-                &media.title
-            }));
-            t.add_css_class("qp-item-title");
-            t.set_halign(gtk4::Align::Start);
-            t.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            mcol.append(&t);
-
-            let sub_s = if media.artist.is_empty() {
-                media.player_name.clone()
-            } else {
-                format!("{} · {}", media.artist, media.player_name)
-            };
-            let s = gtk4::Label::new(Some(&sub_s));
-            s.add_css_class("qp-muted-sm");
-            s.set_halign(gtk4::Align::Start);
-            s.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            mcol.append(&s);
-            mcard.append(&mcol);
-
-            let prev = gtk4::Button::new();
-            prev.add_css_class("qp-icon-btn");
-            prev.set_icon_name("media-skip-backward-symbolic");
-            {
-                let b = media.bus_name.clone();
-                prev.connect_clicked(move |_| sys_control::mpris_action(&b, "Previous"));
-            }
-            let play = gtk4::Button::new();
-            play.add_css_class("qp-icon-btn");
-            play.set_icon_name(if media.status == "Playing" {
-                "media-playback-pause-symbolic"
-            } else {
-                "media-playback-start-symbolic"
+        // 1. Async MPRIS media controls placeholder (0ms UI block while querying D-Bus!)
+        let media_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        self.body_box.append(&media_slot);
+        {
+            let slot_w = media_slot.downgrade();
+            let p_m = self.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<Option<sys_control::MediaInfo>>();
+            std::thread::spawn(move || {
+                let _ = tx.send(sys_control::fetch_mpris_info());
             });
-            {
-                let b = media.bus_name.clone();
-                let p = self.clone();
-                play.connect_clicked(move |_| {
-                    sys_control::mpris_action(&b, "PlayPause");
-                    let p2 = p.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                        if p2.is_visible() && p2.active_tab.get() == QuickTab::Notifications {
-                            p2.load_notifications_tab();
+            glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
+                Ok(Some(media)) => {
+                    if let Some(slot) = slot_w.upgrade() {
+                        if p_m.is_visible() && p_m.active_tab.get() == QuickTab::Notifications {
+                            let mcard = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                            mcard.add_css_class("qp-card");
+                            mcard.add_css_class("qp-card-active");
+
+                            let mic = gtk4::Image::from_icon_name("audio-x-generic-symbolic");
+                            mic.set_pixel_size(22);
+                            mcard.append(&mic);
+
+                            let mcol = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                            mcol.set_hexpand(true);
+                            let t = gtk4::Label::new(Some(if media.title.is_empty() {
+                                &media.player_name
+                            } else {
+                                &media.title
+                            }));
+                            t.add_css_class("qp-item-title");
+                            t.set_halign(gtk4::Align::Start);
+                            t.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                            mcol.append(&t);
+
+                            let sub_s = if media.artist.is_empty() {
+                                media.player_name.clone()
+                            } else {
+                                format!("{} · {}", media.artist, media.player_name)
+                            };
+                            let s = gtk4::Label::new(Some(&sub_s));
+                            s.add_css_class("qp-muted-sm");
+                            s.set_halign(gtk4::Align::Start);
+                            s.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                            mcol.append(&s);
+                            mcard.append(&mcol);
+
+                            let prev = gtk4::Button::new();
+                            prev.add_css_class("qp-icon-btn");
+                            prev.set_icon_name("media-skip-backward-symbolic");
+                            {
+                                let b = media.bus_name.clone();
+                                prev.connect_clicked(move |_| sys_control::mpris_action(&b, "Previous"));
+                            }
+                            let play = gtk4::Button::new();
+                            play.add_css_class("qp-icon-btn");
+                            play.set_icon_name(if media.status == "Playing" {
+                                "media-playback-pause-symbolic"
+                            } else {
+                                "media-playback-start-symbolic"
+                            });
+                            {
+                                let b = media.bus_name.clone();
+                                let p = p_m.clone();
+                                play.connect_clicked(move |_| {
+                                    sys_control::mpris_action(&b, "PlayPause");
+                                    let p2 = p.clone();
+                                    glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                                        if p2.is_visible() && p2.active_tab.get() == QuickTab::Notifications {
+                                            p2.load_notifications_tab();
+                                        }
+                                    });
+                                });
+                            }
+                            let next = gtk4::Button::new();
+                            next.add_css_class("qp-icon-btn");
+                            next.set_icon_name("media-skip-forward-symbolic");
+                            {
+                                let b = media.bus_name.clone();
+                                next.connect_clicked(move |_| sys_control::mpris_action(&b, "Next"));
+                            }
+                            mcard.append(&prev);
+                            mcard.append(&play);
+                            mcard.append(&next);
+                            slot.append(&mcard);
                         }
-                    });
-                });
-            }
-            let next = gtk4::Button::new();
-            next.add_css_class("qp-icon-btn");
-            next.set_icon_name("media-skip-forward-symbolic");
-            {
-                let b = media.bus_name.clone();
-                next.connect_clicked(move |_| sys_control::mpris_action(&b, "Next"));
-            }
-            mcard.append(&prev);
-            mcard.append(&play);
-            mcard.append(&next);
-            self.body_box.append(&mcard);
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
         }
 
         // 2. DND switch + Clear All header
@@ -1674,6 +1719,9 @@ where
         let pl = pct_lbl.downgrade();
         let mb = mute_btn.downgrade();
         let mc = muted_cell.clone();
+        let on_vol = Rc::new(on_volume);
+        let pending_v = Rc::new(Cell::new(initial_pct));
+        let vol_gen = Rc::new(Cell::new(0u64));
         scale.connect_value_changed(move |s| {
             let v = s.value().round() as u32;
             if let Some(lbl) = pl.upgrade() {
@@ -1682,7 +1730,18 @@ where
             if let Some(btn) = mb.upgrade() {
                 btn.set_icon_name(icon_for(v, mc.get(), is_mic));
             }
-            on_volume(v);
+            // Coalesce rapid slider drag events (35ms trailing) -> zero pactl process storm!
+            pending_v.set(v);
+            let g = vol_gen.get().wrapping_add(1);
+            vol_gen.set(g);
+            let pv = pending_v.clone();
+            let vg = vol_gen.clone();
+            let cb = on_vol.clone();
+            glib::timeout_add_local_once(Duration::from_millis(35), move || {
+                if vg.get() == g {
+                    cb(pv.get());
+                }
+            });
         });
     }
 

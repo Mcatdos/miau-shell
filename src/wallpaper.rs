@@ -177,8 +177,9 @@ pub fn soft_of(sharp: &RgbBuf) -> RgbBuf {
     let w = (sharp.w / 3).max(8);
     let h = (sharp.h / 3).max(8);
     let mut small = scale_buf(sharp, w, h);
+    let mut tmp = vec![0u8; small.data.len()];
     for _ in 0..2 {
-        box_blur_rgb(&mut small.data, w as usize, h as usize, 1);
+        box_blur_rgb(&mut small.data, &mut tmp, w as usize, h as usize, 1);
     }
     small
 }
@@ -188,8 +189,9 @@ pub fn blur_of(sharp: &RgbBuf) -> RgbBuf {
     let w = (sharp.w / 8).max(8);
     let h = (sharp.h / 8).max(8);
     let mut small = scale_buf(sharp, w, h);
+    let mut tmp = vec![0u8; small.data.len()];
     for _ in 0..3 {
-        box_blur_rgb(&mut small.data, w as usize, h as usize, 4);
+        box_blur_rgb(&mut small.data, &mut tmp, w as usize, h as usize, 4);
     }
     for px in small.data.chunks_exact_mut(3) {
         let r = px[0] as f32 / 255.0;
@@ -207,9 +209,9 @@ pub fn blur_of(sharp: &RgbBuf) -> RgbBuf {
     small
 }
 
-fn box_blur_rgb(px: &mut [u8], w: usize, h: usize, r: usize) {
-    let mut tmp = vec![0u8; px.len()];
+fn box_blur_rgb(px: &mut [u8], tmp: &mut [u8], w: usize, h: usize, r: usize) {
     let div = (2 * r + 1) as i32;
+    let inv_div = ((1 << 16) + div / 2) / div;
     let r_i = r as i32;
     let w_i = w as i32;
     let h_i = h as i32;
@@ -228,9 +230,9 @@ fn box_blur_rgb(px: &mut [u8], w: usize, h: usize, r: usize) {
         }
         for x in 0..w {
             let out_idx = (row + x) * 3;
-            tmp[out_idx] = (sr / div) as u8;
-            tmp[out_idx + 1] = (sg / div) as u8;
-            tmp[out_idx + 2] = (sb / div) as u8;
+            tmp[out_idx] = ((sr * inv_div) >> 16) as u8;
+            tmp[out_idx + 1] = ((sg * inv_div) >> 16) as u8;
+            tmp[out_idx + 2] = ((sb * inv_div) >> 16) as u8;
 
             let ax = (x as i32 - r_i).clamp(0, w_i - 1) as usize;
             let bx = (x as i32 + r_i + 1).clamp(0, w_i - 1) as usize;
@@ -255,9 +257,9 @@ fn box_blur_rgb(px: &mut [u8], w: usize, h: usize, r: usize) {
         }
         for y in 0..h {
             let out_idx = (y * w + x) * 3;
-            px[out_idx] = (sr / div) as u8;
-            px[out_idx + 1] = (sg / div) as u8;
-            px[out_idx + 2] = (sb / div) as u8;
+            px[out_idx] = ((sr * inv_div) >> 16) as u8;
+            px[out_idx + 1] = ((sg * inv_div) >> 16) as u8;
+            px[out_idx + 2] = ((sb * inv_div) >> 16) as u8;
 
             let ay = (y as i32 - r_i).clamp(0, h_i - 1) as usize;
             let by = (y as i32 + r_i + 1).clamp(0, h_i - 1) as usize;

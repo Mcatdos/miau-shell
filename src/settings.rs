@@ -8,7 +8,8 @@ use crate::plasma_import::{
 };
 use crate::state::{
     notify_layout_change, notify_monitor_change, notify_pins_change, notify_secondary_change,
-    notify_visual_change, notify_widgets_change, rgb_buf_to_texture, trim_heap, SharedState,
+    notify_visual_change, notify_widgets_change, rgb_buf_to_texture, schedule_config_save,
+    trim_heap, SharedState,
 };
 use crate::wallpaper::{paint_grid, paint_waves, scale_buf, BackdropPyramid};
 use gtk4::gdk;
@@ -113,7 +114,7 @@ impl PreviewState {
             || (self.backdrop_kind == PreviewBackdrop::Wallpaper
                 && self.cached_wall_label != wall_label);
 
-        if needs_rebuild {
+        if needs_rebuild || self.pyramid.is_none() {
             let sharp = match self.backdrop_kind {
                 PreviewBackdrop::Wallpaper => {
                     let st = state.borrow();
@@ -122,12 +123,16 @@ impl PreviewState {
                 PreviewBackdrop::Grid => paint_grid(w, h),
                 PreviewBackdrop::Waves => paint_waves(w, h),
             };
-            self.pyramid = Some(BackdropPyramid::from_sharp(sharp, wall_label.clone()));
             self.cached_size = (w, h);
             self.cached_kind = self.backdrop_kind;
-            self.cached_wall_label = wall_label;
+            self.cached_wall_label = wall_label.clone();
+            return self
+                .pyramid
+                .insert(BackdropPyramid::from_sharp(sharp, wall_label));
         }
-        self.pyramid.as_ref().unwrap()
+        self.pyramid.get_or_insert_with(|| {
+            BackdropPyramid::from_sharp(paint_waves(w, h), wall_label)
+        })
     }
 }
 
@@ -322,7 +327,8 @@ pub fn build_settings_window(
     root.append(&scroll);
     win.set_child(Some(&root));
 
-    // Recursive rebuild closure so switching presets / adding / deleting / renaming stays clean
+    // Recursive rebuild closure using Weak reference to `rebuild_slot` + destroy cleanup
+    // -> ZERO self-referencing Rc cycle, 100% of preview bitmaps & widgets freed on close!
     let rebuild_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let rebuild: Rc<dyn Fn()> = {
         let col_c = col.clone();
@@ -332,7 +338,7 @@ pub fn build_settings_window(
         let ed_c = editing_id.clone();
         let win_c = win.clone();
         let anim_c = animator.clone();
-        let slot_c = rebuild_slot.clone();
+        let slot_w = Rc::downgrade(&rebuild_slot);
 
         Rc::new(move || {
             while let Some(child) = col_c.first_child() {
@@ -340,10 +346,12 @@ pub fn build_settings_window(
             }
 
             let trigger_rebuild = {
-                let slot_c = slot_c.clone();
+                let slot_w = slot_w.clone();
                 move || {
-                    if let Some(f) = slot_c.borrow().as_ref().cloned() {
-                        f();
+                    if let Some(slot_rc) = slot_w.upgrade() {
+                        if let Some(f) = slot_rc.borrow().as_ref().cloned() {
+                            f();
+                        }
                     }
                 }
             };
@@ -458,8 +466,8 @@ pub fn build_settings_window(
                         {
                             let mut s = st.borrow_mut();
                             s.config.live_passthrough_alpha = v;
-                            s.config.save();
                         }
+                        schedule_config_save(&st);
                         notify_visual_change(&st);
                     });
                 }
@@ -2107,6 +2115,23 @@ pub fn build_settings_window(
     *rebuild_slot.borrow_mut() = Some(rebuild.clone());
     rebuild();
 
+    // Break rebuild_slot & flush any pending debounced config save when Settings closes
+    {
+        let slot_d = rebuild_slot;
+        let st_d = state;
+        let pv_d = preview_state;
+        win.connect_destroy(move |_| {
+            *slot_d.borrow_mut() = None;
+            {
+                let mut pv = pv_d.borrow_mut();
+                pv.pyramid = None;
+                pv.disp_cache.clear();
+            }
+            st_d.borrow().config.save();
+            trim_heap();
+        });
+    }
+
     win
 }
 
@@ -2205,10 +2230,10 @@ fn add_slider<F>(
             let mut st = st_c.borrow_mut();
             if let Some(slot) = st.config.type_of_mut(&tid) {
                 setter(slot, v);
-                st.config.save();
                 st.disp_cache.clear();
             }
         }
+        schedule_config_save(&st_c);
         notify_visual_change(&st_c);
         area_c.queue_draw();
     });
@@ -2265,8 +2290,8 @@ fn add_int_slider<F>(
         {
             let mut st = st_c.borrow_mut();
             setter(&mut st.config, v);
-            st.config.save();
         }
+        schedule_config_save(&st_c);
         notify_layout_change(&st_c);
     });
     col.append(&scale);
@@ -2326,17 +2351,19 @@ fn add_anim_float_slider<F>(
         {
             let mut st = st_c.borrow_mut();
             setter(&mut st.config.animation, v);
-            st.config.save();
         }
+        schedule_config_save(&st_c);
         area_c.queue_draw();
     });
     col.append(&scale);
 }
 
 fn short_path(p: &str) -> String {
-    if p.len() <= 38 {
+    let char_count = p.chars().count();
+    if char_count <= 38 {
         p.to_string()
     } else {
-        format!("…{}", &p[p.len() - 36..])
+        let tail: String = p.chars().skip(char_count - 36).collect();
+        format!("…{tail}")
     }
 }

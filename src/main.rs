@@ -36,6 +36,13 @@ window.transparent-window {
     background: transparent;
 }
 
+/* Prevent Breeze-Dark negative scrollbar slider margins from triggering GtkGizmo -2 warnings */
+scrollbar slider {
+    min-width: 6px;
+    min-height: 6px;
+    margin: 0px;
+}
+
 .live-blur-dock {
     background: transparent;
     backdrop-filter: blur(2px);
@@ -1183,7 +1190,8 @@ fn main() {
         let primary_conn = primary_mon
             .as_ref()
             .and_then(|m| m.connector().map(|s| s.to_string()));
-        let shared = state::AppState::new(mx, my, sw, sh, primary_conn);
+        let shared = state::AppState::new(pre_cfg, mx, my, sw, sh, primary_conn);
+        let shared_tray = tray::TrayManager::new();
         let ctx_menu =
             context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
         let notif_center =
@@ -1309,6 +1317,7 @@ fn main() {
             app,
             shared.clone(),
             primary_mon.as_ref(),
+            shared_tray.clone(),
             ctx_menu.clone(),
             quick_panel.clone(),
             overflow_drawer.clone(),
@@ -1332,6 +1341,7 @@ fn main() {
             let app_m = app.clone();
             let st_m = shared.clone();
             let tb_m = taskbar_win.clone();
+            let tray_m = shared_tray.clone();
             let active_m = active_mon_ref.clone();
             let sec_map = secondary_wins.clone();
             let menu_m = ctx_menu.clone();
@@ -1393,6 +1403,7 @@ fn main() {
                             st_m.clone(),
                             mon,
                             conn.clone(),
+                            tray_m.clone(),
                             menu_m.clone(),
                             anim_m.clone(),
                             cb_toggle.clone(),
@@ -1524,8 +1535,10 @@ fn main() {
                 }
             }
 
-            let (ver, list) = st_poll.borrow().window_tracker.snapshot();
-            if ver != last_win_ver.get() {
+            // Lock-free, zero-allocation version check (only clones Vec<OpenWindow> when windows change!)
+            let cur_ver = st_poll.borrow().window_tracker.version();
+            if cur_ver != last_win_ver.get() {
+                let (ver, list) = st_poll.borrow().window_tracker.snapshot();
                 last_win_ver.set(ver);
                 st_poll.borrow_mut().open_windows = list;
                 state::notify_windows_change(&st_poll);

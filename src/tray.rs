@@ -204,8 +204,8 @@ impl TrayManager {
             }
         }
 
-        // Fallback: native SNI ContextMenu(x, y)
-        let _ = conn.call_sync(
+        // Fallback: native SNI ContextMenu(x, y) (async, non-blocking!)
+        conn.call(
             Some(&item.service),
             &item.path,
             SNI_IFACE,
@@ -215,6 +215,7 @@ impl TrayManager {
             gio::DBusCallFlags::NONE,
             400,
             gio::Cancellable::NONE,
+            |_| {},
         );
     }
 }
@@ -430,10 +431,13 @@ fn decode_sni_pixmap(val: &glib::Variant) -> Option<(gdk::MemoryTexture, u64)> {
         }
         let bytes_var = entry.child_value(2);
         let expected = (w as usize) * (h as usize) * 4;
-        let raw_bytes: Vec<u8> = bytes_var.fixed_array::<u8>().ok()?.to_vec();
-        if raw_bytes.len() < expected {
+        let Ok(raw_slice) = bytes_var.fixed_array::<u8>() else {
+            continue;
+        };
+        if raw_slice.len() < expected {
             continue;
         }
+        let raw_bytes = raw_slice.to_vec();
         // Prefer icons >= 22px closest to 32px
         let score = (w - 32).abs() + if w < 20 { 40 } else { 0 };
         if score < best_score {
@@ -602,7 +606,7 @@ fn parse_dbusmenu_children(
                         .map(|d| d.as_secs() as u32)
                         .unwrap_or(0);
                     let empty_data = "".to_variant();
-                    let _ = conn_c.call_sync(
+                    conn_c.call(
                         Some(&svc_c),
                         &mpath_c,
                         DBUSMENU_IFACE,
@@ -612,6 +616,7 @@ fn parse_dbusmenu_children(
                         gio::DBusCallFlags::NONE,
                         400,
                         gio::Cancellable::NONE,
+                        |_| {},
                     );
                 }),
             });

@@ -95,20 +95,27 @@ pub fn capture_area_rgb(x: i32, y: i32, w: u32, h: u32) -> Option<RgbBuf> {
     // 4 = RGB32, 5 = ARGB32, 6 = ARGB32_Premultiplied (little-endian) -> [B, G, R, A]
     let is_bgra = matches!(format, 4 | 5 | 6);
     let mut rgb = RgbBuf::new(cap_w, cap_h);
-    for row in 0..(cap_h as usize) {
-        let src_row = row * stride;
-        let dst_row = row * (cap_w as usize) * 3;
-        for col in 0..(cap_w as usize) {
-            let si = src_row + col * 4;
-            let di = dst_row + col * 3;
-            if is_bgra {
-                rgb.data[di] = raw[si + 2];
-                rgb.data[di + 1] = raw[si + 1];
-                rgb.data[di + 2] = raw[si];
-            } else {
-                rgb.data[di] = raw[si];
-                rgb.data[di + 1] = raw[si + 1];
-                rgb.data[di + 2] = raw[si + 2];
+    let w_px = cap_w as usize;
+    let src_row_bytes = w_px * 4;
+    let dst_row_bytes = w_px * 3;
+    if is_bgra {
+        for row in 0..(cap_h as usize) {
+            let src = &raw[row * stride..row * stride + src_row_bytes];
+            let dst = &mut rgb.data[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+            }
+        }
+    } else {
+        for row in 0..(cap_h as usize) {
+            let src = &raw[row * stride..row * stride + src_row_bytes];
+            let dst = &mut rgb.data[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
             }
         }
     }

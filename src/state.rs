@@ -63,6 +63,7 @@ pub struct AppState {
     pub quick_panel_visible: bool,
     pub dock_reserved_bottom: i32,
     pub last_dock_click: Option<Instant>,
+    pub save_gen: u64,
     pub on_change: Vec<Rc<dyn Fn()>>,
     pub on_pins_change: Vec<Rc<dyn Fn()>>,
     pub on_layout_change: Vec<Rc<dyn Fn()>>,
@@ -75,6 +76,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
+        mut config: ShellConfig,
         mon_x: i32,
         mon_y: i32,
         screen_w: u32,
@@ -82,7 +84,6 @@ impl AppState {
         primary_connector: Option<String>,
     ) -> SharedState {
         let kde_icon_theme = apply_kde_icon_theme();
-        let mut config = ShellConfig::load();
         let apps = scan_applications();
         if config.pinned_apps.is_empty() {
             let from_plasma = read_plasma_pinned_apps(&apps);
@@ -127,6 +128,7 @@ impl AppState {
             quick_panel_visible: false,
             dock_reserved_bottom: 72,
             last_dock_click: None,
+            save_gen: 0,
             on_change: Vec::new(),
             on_pins_change: Vec::new(),
             on_layout_change: Vec::new(),
@@ -474,10 +476,26 @@ impl AppState {
         if let Some(w) = self.config.desktop_widgets.iter_mut().find(|w| w.id == id) {
             if let DesktopWidgetKind::Note { text: ref mut t } = w.kind {
                 *t = text;
-                self.config.save();
             }
         }
     }
+}
+
+/// Debounced atomic `config.json` save (350ms trailing edge): eliminates disk thrashing
+/// while dragging sliders in Settings or typing in desktop sticky notes!
+pub fn schedule_config_save(state: &SharedState) {
+    let gen = {
+        let mut st = state.borrow_mut();
+        st.save_gen = st.save_gen.wrapping_add(1);
+        st.save_gen
+    };
+    let st_c = state.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+        let st = st_c.borrow();
+        if st.save_gen == gen {
+            st.config.save();
+        }
+    });
 }
 
 pub fn notify_visual_change(state: &SharedState) {

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,14 +38,14 @@ pub enum WindowCmd {
 
 pub struct WindowTracker {
     pub windows: Arc<Mutex<Vec<OpenWindow>>>,
-    pub version: Arc<Mutex<u64>>,
+    pub version: Arc<AtomicU64>,
     cmd_tx: Sender<WindowCmd>,
 }
 
 impl WindowTracker {
     pub fn start() -> Self {
         let windows = Arc::new(Mutex::new(Vec::new()));
-        let version = Arc::new(Mutex::new(0u64));
+        let version = Arc::new(AtomicU64::new(0));
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let w_clone = windows.clone();
@@ -63,9 +64,18 @@ impl WindowTracker {
         }
     }
 
+    /// Lock-free, zero-allocation version check so idle ticks never lock or clone `Vec<OpenWindow>`.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
     pub fn snapshot(&self) -> (u64, Vec<OpenWindow>) {
-        let ver = *self.version.lock().unwrap();
-        let list = self.windows.lock().unwrap().clone();
+        let ver = self.version.load(Ordering::Acquire);
+        let list = self
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         (ver, list)
     }
 
@@ -90,7 +100,7 @@ struct PlasmaWaylandState {
     order: Vec<String>,
     entries: HashMap<String, PlasmaEntry>,
     shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
-    shared_version: Arc<Mutex<u64>>,
+    shared_version: Arc<AtomicU64>,
     dirty: bool,
 }
 
@@ -111,8 +121,8 @@ impl PlasmaWaylandState {
                     && !w.title.starts_with("MiauShell")
             })
             .collect();
-        *self.shared_windows.lock().unwrap() = list;
-        *self.shared_version.lock().unwrap() += 1;
+        *self.shared_windows.lock().unwrap_or_else(|e| e.into_inner()) = list;
+        self.shared_version.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -292,7 +302,7 @@ extern "C" {
 
 fn run_kwin_wayland_tracker(
     shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
-    shared_version: Arc<Mutex<u64>>,
+    shared_version: Arc<AtomicU64>,
     cmd_rx: &Receiver<WindowCmd>,
 ) -> Result<(), ()> {
     let conn = Connection::connect_to_env().map_err(|_| ())?;
@@ -361,7 +371,7 @@ fn run_kwin_wayland_tracker(
                 events: POLLIN,
                 revents: 0,
             };
-            let ret = unsafe { poll(&mut pfd as *mut PollFd, 1, 50) };
+            let ret = unsafe { poll(&mut pfd as *mut PollFd, 1, 100) };
             if ret > 0 && (pfd.revents & POLLIN) != 0 {
                 let _ = guard.read();
             } else {
@@ -380,7 +390,7 @@ fn run_kwin_wayland_tracker(
 
 fn run_hyprland_tracker(
     shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
-    shared_version: Arc<Mutex<u64>>,
+    shared_version: Arc<AtomicU64>,
     cmd_rx: &Receiver<WindowCmd>,
 ) {
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
@@ -407,8 +417,8 @@ fn run_hyprland_tracker(
         if let Some(list) = poll_hyprland_clients() {
             if list != last_snapshot {
                 last_snapshot = list.clone();
-                *shared_windows.lock().unwrap() = list;
-                *shared_version.lock().unwrap() += 1;
+                *shared_windows.lock().unwrap_or_else(|e| e.into_inner()) = list;
+                shared_version.fetch_add(1, Ordering::Release);
             }
         }
         thread::sleep(Duration::from_millis(350));

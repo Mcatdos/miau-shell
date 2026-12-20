@@ -1,13 +1,13 @@
 use crate::icons::make_themed_icon;
 use crate::liquid_glass::{render_liquid_panel_alpha, GlassMaterial, Surface};
-use crate::state::{image_buf_to_texture, SharedState};
+use crate::state::{image_buf_to_texture, trim_heap, SharedState};
 use chrono::Local;
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -113,36 +113,34 @@ impl NotificationCenter {
         let toast_glass = gtk4::DrawingArea::new();
         toast_glass.set_hexpand(true);
         toast_glass.set_vexpand(true);
+        let tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
+            Rc::new(RefCell::new(None));
 
         {
             let st_d = state.clone();
+            let cache_d = tex_cache.clone();
             toast_glass.set_draw_func(move |_area, cr, width, height| {
                 if width < 4 || height < 4 {
                     return;
                 }
-                let mut st = st_d.borrow_mut();
-                let sw = st.screen_w as f32;
-                let tx = (sw - width as f32 - 16.0).max(0.0);
-                let ty = 16.0f32;
-                let lg_type = st.config.type_for(Surface::Menus).cloned();
-                let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
-                // Ensure high readability on notification toasts over any window
-                veil[3] = veil[3].max(0.68);
-                let backdrop = st.backdrop.clone();
-                let rendered = render_liquid_panel_alpha(
-                    &backdrop,
-                    tx,
-                    ty,
-                    width as u32,
-                    height as u32,
-                    18.0,
-                    lg_type.as_ref(),
-                    veil,
-                    1.0,
-                    &mut st.disp_cache,
-                );
-                drop(st);
-                let tex = image_buf_to_texture(&rendered);
+                let ver = st_d.borrow().visual_version;
+                let key = (ver, width, height);
+                let tex = {
+                    let mut cache = cache_d.borrow_mut();
+                    if let Some((k, t)) = cache.as_ref() {
+                        if *k == key {
+                            t.clone()
+                        } else {
+                            let new_t = render_toast_tex(&st_d, width, height);
+                            *cache = Some((key, new_t.clone()));
+                            new_t
+                        }
+                    } else {
+                        let new_t = render_toast_tex(&st_d, width, height);
+                        *cache = Some((key, new_t.clone()));
+                        new_t
+                    }
+                };
                 let snap = gtk4::Snapshot::new();
                 snap.append_texture(
                     &tex,
@@ -157,6 +155,19 @@ impl NotificationCenter {
         let toast_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         toast_box.add_css_class("notif-toast-box");
         toast_box.set_size_request(330, -1);
+
+        // Free toast child widgets & cached glass texture when hidden -> 0 idle RAM!
+        {
+            let tb_h = toast_box.clone();
+            let tc_h = tex_cache.clone();
+            toast_win.connect_hide(move |_| {
+                while let Some(c) = tb_h.first_child() {
+                    tb_h.remove(&c);
+                }
+                *tc_h.borrow_mut() = None;
+                trim_heap();
+            });
+        }
 
         overlay.set_child(Some(&toast_glass));
         overlay.add_overlay(&toast_box);
@@ -223,7 +234,8 @@ impl NotificationCenter {
                             }
                             "GetServerInformation" => {
                                 inv.return_value(Some(
-                                    &("MiauShell", "MiauShell", "0.14.0", "1.2").to_variant(),
+                                    &("MiauShell", "MiauShell", env!("CARGO_PKG_VERSION"), "1.2")
+                                        .to_variant(),
                                 ));
                             }
                             "Notify" => {
@@ -497,6 +509,27 @@ fn strip_basic_markup(s: &str) -> String {
         .to_string()
 }
 
-// Keep unused-import-free convenience helper
-#[allow(dead_code)]
-fn _keep_cell(_: &Cell<bool>) {}
+fn render_toast_tex(state: &SharedState, width: i32, height: i32) -> gdk::MemoryTexture {
+    let mut st = state.borrow_mut();
+    let sw = st.screen_w as f32;
+    let tx = (sw - width as f32 - 16.0).max(0.0);
+    let ty = 16.0f32;
+    let lg_type = st.config.type_for(Surface::Menus).cloned();
+    let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
+    veil[3] = veil[3].max(0.68);
+    let backdrop = st.backdrop.clone();
+    let rendered = render_liquid_panel_alpha(
+        &backdrop,
+        tx,
+        ty,
+        width as u32,
+        height as u32,
+        18.0,
+        lg_type.as_ref(),
+        veil,
+        1.0,
+        &mut st.disp_cache,
+    );
+    drop(st);
+    image_buf_to_texture(&rendered)
+}

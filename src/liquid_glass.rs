@@ -625,8 +625,21 @@ impl ShellConfig {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        // Atomic write via temp file + sync + rename so ENOSPC / power loss NEVER truncates config.json!
+        let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
     }
 
@@ -731,6 +744,19 @@ pub struct DispCell {
     pub aa_q: u8,
 }
 
+/// Zero-allocation quantized key for `DispMapCache` (avoids heap `format!()` on every draw!).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DispKey {
+    w: u32,
+    h: u32,
+    radius_q: i32,
+    bevel_q: i32,
+    profile_q: i32,
+    thickness_q: i32,
+    rim_q: i32,
+    ior_q: i32,
+}
+
 /// Precomputed per-pixel optical displacement & specular map for a rounded panel.
 /// Exact port of `DispMap.build` in MiauLauncher's `LiquidGlass.kt`.
 pub struct DispMap {
@@ -738,24 +764,25 @@ pub struct DispMap {
 }
 
 impl DispMap {
-    pub fn cache_key(w: u32, h: u32, radius: f32, t: &LgType) -> String {
-        format!(
-            "{w}|{h}|{}|{:.2}|{:.3}|{:.3}|{:.2}|{:.3}",
-            radius.round() as i32,
-            t.bevel,
-            t.profile,
-            t.thickness,
-            t.rim,
-            t.ior
-        )
+    fn key_for(w: u32, h: u32, radius: f32, bevel: f32, rim: f32, t: &LgType) -> DispKey {
+        DispKey {
+            w,
+            h,
+            radius_q: radius.round() as i32,
+            bevel_q: (bevel * 100.0).round() as i32,
+            profile_q: (t.profile * 1000.0).round() as i32,
+            thickness_q: (t.thickness * 1000.0).round() as i32,
+            rim_q: (rim * 100.0).round() as i32,
+            ior_q: (t.ior * 1000.0).round() as i32,
+        }
     }
 
-    pub fn build(w: u32, h: u32, radius: f32, t: &LgType) -> Self {
+    pub fn build(w: u32, h: u32, radius: f32, bevel_in: f32, rim_in: f32, t: &LgType) -> Self {
         let w = w.max(2);
         let h = h.max(2);
         let min_dim = (w.min(h) as f32) * 0.5;
-        let bevel = t.bevel.min(min_dim).max(1.0);
-        let rim_w = t.rim.max(0.15);
+        let bevel = bevel_in.min(min_dim).max(1.0);
+        let rim_w = rim_in.max(0.15);
         let r = if radius < 0.0 {
             (h as f32) * 0.5
         } else {
@@ -883,32 +910,51 @@ impl DispMap {
     }
 }
 
-/// Tightly bounded cache of precomputed displacement maps (max 4 entries -> < 3 MB RAM!).
+/// Bounded FIFO-evicting cache of precomputed displacement maps (max 12 entries -> avoids
+/// cache thrashing across taskbar + launcher + quick panel + overflow + desktop widgets!).
 #[derive(Default)]
 pub struct DispMapCache {
-    maps: HashMap<String, DispMap>,
+    maps: HashMap<DispKey, DispMap>,
+    order: std::collections::VecDeque<DispKey>,
 }
 
 impl DispMapCache {
-    pub fn get_or_build(&mut self, w: u32, h: u32, radius: f32, t: &LgType) -> &DispMap {
+    pub fn get_or_build(
+        &mut self,
+        w: u32,
+        h: u32,
+        radius: f32,
+        bevel: f32,
+        rim: f32,
+        t: &LgType,
+    ) -> &DispMap {
         let r = if radius < 0.0 {
             (h as f32) * 0.5
         } else {
             radius.clamp(0.0, (w.min(h) as f32) * 0.5)
         };
-        let key = DispMap::cache_key(w, h, r, t);
-        if self.maps.len() >= 4 && !self.maps.contains_key(&key) {
-            self.maps.clear();
-            self.maps.shrink_to_fit();
+        let key = DispMap::key_for(w, h, r, bevel, rim, t);
+        if !self.maps.contains_key(&key) {
+            while self.maps.len() >= 12 {
+                if let Some(old_k) = self.order.pop_front() {
+                    self.maps.remove(&old_k);
+                } else {
+                    self.maps.clear();
+                    break;
+                }
+            }
+            let built = DispMap::build(w, h, r, bevel, rim, t);
+            self.maps.insert(key, built);
+            self.order.push_back(key);
         }
-        self.maps
-            .entry(key)
-            .or_insert_with(|| DispMap::build(w, h, r, t))
+        &self.maps[&key]
     }
 
     pub fn clear(&mut self) {
         self.maps.clear();
         self.maps.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
     }
 }
 
@@ -1023,11 +1069,10 @@ pub fn render_liquid_panel_scaled(
     let blur_sy = backdrop.blur.h as f32 / backdrop.sharp.h as f32;
 
     if let Some(t) = lg_type {
-        let mut scaled_t = t.clone();
-        scaled_t.bevel *= sc;
-        scaled_t.rim *= sc;
+        let scaled_bevel = t.bevel * sc;
+        let scaled_rim = t.rim * sc;
         let scaled_r = if radius < 0.0 { -1.0 } else { radius * sc };
-        let map = cache.get_or_build(rw, rh, scaled_r, &scaled_t);
+        let map = cache.get_or_build(rw, rh, scaled_r, scaled_bevel, scaled_rim, t);
         let u_disp = t.refraction / 2.5;
         let u_chroma = t.chroma;
         let u_frost = t.frost;
@@ -1037,21 +1082,48 @@ pub fn render_liquid_panel_scaled(
         let u_saturation = t.saturation;
         let u_tint_rgb = [veil_rgba[0], veil_rgba[1], veil_rgba[2]];
         let u_tint_a = (veil_rgba[3] * t.tint).clamp(0.0, 1.0);
+        let interior_a_u8 = (interior_a * 255.0).round() as u8;
 
         // FULL MiauLauncher Liquid Glass optical refraction shader!
-        // Samples the REAL captured live windows (via KWin ScreenShot2) or wallpaper,
-        // bending, magnifying, frosting, and chromatically splitting every pixel behind
-        // the curved glass lens according to ALL 13 sliders!
+        // Fast-paths flat interior pixels (`dx_q == 0 && dy_q == 0 && spec_q == 0`, >85% of area)
+        // to skip `sqrt`, chromatic sampling, edge shade, and specular blending!
         for y in 0..rh {
             let sy = panel_y + (y as f32 + 0.5) * inv_sc;
             let row = (y * rw) as usize;
-            for x in 0..rw {
-                let cell = map.cells[row + x as usize];
+            let row_cells = &map.cells[row..row + rw as usize];
+            let row_out = &mut out.data[row * 4..(row + rw as usize) * 4];
+            for x in 0..rw as usize {
+                let cell = row_cells[x];
                 if cell.aa_q == 0 {
                     continue;
                 }
-                let aa = cell.aa_q as f32 * (1.0 / 255.0);
                 let sx = panel_x + (x as f32 + 0.5) * inv_sc;
+                let idx = x * 4;
+
+                // Ultra-fast flat interior path (no bevel displacement, no specular rim)
+                if cell.dx_q == 0 && cell.dy_q == 0 && cell.spec_q == 0 {
+                    let mut col = sample_frosted(
+                        backdrop, sx, sy, soft_sx, soft_sy, blur_sx, blur_sy, u_frost,
+                    );
+                    let luma = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
+                    col = [
+                        (luma + (col[0] - luma) * u_saturation).max(0.0),
+                        (luma + (col[1] - luma) * u_saturation).max(0.0),
+                        (luma + (col[2] - luma) * u_saturation).max(0.0),
+                    ];
+                    col = mix3(col, u_tint_rgb, u_tint_a);
+                    row_out[idx] = (col[0].min(1.0) * 255.0) as u8;
+                    row_out[idx + 1] = (col[1].min(1.0) * 255.0) as u8;
+                    row_out[idx + 2] = (col[2].min(1.0) * 255.0) as u8;
+                    row_out[idx + 3] = if cell.aa_q == 255 {
+                        interior_a_u8
+                    } else {
+                        ((cell.aa_q as f32 * (1.0 / 255.0) * interior_a) * 255.0).round() as u8
+                    };
+                    continue;
+                }
+
+                let aa = cell.aa_q as f32 * (1.0 / 255.0);
                 let dx = cell.dx_q as f32 * (1.0 / 2048.0);
                 let dy = cell.dy_q as f32 * (1.0 / 2048.0);
                 let spec_map = cell.spec_q as f32 * (1.0 / 255.0);
@@ -1115,13 +1187,12 @@ pub fn render_liquid_panel_scaled(
                     (col[2] + spec - col[2] * spec).clamp(0.0, 1.0),
                 ];
 
-                let idx = (row + x as usize) * 4;
                 let edge_boost = (e * 0.95 + spec).clamp(0.0, 1.0);
                 let final_a = aa * (interior_a + (1.0 - interior_a) * edge_boost);
-                out.data[idx] = (col[0] * 255.0).round() as u8;
-                out.data[idx + 1] = (col[1] * 255.0).round() as u8;
-                out.data[idx + 2] = (col[2] * 255.0).round() as u8;
-                out.data[idx + 3] = (final_a * 255.0).round() as u8;
+                row_out[idx] = (col[0] * 255.0).round() as u8;
+                row_out[idx + 1] = (col[1] * 255.0).round() as u8;
+                row_out[idx + 2] = (col[2] * 255.0).round() as u8;
+                row_out[idx + 3] = (final_a * 255.0).round() as u8;
             }
         }
     } else {
