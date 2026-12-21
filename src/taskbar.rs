@@ -2,7 +2,6 @@ use crate::clipboard::ClipboardPopup;
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_first_available_icon;
-use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{DesktopWidgetKind, SectionMode};
 use crate::notifications::NotificationCenter;
 use crate::overflow_drawer::OverflowDrawer;
@@ -36,7 +35,6 @@ pub fn build_taskbar(
     win_preview: WindowPreviewPopup,
     clipboard_popup: ClipboardPopup,
     notifs: NotificationCenter,
-    animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -1431,7 +1429,6 @@ pub fn build_taskbar(
         let win_c = win.clone();
         let menu_c = ctx_menu.clone();
         let wp_c = win_preview.clone();
-        let anim_c = animator.clone();
         let pbtns_c = pinned_buttons.clone();
         let fp_c = last_tasks_fp.clone();
         Rc::new(move || {
@@ -1622,16 +1619,14 @@ pub fn build_taskbar(
                     btn.add_controller(dnd_motion);
                 }
 
-                // Left click: focus/cycle/minimize if running, else launch with custom animation!
+                // Left click: focus/cycle/minimize if running, else launch app immediately
                 {
                     let st_l = state_p.clone();
                     let app_l = desktop_app.clone();
                     let m_wins = matching.clone();
                     let menu_h = menu_c.clone();
                     let wp_h = wp_c.clone();
-                    let anim_l = anim_c.clone();
-                    let win_l = win_c.clone();
-                    btn.connect_clicked(move |b| {
+                    btn.connect_clicked(move |_| {
                         menu_h.hide();
                         wp_h.hide_now();
                         if m_wins.len() == 1 {
@@ -1645,29 +1640,24 @@ pub fn build_taskbar(
                                 .unwrap_or(0);
                             st_l.borrow().window_tracker.activate(&m_wins[next_idx].id);
                         } else {
-                            let (ox, oy) = compute_dock_icon_center(&st_l, &win_l, b);
-                            anim_l.launch_app(app_l.clone(), ox, oy, icon_sz as f64);
+                            app_l.launch();
                         }
                     });
                 }
 
-                // Middle click: close if running, else launch new window with animation
+                // Middle click: close if running, else launch new window
                 {
                     let mid = gtk4::GestureClick::new();
                     mid.set_button(2);
                     let st_m = state_p.clone();
                     let app_m = desktop_app.clone();
                     let first_wid = matching.first().map(|w| w.id.clone());
-                    let anim_m = anim_c.clone();
-                    let win_m = win_c.clone();
-                    let btn_w = btn.downgrade();
                     mid.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
                         if let Some(wid) = &first_wid {
                             st_m.borrow().window_tracker.close(wid);
-                        } else if let Some(b) = btn_w.upgrade() {
-                            let (ox, oy) = compute_dock_icon_center(&st_m, &win_m, &b);
-                            anim_m.launch_app(app_m.clone(), ox, oy, icon_sz as f64);
+                        } else {
+                            app_m.launch();
                         }
                     });
                     btn.add_controller(mid);
@@ -2282,33 +2272,6 @@ pub fn build_taskbar(
     win
 }
 
-fn compute_dock_icon_center(
-    state: &SharedState,
-    win: &gtk4::ApplicationWindow,
-    btn: &gtk4::Button,
-) -> (f64, f64) {
-    let (sw, sh, mb) = {
-        let st = state.borrow();
-        (
-            st.screen_w as f64,
-            st.screen_h as f64,
-            st.config.dock_margin_bottom as f64,
-        )
-    };
-    let dock_w = win.width().max(300) as f64;
-    let dock_h = win.height().max(52) as f64;
-    let dock_left = (sw - dock_w) * 0.5;
-    let dock_top = sh - mb - dock_h;
-    if let Some(r) = btn.compute_bounds(win) {
-        (
-            dock_left + r.x() as f64 + r.width() as f64 * 0.5,
-            dock_top + r.y() as f64 + r.height() as f64 * 0.5,
-        )
-    } else {
-        (sw * 0.5, dock_top + dock_h * 0.5)
-    }
-}
-
 /// Exact horizontal center of a dock button + Y coordinate directly above the taskbar
 /// (used for centered hover window previews!).
 fn compute_dock_anchor_center(
@@ -2473,7 +2436,6 @@ pub fn build_secondary_taskbar(
     connector: String,
     tray_mgr: TrayManager,
     ctx_menu: GlassContextMenu,
-    animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -2655,7 +2617,6 @@ pub fn build_secondary_taskbar(
         let set_r = settings_btn.clone();
         let glass_r = glass.clone();
         let menu_r = ctx_menu.clone();
-        let anim_r = animator.clone();
         let conn_r = connector.clone();
         Rc::new(move || {
             let (is_primary, sec, icon_sz, pad, mb, dark, pinned_ids, open_wins, show_titles) = {
@@ -2776,12 +2737,11 @@ pub fn build_secondary_taskbar(
                     let st_c = st_r.clone();
                     let wid = matching.first().map(|w| w.id.clone());
                     let ae = app_entry.clone();
-                    let an = anim_r.clone();
                     btn.connect_clicked(move |_| {
                         if let Some(id) = &wid {
                             st_c.borrow().window_tracker.toggle_or_activate(id);
                         } else {
-                            an.launch_app(ae.clone(), mon_w as f64 * 0.5, mon_h as f64 - 40.0, icon_sz as f64);
+                            ae.launch();
                         }
                     });
                     strip_r.append(&btn);

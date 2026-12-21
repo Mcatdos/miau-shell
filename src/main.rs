@@ -7,7 +7,6 @@ mod glass_panel;
 mod hotkey;
 mod icons;
 mod kwin_capture;
-mod launch_anim;
 mod launcher;
 mod liquid_glass;
 mod notifications;
@@ -1466,15 +1465,12 @@ fn main() {
             primary_mon.as_ref(),
             clipboard_mgr,
         );
-        let animator =
-            launch_anim::LaunchAnimator::new(app, shared.clone(), primary_mon.as_ref());
 
         // Lazy-create & destroy Settings and Widgets Gallery on demand so idle RAM stays minimal!
         let settings_slot: Rc<RefCell<Option<gtk4::Window>>> = Rc::new(RefCell::new(None));
         let on_open_settings: Rc<dyn Fn()> = {
             let app_c = app.clone();
             let st_c = shared.clone();
-            let anim_c = animator.clone();
             let slot_c = settings_slot.clone();
             Rc::new(move || {
                 let existing = slot_c.borrow().clone();
@@ -1484,7 +1480,7 @@ fn main() {
                         return;
                     }
                 }
-                let w = settings::build_settings_window(&app_c, st_c.clone(), anim_c.clone());
+                let w = settings::build_settings_window(&app_c, st_c.clone());
                 let slot_d = slot_c.clone();
                 w.connect_destroy(move |_| {
                     *slot_d.borrow_mut() = None;
@@ -1524,7 +1520,6 @@ fn main() {
             shared.clone(),
             primary_mon.as_ref(),
             ctx_menu.clone(),
-            animator.clone(),
             on_open_settings.clone(),
         );
         // Keep taskbar elevated over fullscreen apps and allow typing in Quick Panel while Launcher is open!
@@ -1567,7 +1562,6 @@ fn main() {
             shared.clone(),
             primary_mon.as_ref(),
             ctx_menu.clone(),
-            animator.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
@@ -1587,7 +1581,6 @@ fn main() {
             win_preview.clone(),
             clipboard_popup.clone(),
             notif_center.clone(),
-            animator.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
@@ -1613,7 +1606,6 @@ fn main() {
             let sec_map = secondary_wins.clone();
             let rec_guard = reconciling.clone();
             let menu_m = ctx_menu.clone();
-            let anim_m = animator.clone();
             let cb_toggle = on_toggle_launcher.clone();
             let cb_widgets = on_open_widgets.clone();
             let cb_settings = on_open_settings.clone();
@@ -1726,7 +1718,6 @@ fn main() {
                             conn.clone(),
                             tray_m.clone(),
                             menu_m.clone(),
-                            anim_m.clone(),
                             cb_toggle.clone(),
                             cb_widgets.clone(),
                             cb_settings.clone(),

@@ -2,7 +2,6 @@ use crate::apps::{AppCategory, DesktopApp};
 use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
-use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{DesktopWidgetKind, LauncherSort};
 use crate::state::{
     notify_pins_change, notify_widgets_change, sync_dock_overlay, trim_heap, SharedState,
@@ -28,7 +27,6 @@ pub fn build_launcher(
     state: SharedState,
     monitor: Option<&gdk::Monitor>,
     ctx_menu: GlassContextMenu,
-    animator: LaunchAnimator,
     on_open_settings: Rc<dyn Fn()>,
 ) -> gtk4::Window {
     let (init_sw, init_sh, init_dock) = {
@@ -365,8 +363,6 @@ pub fn build_launcher(
     let apps_bind = filtered_apps.clone();
     let win_bind = win.clone();
     let menu_bind = ctx_menu.clone();
-    let anim_bind = animator.clone();
-    let pos_bind = card_pos.clone();
 
     factory.connect_bind(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
@@ -439,33 +435,17 @@ pub fn build_launcher(
             tile.remove_controller(&c);
         }
 
-        // Left-click: launch app with custom animation originating right from the clicked icon!
+        // Left-click: launch app immediately
         {
             let lc = gtk4::GestureClick::new();
             lc.set_button(1);
             let app_l = app_entry.clone();
             let win_l = win_bind.clone();
             let menu_l = menu_bind.clone();
-            let anim_l = anim_bind.clone();
-            let pos_l = pos_bind.clone();
-            let tile_w = tile.downgrade();
             lc.connect_released(move |_, _, _, _| {
-                let (ox, oy) = tile_w
-                    .upgrade()
-                    .and_then(|t| t.compute_bounds(&win_l))
-                    .map(|b| {
-                        (
-                            b.x() as f64 + b.width() as f64 * 0.5,
-                            b.y() as f64 + b.height() as f64 * 0.5,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        let (cx, cy) = pos_l.get();
-                        (cx + LAUNCHER_W as f64 * 0.5, cy + LAUNCHER_H as f64 * 0.5)
-                    });
                 menu_l.hide();
                 win_l.set_visible(false);
-                anim_l.launch_app(app_l.clone(), ox, oy, 48.0);
+                app_l.launch();
             });
             tile.add_controller(lc);
         }
@@ -478,8 +458,6 @@ pub fn build_launcher(
             let st_r = state_bind.clone();
             let win_r = win_bind.clone();
             let menu_r = menu_bind.clone();
-            let anim_r = anim_bind.clone();
-            let pos_r = pos_bind.clone();
             let tile_w = tile.downgrade();
             rc.connect_pressed(move |g, _, x, y| {
                 g.set_state(gtk4::EventSequenceState::Claimed);
@@ -509,17 +487,9 @@ pub fn build_launcher(
                         on_click: {
                             let a = app_r.clone();
                             let w = win_r.clone();
-                            let an = anim_r.clone();
-                            let p = pos_r.clone();
                             Box::new(move || {
-                                let (cx, cy) = p.get();
                                 w.set_visible(false);
-                                an.launch_app(
-                                    a.clone(),
-                                    cx + LAUNCHER_W as f64 * 0.5,
-                                    cy + LAUNCHER_H as f64 * 0.5,
-                                    48.0,
-                                );
+                                a.launch();
                             })
                         },
                     },
@@ -826,19 +796,11 @@ pub fn build_launcher(
     {
         let f_apps = filtered_apps.clone();
         let win_e = win.clone();
-        let anim_e = animator.clone();
-        let pos_e = card_pos.clone();
         search.connect_activate(move |_| {
             let first = f_apps.borrow().first().cloned();
             if let Some(a) = first {
-                let (cx, cy) = pos_e.get();
                 win_e.set_visible(false);
-                anim_e.launch_app(
-                    a,
-                    cx + LAUNCHER_W as f64 * 0.5,
-                    cy + LAUNCHER_H as f64 * 0.5,
-                    48.0,
-                );
+                a.launch();
             }
         });
     }

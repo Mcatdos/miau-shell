@@ -1,6 +1,5 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::GlassSurface;
-use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{
     render_liquid_panel, render_liquid_panel_scaled, DesktopWidgetConfig, DesktopWidgetKind,
     GlassMaterial, Surface,
@@ -66,7 +65,6 @@ pub fn build_desktop(
     state: SharedState,
     monitor: Option<&gtk4::gdk::Monitor>,
     ctx_menu: GlassContextMenu,
-    animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -306,39 +304,53 @@ pub fn build_desktop(
             let canvas_u = canvas.clone();
             let st_u = state.clone();
             drag.connect_drag_update(move |g, ox, oy| {
-                let mut guard = bs_u.borrow_mut();
-                let Some(bs) = guard.as_mut() else {
-                    return;
-                };
-                if !bs.engaged {
-                    if ox.hypot(oy) < 6.0 {
+                let mut should_claim = false;
+                let mut should_start_loop = false;
+                {
+                    let Ok(mut guard) = bs_u.try_borrow_mut() else {
                         return;
+                    };
+                    let Some(bs) = guard.as_mut() else {
+                        return;
+                    };
+                    if !bs.engaged {
+                        if ox.hypot(oy) < 6.0 {
+                            return;
+                        }
+                        bs.engaged = true;
+                        should_claim = true;
+                        bs.dragging_flag.set(true);
+                        bs.overlay.add_css_class("desktop-widget-bubble");
+                        // Initial bubble-lift pop impulse!
+                        bs.vsx = 0.032;
+                        bs.vsy = 0.032;
                     }
-                    bs.engaged = true;
-                    g.set_state(gtk4::EventSequenceState::Claimed);
-                    bs.dragging_flag.set(true);
-                    bs.overlay.add_css_class("desktop-widget-bubble");
-                    // Initial bubble-lift pop impulse!
-                    bs.vsx = 0.032;
-                    bs.vsy = 0.032;
+
+                    let (sw, sh, dock_res) = {
+                        let st = st_u.borrow();
+                        (
+                            st.screen_w as f64,
+                            st.screen_h as f64,
+                            st.dock_reserved_bottom as f64,
+                        )
+                    };
+                    let max_x = (sw - bs.w - 8.0).max(8.0);
+                    let max_y = (sh - dock_res.min(84.0) - bs.h - 6.0).max(8.0);
+                    bs.target_x = (bs.start_x + ox).clamp(8.0, max_x);
+                    bs.target_y = (bs.start_y + oy).clamp(8.0, max_y);
+
+                    if !bs.anim_running {
+                        bs.anim_running = true;
+                        bs.last_frame_us = 0;
+                        should_start_loop = true;
+                    }
                 }
 
-                let (sw, sh, dock_res) = {
-                    let st = st_u.borrow();
-                    (
-                        st.screen_w as f64,
-                        st.screen_h as f64,
-                        st.dock_reserved_bottom as f64,
-                    )
-                };
-                let max_x = (sw - bs.w - 8.0).max(8.0);
-                let max_y = (sh - dock_res.min(84.0) - bs.h - 6.0).max(8.0);
-                bs.target_x = (bs.start_x + ox).clamp(8.0, max_x);
-                bs.target_y = (bs.start_y + oy).clamp(8.0, max_y);
+                if should_claim {
+                    g.set_state(gtk4::EventSequenceState::Claimed);
+                }
 
-                if !bs.anim_running {
-                    bs.anim_running = true;
-                    bs.last_frame_us = 0;
+                if should_start_loop {
                     let bs_loop = bs_u.clone();
                     let st_loop = st_u.clone();
                     // VSync-locked frame clock callback -> silky 60/120 FPS with pure GPU GskTransform!
@@ -491,7 +503,6 @@ pub fn build_desktop(
         let canvas_c = canvas.clone();
         let items_c = widget_items.clone();
         let bs_c = bubble_state.clone();
-        let anim_c = animator.clone();
         Rc::new(move || {
             *bs_c.borrow_mut() = None;
             while let Some(child) = canvas_c.first_child() {
@@ -501,7 +512,7 @@ pub fn build_desktop(
 
             let widgets_list = state_w.borrow().config.desktop_widgets.clone();
             for wcfg in widgets_list {
-                let item = build_single_desktop_widget(&wcfg, state_w.clone(), anim_c.clone());
+                let item = build_single_desktop_widget(&wcfg, state_w.clone());
                 canvas_c.put(&item.overlay, wcfg.x, wcfg.y);
                 items_c.borrow_mut().push(item);
             }
@@ -752,7 +763,6 @@ pub fn build_secondary_desktop(
 fn build_single_desktop_widget(
     cfg: &DesktopWidgetConfig,
     state: SharedState,
-    animator: LaunchAnimator,
 ) -> DesktopWidgetItem {
     let overlay = gtk4::Overlay::new();
     overlay.add_css_class("desktop-widget-card");
@@ -1110,12 +1120,8 @@ fn build_single_desktop_widget(
                 l.set_max_width_chars(12);
                 bx.append(&l);
                 btn.set_child(Some(&bx));
-                let pos_a = pos.clone();
-                let w_half = cfg.w as f64 * 0.5;
-                let h_half = cfg.h as f64 * 0.5;
                 btn.connect_clicked(move |_| {
-                    let (px, py) = *pos_a.borrow();
-                    animator.launch_app(app_entry.clone(), px + w_half, py + h_half, 48.0);
+                    app_entry.launch();
                 });
                 content.append(&btn);
             } else {
