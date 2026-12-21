@@ -1329,13 +1329,15 @@ fn main() {
         );
         taskbar_win.present();
 
-        // Track secondary desktop + taskbar windows by connector so hotplugged/reconnected monitors
-        // reuse their windows cleanly (ZERO duplicate windows, ZERO leaked callbacks!)
+        // Track secondary desktop + taskbar windows lazily by connector:
+        // - Never creates a redundant secondary desktop for the primary monitor
+        // - Never creates hidden secondary taskbar windows when `secondary_dock.enabled == false`!
         let secondary_wins: Rc<
-            RefCell<HashMap<String, (gdk::Monitor, gtk4::Window, gtk4::ApplicationWindow)>>,
+            RefCell<HashMap<String, (gdk::Monitor, Option<gtk4::Window>, Option<gtk4::ApplicationWindow>)>>,
         > = Rc::new(RefCell::new(HashMap::new()));
         let active_mon_ref: Rc<RefCell<Option<gdk::Monitor>>> =
             Rc::new(RefCell::new(primary_mon.clone()));
+        let reconciling = Rc::new(Cell::new(false));
 
         let reconcile_monitors: Rc<dyn Fn()> = {
             let app_m = app.clone();
@@ -1344,13 +1346,19 @@ fn main() {
             let tray_m = shared_tray.clone();
             let active_m = active_mon_ref.clone();
             let sec_map = secondary_wins.clone();
+            let rec_guard = reconciling.clone();
             let menu_m = ctx_menu.clone();
             let anim_m = animator.clone();
             let cb_toggle = on_toggle_launcher.clone();
             let cb_widgets = on_open_widgets.clone();
             let cb_settings = on_open_settings.clone();
             Rc::new(move || {
+                if rec_guard.get() {
+                    return;
+                }
+                rec_guard.set(true);
                 let Some(display) = gdk::Display::default() else {
+                    rec_guard.set(false);
                     return;
                 };
                 let monitors = display.monitors();
@@ -1370,71 +1378,12 @@ fn main() {
                     }
                 }
                 if valid_mons.is_empty() {
+                    rec_guard.set(false);
                     return;
                 }
 
-                // 1. Ensure secondary desktop + taskbar exist and are bound to the latest gdk::Monitor object
-                let mut sec_changed = false;
-                for (mon, conn, _) in &valid_mons {
-                    let mut map = sec_map.borrow_mut();
-                    if let Some((old_mon, s_desk, s_dock)) = map.get_mut(conn) {
-                        if old_mon != mon {
-                            *old_mon = mon.clone();
-                            sec_changed = true;
-                            if gtk4_layer_shell::is_supported() {
-                                s_desk.set_visible(false);
-                                s_desk.set_monitor(Some(mon));
-                                s_dock.set_visible(false);
-                                s_dock.set_monitor(Some(mon));
-                            }
-                        }
-                    } else {
-                        sec_changed = true;
-                        let s_desk = desktop::build_secondary_desktop(
-                            &app_m,
-                            st_m.clone(),
-                            mon,
-                            conn.clone(),
-                            menu_m.clone(),
-                            cb_settings.clone(),
-                        );
-                        let s_dock = taskbar::build_secondary_taskbar(
-                            &app_m,
-                            st_m.clone(),
-                            mon,
-                            conn.clone(),
-                            tray_m.clone(),
-                            menu_m.clone(),
-                            anim_m.clone(),
-                            cb_toggle.clone(),
-                            cb_widgets.clone(),
-                            cb_settings.clone(),
-                        );
-                        map.insert(conn.clone(), (mon.clone(), s_desk, s_dock));
-                    }
-                }
-
-                // Hide secondary windows belonging to disconnected monitors
-                {
-                    let live_conns: std::collections::HashSet<&str> =
-                        valid_mons.iter().map(|(_, c, _)| c.as_str()).collect();
-                    for (conn, (_, s_desk, s_dock)) in sec_map.borrow().iter() {
-                        if !live_conns.contains(conn.as_str()) {
-                            if s_desk.is_visible() || s_dock.is_visible() {
-                                sec_changed = true;
-                            }
-                            s_desk.set_visible(false);
-                            s_dock.set_visible(false);
-                        }
-                    }
-                }
-
-                // 2. Persistent primary taskbar placement:
-                //    - Always prefer the user's originally configured monitor (`config.monitor_connector`).
-                //    - If that monitor is powered off / unplugged, automatically fall back to whichever
-                //      monitor remains connected WITHOUT overwriting `config.monitor_connector`.
-                //    - The moment the originally programmed monitor comes back, automatically return to it!
-                let (preferred, cur_conn, cur_x, cur_y, cur_w, cur_h) = {
+                // 1. Determine active primary monitor first so we NEVER create wasted secondary windows for it!
+                let (preferred, cur_conn, cur_x, cur_y, cur_w, cur_h, sec_dock_on) = {
                     let st = st_m.borrow();
                     (
                         st.config.monitor_connector.clone(),
@@ -1443,6 +1392,7 @@ fn main() {
                         st.mon_y,
                         st.screen_w as i32,
                         st.screen_h as i32,
+                        st.config.secondary_dock.enabled,
                     )
                 };
 
@@ -1454,8 +1404,92 @@ fn main() {
                     .cloned();
 
                 let Some((target_mon, target_conn, tg)) = chosen else {
+                    rec_guard.set(false);
                     return;
                 };
+
+                // 2. Lazily ensure secondary desktop (and optional secondary dock) ONLY for non-primary monitors
+                let mut sec_changed = false;
+                for (mon, conn, _) in &valid_mons {
+                    if conn == &target_conn {
+                        // Hide any existing secondary windows on the monitor that just became primary
+                        if let Some((_, s_desk_opt, s_dock_opt)) = sec_map.borrow().get(conn) {
+                            if let Some(sd) = s_desk_opt {
+                                sd.set_visible(false);
+                            }
+                            if let Some(sk) = s_dock_opt {
+                                sk.set_visible(false);
+                            }
+                        }
+                        continue;
+                    }
+                    let mut map = sec_map.borrow_mut();
+                    let entry = map
+                        .entry(conn.clone())
+                        .or_insert_with(|| (mon.clone(), None, None));
+                    if &entry.0 != mon {
+                        entry.0 = mon.clone();
+                        sec_changed = true;
+                        if gtk4_layer_shell::is_supported() {
+                            if let Some(ref sd) = entry.1 {
+                                sd.set_visible(false);
+                                sd.set_monitor(Some(mon));
+                            }
+                            if let Some(ref sk) = entry.2 {
+                                sk.set_visible(false);
+                                sk.set_monitor(Some(mon));
+                            }
+                        }
+                    }
+                    if entry.1.is_none() {
+                        sec_changed = true;
+                        entry.1 = Some(desktop::build_secondary_desktop(
+                            &app_m,
+                            st_m.clone(),
+                            mon,
+                            conn.clone(),
+                            menu_m.clone(),
+                            cb_settings.clone(),
+                        ));
+                    }
+                    if sec_dock_on && entry.2.is_none() {
+                        sec_changed = true;
+                        entry.2 = Some(taskbar::build_secondary_taskbar(
+                            &app_m,
+                            st_m.clone(),
+                            mon,
+                            conn.clone(),
+                            tray_m.clone(),
+                            menu_m.clone(),
+                            anim_m.clone(),
+                            cb_toggle.clone(),
+                            cb_widgets.clone(),
+                            cb_settings.clone(),
+                        ));
+                    }
+                }
+
+                // Hide secondary windows belonging to disconnected monitors
+                {
+                    let live_conns: std::collections::HashSet<&str> =
+                        valid_mons.iter().map(|(_, c, _)| c.as_str()).collect();
+                    for (conn, (_, s_desk_opt, s_dock_opt)) in sec_map.borrow().iter() {
+                        if !live_conns.contains(conn.as_str()) {
+                            if let Some(sd) = s_desk_opt {
+                                if sd.is_visible() {
+                                    sec_changed = true;
+                                }
+                                sd.set_visible(false);
+                            }
+                            if let Some(sk) = s_dock_opt {
+                                if sk.is_visible() {
+                                    sec_changed = true;
+                                }
+                                sk.set_visible(false);
+                            }
+                        }
+                    }
+                }
 
                 let mon_obj_changed = active_m.borrow().as_ref() != Some(&target_mon);
                 let geom_changed = cur_conn.as_deref() != Some(target_conn.as_str())
@@ -1478,8 +1512,15 @@ fn main() {
                 } else if sec_changed {
                     state::notify_secondary_change(&st_m);
                 }
+                rec_guard.set(false);
             })
         };
+
+        // Also trigger lazy creation immediately if user enables secondary dock in Settings!
+        {
+            let rec_sec = reconcile_monitors.clone();
+            shared.borrow_mut().on_secondary_change.push(rec_sec);
+        }
 
         // Initial secondary windows setup + react immediately to hotplug / monitor power off & on!
         reconcile_monitors();

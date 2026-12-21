@@ -1934,7 +1934,7 @@ fn render_dock_tex(
         &mut st.disp_cache,
     );
     drop(st);
-    image_buf_to_texture(&rendered)
+    image_buf_to_texture(rendered)
 }
 
 fn compute_dock_icon_center(
@@ -2576,5 +2576,5 @@ fn render_secondary_dock_tex(
         &mut st.disp_cache,
     );
     drop(st);
-    image_buf_to_texture(&rendered)
+    image_buf_to_texture(rendered)
 }

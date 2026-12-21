@@ -68,20 +68,16 @@ pub fn build_launcher(
     fixed.set_hexpand(true);
     fixed.set_vexpand(true);
 
-    // Explicit fullscreen click-catcher DrawingArea placed BEHIND the Launcher card in `fixed`:
-    // guarantees Wayland/GTK4 allocates a full-screen input region so ANY click outside the card
-    // hits this widget directly and immediately closes the Launcher!
-    let backdrop_catcher = gtk4::DrawingArea::new();
+    // Lightweight CSS-styled fullscreen click-catcher Box placed BEHIND the Launcher card:
+    // ZERO 4 MiB Cairo DrawingArea surface, yet still allocates a full-screen Wayland input region!
+    let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    backdrop_catcher.add_css_class("launcher-click-catcher");
     {
         let (sw, sh) = {
             let st = state.borrow();
             (st.screen_w as i32, st.screen_h as i32)
         };
         backdrop_catcher.set_size_request(sw, sh);
-        backdrop_catcher.set_draw_func(|_, cr, _, _| {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.01);
-            let _ = cr.paint();
-        });
     }
     fixed.put(&backdrop_catcher, 0.0, 0.0);
 
@@ -1009,5 +1005,5 @@ fn render_launcher_tex(
         &mut st.disp_cache,
     );
     drop(st);
-    image_buf_to_texture(&rendered)
+    image_buf_to_texture(rendered)
 }

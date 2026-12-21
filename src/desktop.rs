@@ -96,46 +96,14 @@ pub fn build_desktop(
 
     let overlay = gtk4::Overlay::new();
 
-    // 1. Fullscreen Wallpaper surface (cached 3-byte RGB texture -> 0 MB cloned on redraw!)
-    let wall_area = gtk4::DrawingArea::new();
-    wall_area.set_hexpand(true);
-    wall_area.set_vexpand(true);
-    let wall_tex_cache: Rc<RefCell<Option<(u64, gtk4::gdk::MemoryTexture)>>> =
-        Rc::new(RefCell::new(None));
-    {
-        let st_c = state.clone();
-        let cache_c = wall_tex_cache.clone();
-        wall_area.set_draw_func(move |_area, cr, width, height| {
-            if width < 4 || height < 4 {
-                return;
-            }
-            let ver = st_c.borrow().visual_version;
-            let tex = {
-                let mut cache = cache_c.borrow_mut();
-                if let Some((k, t)) = cache.as_ref() {
-                    if *k == ver {
-                        t.clone()
-                    } else {
-                        let t = rgb_buf_to_texture(&st_c.borrow().backdrop.sharp);
-                        *cache = Some((ver, t.clone()));
-                        t
-                    }
-                } else {
-                    let t = rgb_buf_to_texture(&st_c.borrow().backdrop.sharp);
-                    *cache = Some((ver, t.clone()));
-                    t
-                }
-            };
-            let snap = gtk4::Snapshot::new();
-            snap.append_texture(
-                &tex,
-                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-            );
-            if let Some(node) = snap.to_node() {
-                node.draw(cr);
-            }
-        });
-    }
+    // 1. Fullscreen GPU-direct Wallpaper surface via gtk4::Picture (ZERO 4 MiB Cairo surface,
+    //    ZERO 3 MiB duplicate copy — shares `BackdropPyramid.sharp`'s `glib::Bytes` directly!)
+    let wall_pic = gtk4::Picture::new();
+    wall_pic.set_hexpand(true);
+    wall_pic.set_vexpand(true);
+    wall_pic.set_can_shrink(true);
+    wall_pic.set_content_fit(gtk4::ContentFit::Fill);
+    let last_wall_ver = Rc::new(Cell::new(0u64));
 
     // 2. Draggable desktop widgets canvas
     let canvas = gtk4::Fixed::new();
@@ -150,7 +118,7 @@ pub fn build_desktop(
         left_click.connect_pressed(move |_, _, _, _| {
             menu_h.hide();
         });
-        wall_area.add_controller(left_click);
+        wall_pic.add_controller(left_click);
     }
 
     // 4. Right-click desktop context menu (PlasmaShell style + Liquid Glass!)
@@ -244,7 +212,7 @@ pub fn build_desktop(
             ];
             menu_d.show_at(x as i32, y as i32, false, entries);
         });
-        wall_area.add_controller(right_click);
+        wall_pic.add_controller(right_click);
     }
 
     // Rebuild all desktop widgets on canvas + registry for VSync GPU 60 FPS bubble drag physics!
@@ -541,25 +509,26 @@ pub fn build_desktop(
 
     rebuild_widgets();
 
-    overlay.set_child(Some(&wall_area));
+    overlay.set_child(Some(&wall_pic));
     overlay.add_overlay(&canvas);
     win.set_child(Some(&overlay));
 
     // Register listeners
     {
-        let wall_c = wall_area.clone();
+        let wall_c = wall_pic.clone();
         let items_c = widget_items.clone();
         let win_c = win.clone();
         let st_c = state.clone();
-        let wcache_c = wall_tex_cache.clone();
+        let lver_c = last_wall_ver;
         let on_vis = Rc::new(move || {
-            let (dark, enabled) = {
+            let (dark, enabled, wver) = {
                 let st = st_c.borrow();
-                (st.config.dark, st.config.desktop_enabled)
+                (st.config.dark, st.config.desktop_enabled, st.wallpaper_version)
             };
             win_c.set_visible(enabled);
             if !enabled {
-                *wcache_c.borrow_mut() = None;
+                wall_c.set_paintable(gtk4::gdk::Paintable::NONE);
+                lver_c.set(0);
                 trim_heap();
                 return;
             }
@@ -568,7 +537,11 @@ pub fn build_desktop(
             } else {
                 win_c.add_css_class("light-glass-text");
             }
-            wall_c.queue_draw();
+            if lver_c.get() != wver {
+                let tex = st_c.borrow().backdrop.sharp.to_texture();
+                wall_c.set_paintable(Some(&tex));
+                lver_c.set(wver);
+            }
             for it in items_c.borrow().iter() {
                 it.glass.queue_draw();
             }
@@ -579,7 +552,6 @@ pub fn build_desktop(
         st.on_widgets_change.push(rebuild_widgets);
 
         let win_m = win.clone();
-        let wall_m = wall_area.clone();
         let st_m = state.clone();
         st.on_monitor_change.push(Rc::new(move |mon| {
             if gtk4_layer_shell::is_supported() {
@@ -588,7 +560,6 @@ pub fn build_desktop(
                 win_m.set_monitor(Some(mon));
                 if enabled {
                     win_m.present();
-                    wall_m.queue_draw();
                 }
             }
         }));
@@ -628,53 +599,18 @@ pub fn build_secondary_desktop(
         win.set_keyboard_mode(KeyboardMode::None);
     }
 
-    let wall_area = gtk4::DrawingArea::new();
-    wall_area.set_hexpand(true);
-    wall_area.set_vexpand(true);
-    let wall_tex_cache: Rc<RefCell<Option<((u64, i32, i32), gtk4::gdk::MemoryTexture)>>> =
-        Rc::new(RefCell::new(None));
-    {
-        let st_c = state.clone();
-        let conn_c = connector.clone();
-        let cache_c = wall_tex_cache.clone();
-        wall_area.set_draw_func(move |_area, cr, width, height| {
-            if width < 4 || height < 4 {
-                return;
-            }
-            let ver = st_c.borrow().visual_version;
-            let key = (ver, width, height);
-            let tex = {
-                let mut cache = cache_c.borrow_mut();
-                if let Some((k, t)) = cache.as_ref() {
-                    if *k == key {
-                        t.clone()
-                    } else {
-                        let pyr = st_c
-                            .borrow_mut()
-                            .backdrop_for_monitor(&conn_c, width as u32, height as u32);
-                        let t = rgb_buf_to_texture(&pyr.sharp);
-                        *cache = Some((key, t.clone()));
-                        t
-                    }
-                } else {
-                    let pyr = st_c
-                        .borrow_mut()
-                        .backdrop_for_monitor(&conn_c, width as u32, height as u32);
-                    let t = rgb_buf_to_texture(&pyr.sharp);
-                    *cache = Some((key, t.clone()));
-                    t
-                }
-            };
-            let snap = gtk4::Snapshot::new();
-            snap.append_texture(
-                &tex,
-                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-            );
-            if let Some(node) = snap.to_node() {
-                node.draw(cr);
-            }
-        });
-    }
+    let mon_geom = monitor.geometry();
+    let mon_w = mon_geom.width().max(640) as u32;
+    let mon_h = mon_geom.height().max(480) as u32;
+
+    // GPU-direct gtk4::Picture: ZERO 4 MiB Cairo surface, and when using the same wallpaper
+    // as the primary monitor it shares `st.backdrop.sharp`'s glib::Bytes -> 0.0 MiB extra RAM!
+    let wall_pic = gtk4::Picture::new();
+    wall_pic.set_hexpand(true);
+    wall_pic.set_vexpand(true);
+    wall_pic.set_can_shrink(true);
+    wall_pic.set_content_fit(gtk4::ContentFit::Cover);
+    let last_wall_ver = Rc::new(Cell::new(0u64));
 
     // Right-click on secondary monitor wallpaper -> change this monitor's independent wallpaper!
     {
@@ -747,35 +683,60 @@ pub fn build_secondary_desktop(
             ];
             menu_d.show_at(x as i32, y as i32, false, entries);
         });
-        wall_area.add_controller(rc);
+        wall_pic.add_controller(rc);
     }
 
-    win.set_child(Some(&wall_area));
+    win.set_child(Some(&wall_pic));
 
-    // Redraw whenever wallpaper changes, and hide automatically if this monitor becomes primary!
+    // Update texture ONLY when wallpaper_version changes, and free texture if hidden / promoted to primary!
     {
-        let wall_c = wall_area.clone();
+        let wall_c = wall_pic.clone();
         let win_c = win.clone();
         let st_c = state.clone();
         let conn_c = connector.clone();
-        let cache_c = wall_tex_cache.clone();
+        let lver_c = last_wall_ver;
         let on_vis = Rc::new(move || {
-            let (enabled, is_primary) = {
+            let (enabled, is_primary, wver, custom_override) = {
                 let s = st_c.borrow();
+                let ov = s
+                    .config
+                    .monitor_wallpapers
+                    .get(&conn_c)
+                    .filter(|p| !p.is_empty())
+                    .cloned();
                 (
                     s.config.desktop_enabled,
                     s.primary_connector.as_deref() == Some(conn_c.as_str()),
+                    s.wallpaper_version,
+                    ov,
                 )
             };
             let show = enabled && !is_primary;
             if show {
+                if lver_c.get() != wver {
+                    let tex = if let Some(custom_p) = custom_override {
+                        // Independent wallpaper: load sharp RGB only (no wasted soft/blur pyramid!)
+                        let (sharp, _) =
+                            crate::wallpaper::load_sharp_for_screen(mon_w, mon_h, Some(&custom_p));
+                        rgb_buf_to_texture(sharp)
+                    } else {
+                        // Same wallpaper as primary: ZERO-COPY share of primary sharp glib::Bytes!
+                        st_c.borrow().backdrop.sharp.to_texture()
+                    };
+                    wall_c.set_paintable(Some(&tex));
+                    lver_c.set(wver);
+                    trim_heap();
+                }
                 if !win_c.is_visible() {
                     win_c.present();
                 }
-                wall_c.queue_draw();
             } else {
                 win_c.set_visible(false);
-                *cache_c.borrow_mut() = None;
+                if lver_c.get() != 0 {
+                    wall_c.set_paintable(gtk4::gdk::Paintable::NONE);
+                    lver_c.set(0);
+                    trim_heap();
+                }
             }
         });
         on_vis();
@@ -1238,7 +1199,7 @@ fn render_widget_glass(
         )
     };
     drop(st);
-    image_buf_to_texture(&rendered)
+    image_buf_to_texture(rendered)
 }
 
 fn widget_header_label(kind: &DesktopWidgetKind) -> &'static str {

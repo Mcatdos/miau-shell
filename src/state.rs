@@ -25,8 +25,8 @@ pub fn configure_low_ram_allocator() {
     const M_ARENA_MAX: i32 = -8;
     unsafe {
         let _ = mallopt(M_ARENA_MAX, 2);
-        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+        let _ = mallopt(M_MMAP_THRESHOLD, 64 * 1024);
     }
 }
 
@@ -50,6 +50,7 @@ pub struct AppState {
     pub monitor_backdrops: HashMap<String, Arc<BackdropPyramid>>,
     pub primary_connector: Option<String>,
     pub visual_version: u64,
+    pub wallpaper_version: u64,
     pub mon_x: i32,
     pub mon_y: i32,
     pub screen_w: u32,
@@ -115,6 +116,7 @@ impl AppState {
             monitor_backdrops: HashMap::new(),
             primary_connector,
             visual_version: 1,
+            wallpaper_version: 1,
             mon_x,
             mon_y,
             screen_w,
@@ -198,6 +200,7 @@ impl AppState {
 
     pub fn clear_live_screen(&mut self) {
         if self.live_screen_backdrop.take().is_some() {
+            self.disp_cache.clear();
             trim_heap();
         }
     }
@@ -218,6 +221,7 @@ impl AppState {
 
     pub fn clear_live_menu(&mut self) {
         if self.live_menu_backdrop.take().is_some() {
+            self.disp_cache.clear();
             trim_heap();
         }
     }
@@ -235,6 +239,7 @@ impl AppState {
         self.monitor_backdrops.clear();
         self.disp_cache.clear();
         self.visual_version += 1;
+        self.wallpaper_version += 1;
         trim_heap();
     }
 
@@ -264,6 +269,7 @@ impl AppState {
             ));
         }
         self.visual_version += 1;
+        self.wallpaper_version += 1;
         trim_heap();
     }
 
@@ -568,28 +574,22 @@ pub fn sync_dock_overlay(state: &SharedState) {
     }
 }
 
-/// Converts an RGBA8 `ImageBuf` into a `gdk::MemoryTexture` for crisp GTK4 rendering.
-pub fn image_buf_to_texture(buf: &ImageBuf) -> gdk::MemoryTexture {
-    let bytes = glib::Bytes::from(&buf.data);
-    gdk::MemoryTexture::new(
-        buf.w as i32,
-        buf.h as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        (buf.w * 4) as usize,
-    )
+/// Zero-copy conversion of an owned RGBA8 `ImageBuf` into a `gdk::MemoryTexture`!
+pub fn image_buf_to_texture(buf: ImageBuf) -> gdk::MemoryTexture {
+    let w = buf.w as i32;
+    let h = buf.h as i32;
+    let stride = (buf.w * 4) as usize;
+    let bytes = glib::Bytes::from_owned(buf.data);
+    gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &bytes, stride)
 }
 
-/// Converts a 3-byte RGB8 `RgbBuf` into a `gdk::MemoryTexture` (25% less memory than RGBA8!).
-pub fn rgb_buf_to_texture(buf: &RgbBuf) -> gdk::MemoryTexture {
-    let bytes = glib::Bytes::from(&buf.data);
-    gdk::MemoryTexture::new(
-        buf.w as i32,
-        buf.h as i32,
-        gdk::MemoryFormat::R8g8b8,
-        &bytes,
-        (buf.w * 3) as usize,
-    )
+/// Zero-copy conversion of an owned 3-byte RGB8 `RgbBuf` into a `gdk::MemoryTexture`!
+pub fn rgb_buf_to_texture(buf: RgbBuf) -> gdk::MemoryTexture {
+    let w = buf.w as i32;
+    let h = buf.h as i32;
+    let stride = (buf.w * 3) as usize;
+    let bytes = glib::Bytes::from_owned(buf.data);
+    gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8, &bytes, stride)
 }
 
 pub fn make_app_icon(icon_name: &str, pixel_size: i32) -> gtk4::Image {

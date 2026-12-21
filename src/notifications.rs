@@ -531,5 +531,5 @@ fn render_toast_tex(state: &SharedState, width: i32, height: i32) -> gdk::Memory
         &mut st.disp_cache,
     );
     drop(st);
-    image_buf_to_texture(&rendered)
+    image_buf_to_texture(rendered)
 }

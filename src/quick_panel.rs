@@ -1796,5 +1796,5 @@ fn render_qp_tex(
         &mut st.disp_cache,
     );
     drop(st);
-    image_buf_to_texture(&rendered)
+    image_buf_to_texture(rendered)
 }

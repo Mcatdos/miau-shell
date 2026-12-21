@@ -1,3 +1,4 @@
+use gtk4::{gdk, glib};
 use image::{DynamicImage, RgbImage};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,13 +93,98 @@ impl RgbBuf {
     }
 }
 
-/// Three-level RGB backdrop pyramid matching MiauLauncher's `Glass.kt` (3 bytes/px -> ~3.4 MB total!):
-/// - `sharp`: full resolution center-cropped wallpaper
+/// Zero-copy ref-counted 3-byte RGB8 image backed directly by `glib::Bytes`.
+/// Shared directly between `BackdropPyramid` and `gdk::MemoryTexture` with ZERO copies!
+#[derive(Clone)]
+pub struct SharedRgbBuf {
+    pub w: u32,
+    pub h: u32,
+    pub bytes: glib::Bytes,
+}
+
+impl SharedRgbBuf {
+    pub fn from_rgb_buf(buf: RgbBuf) -> Self {
+        Self {
+            w: buf.w,
+            h: buf.h,
+            bytes: glib::Bytes::from_owned(buf.data),
+        }
+    }
+
+    pub fn to_rgb_buf(&self) -> RgbBuf {
+        RgbBuf {
+            w: self.w,
+            h: self.h,
+            data: self.bytes.as_ref().to_vec(),
+        }
+    }
+
+    /// Zero-copy `gdk::MemoryTexture` sharing the exact same underlying `glib::Bytes` buffer!
+    pub fn to_texture(&self) -> gdk::MemoryTexture {
+        gdk::MemoryTexture::new(
+            self.w as i32,
+            self.h as i32,
+            gdk::MemoryFormat::R8g8b8,
+            &self.bytes,
+            (self.w * 3) as usize,
+        )
+    }
+
+    #[inline(always)]
+    pub fn sample_rgb(&self, x: f32, y: f32) -> [f32; 3] {
+        sample_rgb_slice(self.bytes.as_ref(), self.w, self.h, x, y)
+    }
+}
+
+#[inline(always)]
+fn sample_rgb_slice(d: &[u8], w: u32, h: u32, x: f32, y: f32) -> [f32; 3] {
+    let max_x = (w as f32) - 1.0;
+    let max_y = (h as f32) - 1.0;
+    let cx = x.clamp(0.0, max_x);
+    let cy = y.clamp(0.0, max_y);
+
+    let x0 = cx.floor() as u32;
+    let y0 = cy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = cx - x0 as f32;
+    let fy = cy - y0 as f32;
+
+    let stride = (w * 3) as usize;
+    let i00 = (y0 as usize) * stride + (x0 as usize) * 3;
+    let i10 = (y0 as usize) * stride + (x1 as usize) * 3;
+    let i01 = (y1 as usize) * stride + (x0 as usize) * 3;
+    let i11 = (y1 as usize) * stride + (x1 as usize) * 3;
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    const INV255: f32 = 1.0 / 255.0;
+    [
+        (d[i00] as f32 * w00 + d[i10] as f32 * w10 + d[i01] as f32 * w01 + d[i11] as f32 * w11)
+            * INV255,
+        (d[i00 + 1] as f32 * w00
+            + d[i10 + 1] as f32 * w10
+            + d[i01 + 1] as f32 * w01
+            + d[i11 + 1] as f32 * w11)
+            * INV255,
+        (d[i00 + 2] as f32 * w00
+            + d[i10 + 2] as f32 * w10
+            + d[i01 + 2] as f32 * w01
+            + d[i11 + 2] as f32 * w11)
+            * INV255,
+    ]
+}
+
+/// Three-level RGB backdrop pyramid matching MiauLauncher's `Glass.kt` (3 bytes/px, zero-copy sharp!):
+/// - `sharp`: full resolution center-cropped wallpaper (shared zero-copy with `gtk4::Picture`!)
 /// - `soft`: 1/3 downscale + 2 passes box blur (radius 1)
 /// - `blur`: 1/8 downscale + 3 passes box blur (radius 4) + visionOS vibrancy
 #[derive(Clone)]
 pub struct BackdropPyramid {
-    pub sharp: RgbBuf,
+    pub sharp: SharedRgbBuf,
     pub soft: RgbBuf,
     pub blur: RgbBuf,
     pub source_label: String,
@@ -109,7 +195,7 @@ impl BackdropPyramid {
         let soft = soft_of(&sharp);
         let blur = blur_of(&sharp);
         Self {
-            sharp,
+            sharp: SharedRgbBuf::from_rgb_buf(sharp),
             soft,
             blur,
             source_label,
@@ -117,17 +203,22 @@ impl BackdropPyramid {
     }
 
     pub fn load_for_screen(w: u32, h: u32, custom_path: Option<&str>) -> Self {
-        if let Some(p) = custom_path {
-            if let Some(cropped) = load_cropped(Path::new(p), w, h) {
-                return Self::from_sharp(cropped, p.to_string());
-            }
-        }
-        if let Some((path, cropped)) = detect_system_wallpaper_cropped(w, h) {
-            return Self::from_sharp(cropped, path.display().to_string());
-        }
-        let waves = paint_waves(w, h);
-        Self::from_sharp(waves, "Ondas (generado)".to_string())
+        let (sharp, label) = load_sharp_for_screen(w, h, custom_path);
+        Self::from_sharp(sharp, label)
     }
+}
+
+/// Loads ONLY the cropped sharp RGB wallpaper (skipping soft/blur pyramids for wallpaper-only monitors!).
+pub fn load_sharp_for_screen(w: u32, h: u32, custom_path: Option<&str>) -> (RgbBuf, String) {
+    if let Some(p) = custom_path {
+        if let Some(cropped) = load_cropped(Path::new(p), w, h) {
+            return (cropped, p.to_string());
+        }
+    }
+    if let Some((path, cropped)) = detect_system_wallpaper_cropped(w, h) {
+        return (cropped, path.display().to_string());
+    }
+    (paint_waves(w, h), "Ondas (generado)".to_string())
 }
 
 fn load_cropped(path: &Path, w: u32, h: u32) -> Option<RgbBuf> {
@@ -149,6 +240,27 @@ pub fn center_crop(src: &DynamicImage, w: u32, h: u32) -> RgbBuf {
     let h = h.max(1);
     let resized = src.resize_to_fill(w, h, image::imageops::FilterType::Triangle);
     RgbBuf::from_rgb_image(resized.to_rgb8())
+}
+
+/// Resize a `SharedRgbBuf` with bilinear filtering (used for Settings preview).
+pub fn scale_shared_buf(src: &SharedRgbBuf, new_w: u32, new_h: u32) -> RgbBuf {
+    let new_w = new_w.max(1);
+    let new_h = new_h.max(1);
+    let mut out = RgbBuf::new(new_w, new_h);
+    let sx = src.w as f32 / new_w as f32;
+    let sy = src.h as f32 / new_h as f32;
+    for y in 0..new_h {
+        let fy = (y as f32 + 0.5) * sy - 0.5;
+        for x in 0..new_w {
+            let fx = (x as f32 + 0.5) * sx - 0.5;
+            let [r, g, b] = src.sample_rgb(fx, fy);
+            let idx = ((y * new_w + x) * 3) as usize;
+            out.data[idx] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.data[idx + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.data[idx + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
 }
 
 /// Resize an `RgbBuf` with bilinear filtering.

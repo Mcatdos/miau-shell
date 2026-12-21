@@ -935,7 +935,7 @@ impl DispMapCache {
         };
         let key = DispMap::key_for(w, h, r, bevel, rim, t);
         if !self.maps.contains_key(&key) {
-            while self.maps.len() >= 12 {
+            while self.maps.len() >= 6 {
                 if let Some(old_k) = self.order.pop_front() {
                     self.maps.remove(&old_k);
                 } else {

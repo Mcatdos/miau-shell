@@ -11,7 +11,7 @@ use crate::state::{
     notify_visual_change, notify_widgets_change, rgb_buf_to_texture, schedule_config_save,
     trim_heap, SharedState,
 };
-use crate::wallpaper::{paint_grid, paint_waves, scale_buf, BackdropPyramid};
+use crate::wallpaper::{paint_grid, paint_waves, scale_shared_buf, BackdropPyramid};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -118,7 +118,7 @@ impl PreviewState {
             let sharp = match self.backdrop_kind {
                 PreviewBackdrop::Wallpaper => {
                     let st = state.borrow();
-                    scale_buf(&st.backdrop.sharp, w, h)
+                    scale_shared_buf(&st.backdrop.sharp, w, h)
                 }
                 PreviewBackdrop::Grid => paint_grid(w, h),
                 PreviewBackdrop::Waves => paint_waves(w, h),
@@ -212,7 +212,7 @@ pub fn build_settings_window(
                 (t, st.config.veil_rgba(GlassMaterial::Thin))
             };
 
-            let mut frame = pyramid.sharp.clone();
+            let mut frame = pyramid.sharp.to_rgb_buf();
             let shapes = pv.shapes.clone();
             for s in &shapes {
                 let l = s.cx - (s.w as f32) * 0.5;
@@ -232,7 +232,7 @@ pub fn build_settings_window(
             }
             drop(pv);
 
-            let tex = rgb_buf_to_texture(&frame);
+            let tex = rgb_buf_to_texture(frame);
             let snap = gtk4::Snapshot::new();
             snap.append_texture(
                 &tex,
