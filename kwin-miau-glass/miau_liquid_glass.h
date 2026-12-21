@@ -31,6 +31,7 @@ public:
                     KWin::WindowPaintData &data) override;
 
     bool isActive() const override;
+    QString debug(const QString &parameter) const override;
     int requestedEffectChainPosition() const override { return 75; }
     bool blocksDirectScanout() const override { return false; }
 
@@ -51,6 +52,7 @@ private:
     const volatile MiauGlassShm *m_shm = nullptr;
     MiauGlassShm m_frameSnap{};
     bool m_frameSnapValid = false;
+    uint64_t m_drawnRectsCount = 0;
 
     std::unique_ptr<KWin::GLShader> m_downShader;
     std::unique_ptr<KWin::GLShader> m_upShader;

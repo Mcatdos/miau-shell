@@ -44,6 +44,7 @@ INC_FLAGS=(
     -I/usr/include/qt6
     -I/usr/include/qt6/QtCore
     -I/usr/include/qt6/QtGui
+    -I/usr/include/qt6/QtWidgets
     -I/usr/include/qt6/QtQml
     -I/usr/include/qt6/QtQmlIntegration
     -I/usr/include/qt6/QtQuick

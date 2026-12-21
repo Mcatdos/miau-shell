@@ -5,6 +5,7 @@
 #include <kwin/core/renderviewport.h>
 #include <kwin/opengl/glshadermanager.h>
 #include <kwin/opengl/glvertexbuffer.h>
+#include <kwin/window.h>
 
 #include <QDebug>
 #include <QMatrix4x4>
@@ -94,6 +95,8 @@ uint32_t MiauLiquidGlassEffect::identifyWindow(EffectWindow *w, const MiauGlassS
     if (w->isDock()) {
         return MIAU_WIN_DOCK;
     }
+
+    // Check explicit caption/class/role first (works for any xdg_toplevel or named surface)
     const QString tag = (w->windowClass() + QLatin1Char(' ') + w->windowRole() + QLatin1Char(' ') + w->caption()).toLower();
     if (tag.contains(QLatin1String("miau-launcher")) || tag.contains(QLatin1String("miaushell apps"))) {
         return MIAU_WIN_LAUNCHER;
@@ -119,7 +122,118 @@ uint32_t MiauLiquidGlassEffect::identifyWindow(EffectWindow *w, const MiauGlassS
     if (tag.contains(QLatin1String("miau-widgets")) || tag.contains(QLatin1String("miaushell widgets"))) {
         return MIAU_WIN_WIDGETS;
     }
-    return MIAU_WIN_NONE;
+
+    // Wayland wlr-layer-shell windows in KWin 6 have empty class/role/caption:
+    // identify them deterministically via Layer + geometry + stacking order!
+    Window *kw = w->window();
+    if (!kw) {
+        return MIAU_WIN_NONE;
+    }
+    const Layer layer = kw->layer();
+    if (layer == DesktopLayer) {
+        return MIAU_WIN_NONE;
+    }
+    if (layer == BelowLayer) {
+        return MIAU_WIN_WIDGETS;
+    }
+    // Normal windows (Settings, Widgets Gallery) should NOT get fullscreen glass
+    if (layer == NormalLayer || w->isNormalWindow() || w->isDialog()) {
+        return MIAU_WIN_NONE;
+    }
+
+    // Remaining layer-shell surfaces of miau-shell (OverlayLayer / AboveLayer / NotificationLayer)
+    const RectF fg = w->frameGeometry();
+    const bool isFullscreenOverlay = (fg.width() >= 800.0 && fg.height() >= 420.0);
+    if (!isFullscreenOverlay) {
+        // Compact anchored popups: top-right notification toast vs bottom dock window preview
+        return (fg.y() < 120.0) ? MIAU_WIN_NOTIFICATION : MIAU_WIN_PREVIEW;
+    }
+
+    // Fullscreen overlays (Launcher, QuickPanel, Clipboard, Overflow, ContextMenu):
+    // match the k-th visible fullscreen miau-shell overlay in KWin's stacking order
+    // against the k-th active fullscreen overlay win_id in SHM (ordered bottom-to-top)!
+    static constexpr uint32_t kOverlayOrder[] = {
+        MIAU_WIN_LAUNCHER,
+        MIAU_WIN_QUICK_PANEL,
+        MIAU_WIN_CLIPBOARD,
+        MIAU_WIN_OVERFLOW,
+        MIAU_WIN_CONTEXT_MENU,
+    };
+    const uint32_t count = std::min<uint32_t>(snap.rect_count, MIAU_MAX_RECTS);
+    uint32_t activeOverlays[5] = {};
+    int activeN = 0;
+    for (uint32_t cand : kOverlayOrder) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (snap.rects[i].win_id == cand && snap.rects[i].alpha > 0.01f) {
+                activeOverlays[activeN++] = cand;
+                break;
+            }
+        }
+    }
+    if (activeN == 0) {
+        return MIAU_WIN_NONE;
+    }
+    if (activeN == 1) {
+        return activeOverlays[0];
+    }
+
+    int myIdx = 0;
+    const auto stack = effects->stackingOrder();
+    for (EffectWindow *other : stack) {
+        if (other == w) {
+            break;
+        }
+        if (!other || other->pid() != snap.owner_pid || other->isDeleted() || !other->isVisible()) {
+            continue;
+        }
+        if (other->isDesktop() || other->isDock()) {
+            continue;
+        }
+        Window *okw = other->window();
+        if (!okw || okw->layer() == DesktopLayer || okw->layer() == BelowLayer || okw->layer() == NormalLayer) {
+            continue;
+        }
+        const RectF ofg = other->frameGeometry();
+        if (ofg.width() >= 800.0 && ofg.height() >= 420.0) {
+            ++myIdx;
+        }
+    }
+    return activeOverlays[std::min(myIdx, activeN - 1)];
+}
+
+QString MiauLiquidGlassEffect::debug(const QString &) const
+{
+    QString out;
+    out += QStringLiteral("shm_mapped=%1 valid=%2 shaders_ok=%3 shaders_failed=%4 drawn=%5\n")
+               .arg(m_shm != nullptr)
+               .arg(m_frameSnapValid)
+               .arg(m_glassShader != nullptr)
+               .arg(m_shadersFailed)
+               .arg(m_drawnRectsCount);
+    if (m_frameSnapValid) {
+        out += QStringLiteral("owner_pid=%1 enabled=%2 engine=%3 dark=%4 rects=%5\n")
+                   .arg(m_frameSnap.owner_pid)
+                   .arg(m_frameSnap.enabled)
+                   .arg(m_frameSnap.engine)
+                   .arg(m_frameSnap.dark)
+                   .arg(m_frameSnap.rect_count);
+        for (EffectWindow *w : effects->stackingOrder()) {
+            if (w && w->pid() == m_frameSnap.owner_pid && w->isVisible()) {
+                Window *kw = w->window();
+                const RectF fg = w->frameGeometry();
+                out += QStringLiteral("  win layer=%1 dock=%2 desk=%3 geom=(%4,%5 %6x%7) id=%8\n")
+                           .arg(kw ? int(kw->layer()) : -1)
+                           .arg(w->isDock())
+                           .arg(w->isDesktop())
+                           .arg(int(fg.x()))
+                           .arg(int(fg.y()))
+                           .arg(int(fg.width()))
+                           .arg(int(fg.height()))
+                           .arg(identifyWindow(w, m_frameSnap));
+            }
+        }
+    }
+    return out;
 }
 
 bool MiauLiquidGlassEffect::isActive() const
@@ -332,8 +446,12 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
 
-    // 1. Capture live VRAM background behind this glass panel (ZERO CPU copies!)
-    if (!m_sharpFbo->blitFromRenderTarget(renderTarget, viewport, capLogical, Rect(0, 0, capDevW, capDevH))) {
+    // 1. Capture live VRAM background behind this glass panel into the FULL m_sharpFbo
+    //    (0..m_bufW x 0..m_bufH -> UV spans exact [0..1, 0..1], ZERO uninitialized border bleed!)
+    if (!m_sharpFbo->blitFromRenderTarget(renderTarget, viewport, capLogical, Rect(0, 0, m_bufW, m_bufH))) {
+        if (auto *rtFbo = renderTarget.framebuffer()) {
+            glBindFramebuffer(GL_FRAMEBUFFER, rtFbo->handle());
+        }
         glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
         if (prevScissor) glEnable(GL_SCISSOR_TEST);
         if (prevBlend) glEnable(GL_BLEND);
@@ -356,7 +474,6 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     if (blurPx >= 1.0f) {
         const float off1 = std::clamp(blurPx * 0.14f, 0.5f, 3.2f);
         const float off2 = std::clamp(blurPx * 0.22f, 0.7f, 4.5f);
-        // Scale down into half & quarter buffers (using only the active sub-region if buffer is larger)
         renderPassQuad(m_down1Fbo.get(), m_downShader.get(), m_sharpTex.get(), off1);
         renderPassQuad(m_down2Fbo.get(), m_downShader.get(), m_down1Tex.get(), off2);
         renderPassQuad(m_up1Fbo.get(), m_upShader.get(), m_down2Tex.get(), off2);
@@ -364,12 +481,13 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     }
 
     // 3. Draw real-time GPU Liquid Glass directly onto KWin's renderTarget!
+    if (auto *rtFbo = renderTarget.framebuffer()) {
+        glBindFramebuffer(GL_FRAMEBUFFER, rtFbo->handle());
+    }
     glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    const float uMax = float(capDevW) / float(m_bufW);
-    const float vMax = float(capDevH) / float(m_bufH);
     const float radius = (gr.radius < 0.0f) ? (rh * 0.5f) : std::clamp(gr.radius, 0.0f, std::min(rw, rh) * 0.5f);
 
     ShaderBinder binder(m_glassShader.get());
@@ -378,9 +496,7 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     sh->setUniform("u_sharp", 0);
     sh->setUniform("u_blur", 1);
 
-    // Note: capture was blitted into [0..capDevW, 0..capDevH] inside m_bufW x m_bufH!
-    // Pass logical cap size and map UVs across the valid [0..uMax, 1-vMax..1] region cleanly
-    sh->setUniform("u_cap_size", QVector2D(float(capLogical.width()) / uMax, float(capLogical.height()) / vMax));
+    sh->setUniform("u_cap_size", QVector2D(float(capLogical.width()), float(capLogical.height())));
     sh->setUniform("u_center", QVector2D(cx - float(capLogical.x()), cy - float(capLogical.y())));
     sh->setUniform("u_half_size", QVector2D(rw * 0.5f, rh * 0.5f));
     sh->setUniform("u_radius", radius);
@@ -436,27 +552,27 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     glActiveTexture(GL_TEXTURE1);
     blurOutTex->bind();
 
-    const RectF dst = viewport.mapToRenderTarget(RectF(capLogical));
-    const float x0 = float(dst.left());
-    const float y0 = float(dst.top());
-    const float x1 = float(dst.right());
-    const float y1 = float(dst.bottom());
+    // viewport.projectionMatrix() maps scaled logical coordinates (logical * scale) to renderTarget NDC,
+    // handling multi-monitor offsets and output transforms automatically.
+    const float x0 = float(capLogical.left() * dpr);
+    const float y0 = float(capLogical.top() * dpr);
+    const float x1 = float(capLogical.right() * dpr);
+    const float y1 = float(capLogical.bottom() * dpr);
 
-    // blitFromRenderTarget writes capLogical into destination Rect(0, 0, capDevW, capDevH)
-    // where GL texcoord (0, 1) is top-left of m_bufW x m_bufH -> valid region is u in [0..uMax], v in [1-vMax..1]
     const std::array<GLVertex2D, 6> verts = {{
         {{x0, y0}, {0.0f, 1.0f}},
-        {{x1, y0}, {uMax, 1.0f}},
-        {{x0, y1}, {0.0f, 1.0f - vMax}},
-        {{x1, y0}, {uMax, 1.0f}},
-        {{x1, y1}, {uMax, 1.0f - vMax}},
-        {{x0, y1}, {0.0f, 1.0f - vMax}},
+        {{x1, y0}, {1.0f, 1.0f}},
+        {{x0, y1}, {0.0f, 0.0f}},
+        {{x1, y0}, {1.0f, 1.0f}},
+        {{x1, y1}, {1.0f, 0.0f}},
+        {{x0, y1}, {0.0f, 0.0f}},
     }};
 
     GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
     vbo->reset();
     vbo->setVertices(verts);
     vbo->render(GL_TRIANGLES);
+    ++m_drawnRectsCount;
 
     glActiveTexture(GL_TEXTURE1);
     blurOutTex->unbind();
