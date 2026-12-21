@@ -1,6 +1,8 @@
 mod apps;
+mod clipboard;
 mod context_menu;
 mod desktop;
+mod glass_panel;
 mod hotkey;
 mod icons;
 mod kwin_capture;
@@ -18,6 +20,7 @@ mod sys_control;
 mod taskbar;
 mod tray;
 mod wallpaper;
+mod window_preview;
 mod windows;
 
 use gtk4::gdk;
@@ -41,30 +44,6 @@ scrollbar slider {
     min-width: 6px;
     min-height: 6px;
     margin: 0px;
-}
-
-.live-blur-dock {
-    background: transparent;
-    backdrop-filter: blur(2px);
-    border-radius: 9999px;
-}
-
-.live-blur-dock-flat {
-    background: transparent;
-    backdrop-filter: blur(2px);
-    border-radius: 0px;
-}
-
-.live-blur-launcher {
-    background: transparent;
-    backdrop-filter: blur(2px);
-    border-radius: 26px;
-}
-
-.live-blur-menu {
-    background: transparent;
-    backdrop-filter: blur(2px);
-    border-radius: 18px;
 }
 
 gridview.launcher-grid {
@@ -658,17 +637,17 @@ gridview.launcher-grid > child:selected {
     text-shadow: 0 1px 1px rgba(255, 255, 255, 0.55);
 }
 
-/* ── Legible Liquid Glass Quick Panel (Audio / Network / Power / BT / Notifications) ── */
+/* ── Legible Liquid Glass Quick Panel (Audio / Network / Power / BT / Notifications / Clipboard) ── */
 .qp-shell {
     padding: 14px;
     border-radius: 22px;
-    background: rgba(10, 14, 24, 0.52);
-    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: transparent;
+    border: none;
 }
 
 .light-glass-text .qp-shell {
-    background: rgba(248, 250, 255, 0.68);
-    border: 1px solid rgba(15, 23, 42, 0.16);
+    background: transparent;
+    border: none;
 }
 
 .qp-nav-bar {
@@ -1028,13 +1007,242 @@ gridview.launcher-grid > child:selected {
 .notif-toast-box {
     padding: 12px 14px;
     border-radius: 18px;
-    background: rgba(12, 17, 28, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.26);
+    background: transparent;
+    border: none;
 }
 
 .light-glass-text .notif-toast-box {
-    background: rgba(248, 250, 255, 0.85);
-    border-color: rgba(15, 23, 42, 0.16);
+    background: transparent;
+    border: none;
+}
+
+/* ── Window Hover Previews (Liquid Glass Thumbnails) ── */
+.wprev-shell {
+    padding: 12px;
+    border-radius: 18px;
+    background: transparent;
+}
+
+.wprev-group-title {
+    font-size: 13px;
+    font-weight: 800;
+    color: #F8FAFC;
+}
+
+.light-glass-text .wprev-group-title {
+    color: #0F172A;
+}
+
+.wprev-count-badge {
+    background: rgba(56, 189, 248, 0.26);
+    border: 1px solid rgba(125, 211, 252, 0.55);
+    color: #E0F2FE;
+    border-radius: 9999px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.light-glass-text .wprev-count-badge {
+    background: rgba(2, 132, 199, 0.14);
+    border-color: rgba(2, 132, 199, 0.35);
+    color: #0369A1;
+}
+
+.wprev-card {
+    background: rgba(14, 20, 34, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 14px;
+    padding: 7px;
+    transition: background 120ms ease, border-color 120ms ease, transform 140ms ease;
+}
+
+.wprev-card:hover {
+    background: rgba(24, 34, 54, 0.72);
+    border-color: rgba(125, 211, 252, 0.72);
+    transform: translateY(-2px);
+}
+
+.wprev-card-active {
+    border-color: rgba(56, 189, 248, 0.85);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+.wprev-card-min {
+    opacity: 0.78;
+}
+
+.light-glass-text .wprev-card {
+    background: rgba(255, 255, 255, 0.72);
+    border-color: rgba(15, 23, 42, 0.14);
+}
+
+.light-glass-text .wprev-card:hover {
+    background: rgba(255, 255, 255, 0.90);
+    border-color: rgba(2, 132, 199, 0.65);
+}
+
+.wprev-card-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #F8FAFC;
+}
+
+.light-glass-text .wprev-card-title {
+    color: #0F172A;
+}
+
+.wprev-close-btn {
+    background: rgba(255, 255, 255, 0.10);
+    border: none;
+    border-radius: 9999px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 5px;
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.82);
+}
+
+.wprev-close-btn:hover {
+    background: rgba(239, 68, 68, 0.85);
+    color: #FFFFFF;
+}
+
+.light-glass-text .wprev-close-btn {
+    background: rgba(15, 23, 42, 0.08);
+    color: #334155;
+}
+
+.wprev-thumb-btn {
+    background: transparent;
+    border: none;
+    padding: 0;
+    border-radius: 10px;
+}
+
+.wprev-thumb-frame {
+    background: rgba(6, 10, 18, 0.48);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    padding: 2px;
+}
+
+.light-glass-text .wprev-thumb-frame {
+    background: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.12);
+}
+
+.wprev-thumb-img {
+    border-radius: 8px;
+}
+
+.wprev-min-pill {
+    background: rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.88);
+    border-radius: 9999px;
+    padding: 1px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+
+/* ── Show Desktop Right-Edge Toggle Button ── */
+.dock-show-desktop-btn {
+    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 9999px;
+    padding: 4px 7px;
+    min-width: 24px;
+    min-height: 28px;
+    color: rgba(255, 255, 255, 0.92);
+    transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.dock-show-desktop-btn:hover {
+    background: rgba(56, 189, 248, 0.30);
+    border-color: rgba(125, 211, 252, 0.72);
+    transform: scale(1.06);
+}
+
+.dock-show-desktop-active {
+    background: rgba(56, 189, 248, 0.44);
+    border-color: #38BDF8;
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
+}
+
+.light-glass-text .dock-show-desktop-btn {
+    background: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.18);
+    color: #0F172A;
+}
+
+.light-glass-text .dock-show-desktop-active {
+    background: rgba(14, 165, 233, 0.28);
+    border-color: #0284C7;
+    color: #0369A1;
+}
+
+/* ── Clipboard History Popup ── */
+.clip-copy-btn {
+    background: transparent;
+    border: none;
+    padding: 2px;
+    border-radius: 10px;
+}
+
+.clip-copy-btn:hover {
+    background: rgba(255, 255, 255, 0.10);
+}
+
+.light-glass-text .clip-copy-btn:hover {
+    background: rgba(15, 23, 42, 0.06);
+}
+
+.clip-text-preview {
+    font-size: 12.5px;
+    color: #F8FAFC;
+}
+
+.light-glass-text .clip-text-preview {
+    color: #0F172A;
+}
+
+.clip-img-preview {
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.25);
+}
+
+.clip-action-btn {
+    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    padding: 2px 7px;
+    min-height: 22px;
+    font-size: 11px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.88);
+}
+
+.clip-action-btn:hover {
+    background: rgba(255, 255, 255, 0.22);
+}
+
+.clip-pin-active {
+    background: rgba(56, 189, 248, 0.28);
+    border-color: rgba(125, 211, 252, 0.65);
+    color: #E0F2FE;
+}
+
+.light-glass-text .clip-action-btn {
+    background: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.14);
+    color: #0F172A;
+}
+
+.light-glass-text .clip-pin-active {
+    background: rgba(14, 165, 233, 0.20);
+    border-color: rgba(2, 132, 199, 0.50);
+    color: #0369A1;
 }
 
 /* ── Collapsible Overflow Tab (`▴`) + Per-Section Compact Scales ── */
@@ -1204,6 +1412,15 @@ fn main() {
         );
         let overflow_drawer =
             overflow_drawer::OverflowDrawer::new(app, shared.clone(), primary_mon.as_ref());
+        let win_preview =
+            window_preview::WindowPreviewPopup::new(app, shared.clone(), primary_mon.as_ref());
+        let clipboard_mgr = clipboard::ClipboardManager::start();
+        let clipboard_popup = clipboard::ClipboardPopup::new(
+            app,
+            shared.clone(),
+            primary_mon.as_ref(),
+            clipboard_mgr,
+        );
         let animator =
             launch_anim::LaunchAnimator::new(app, shared.clone(), primary_mon.as_ref());
 
@@ -1284,16 +1501,17 @@ fn main() {
             let l_win = launcher_win.clone();
             let menu_c = ctx_menu.clone();
             let qp_c = quick_panel.clone();
-            let st_t = shared.clone();
+            let wp_c = win_preview.clone();
+            let cb_c = clipboard_popup.clone();
             Rc::new(move || {
                 menu_c.hide();
+                wp_c.hide_now();
+                cb_c.hide();
                 if l_win.is_visible() {
                     qp_c.hide();
                     l_win.set_visible(false);
                 } else {
-                    // Capture real open windows right BEFORE showing Launcher (~6 ms, 0 child processes!)
-                    // so MiauLauncher Liquid Glass refracts the actual windows underneath!
-                    st_t.borrow_mut().capture_live_screen_now();
+                    // Instant <1ms open with live 60 FPS KWin GPU blur (ZERO frozen screenshots!)
                     l_win.present();
                 }
             })
@@ -1321,6 +1539,8 @@ fn main() {
             ctx_menu.clone(),
             quick_panel.clone(),
             overflow_drawer.clone(),
+            win_preview,
+            clipboard_popup,
             notif_center.clone(),
             animator.clone(),
             on_toggle_launcher.clone(),

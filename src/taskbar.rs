@@ -1,18 +1,18 @@
+use crate::clipboard::ClipboardPopup;
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_first_available_icon;
 use crate::launch_anim::LaunchAnimator;
-use crate::liquid_glass::{
-    render_liquid_panel_alpha, DesktopWidgetKind, GlassMaterial, SectionMode, Surface,
-};
+use crate::liquid_glass::{DesktopWidgetKind, SectionMode};
 use crate::notifications::NotificationCenter;
 use crate::overflow_drawer::OverflowDrawer;
 use crate::quick_panel::{QuickPanel, QuickTab};
 use crate::state::{
-    image_buf_to_texture, make_app_icon, notify_layout_change, notify_pins_change,
-    notify_widgets_change, SharedState,
+    make_app_icon, notify_layout_change, notify_pins_change, notify_widgets_change, SharedState,
 };
 use crate::sys_control::{self, TrayStatusSummary};
 use crate::tray::{make_tray_icon_widget, TrayItem, TrayManager};
+use crate::window_preview::WindowPreviewPopup;
 use crate::windows::OpenWindow;
 use chrono::Local;
 use gtk4::gdk;
@@ -33,6 +33,8 @@ pub fn build_taskbar(
     ctx_menu: GlassContextMenu,
     quick_panel: QuickPanel,
     overflow_drawer: OverflowDrawer,
+    win_preview: WindowPreviewPopup,
+    clipboard_popup: ClipboardPopup,
     notifs: NotificationCenter,
     animator: LaunchAnimator,
     on_toggle_launcher: Rc<dyn Fn()>,
@@ -64,49 +66,31 @@ pub fn build_taskbar(
         win.auto_exclusive_zone_enable();
     }
 
-    let overlay = gtk4::Overlay::new();
-
-    // Cached Liquid Glass background texture (0 CPU / 0 RAM allocations on hover or scroll!)
-    let glass_bg = gtk4::DrawingArea::new();
-    glass_bg.set_hexpand(true);
-    glass_bg.set_vexpand(true);
-
-    let dock_tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
-        Rc::new(RefCell::new(None));
-    let state_draw = state.clone();
-    glass_bg.set_draw_func(move |_area, cr, width, height| {
-        if width < 4 || height < 4 {
-            return;
+    // GPU-direct Liquid Glass dock panel (60 FPS KWin GPU blur + optical bevel rim, ZERO Cairo!)
+    let initial_radius = {
+        let s = state.borrow();
+        if s.config.dock_width >= (s.screen_w as i32 - 8) && s.config.dock_margin_bottom == 0 {
+            0.0
+        } else {
+            -1.0
         }
-        let vis_ver = state_draw.borrow().visual_version;
-        let cache_key = (vis_ver, width, height);
-
-        let texture = {
-            let mut cache = dock_tex_cache.borrow_mut();
-            if let Some((k, t)) = cache.as_ref() {
-                if *k == cache_key {
-                    t.clone()
-                } else {
-                    let t = render_dock_tex(&state_draw, width, height);
-                    *cache = Some((cache_key, t.clone()));
-                    t
-                }
-            } else {
-                let t = render_dock_tex(&state_draw, width, height);
-                *cache = Some((cache_key, t.clone()));
-                t
-            }
-        };
-
-        let snapshot = gtk4::Snapshot::new();
-        snapshot.append_texture(
-            &texture,
-            &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-        );
-        if let Some(node) = snapshot.to_node() {
-            node.draw(cr);
-        }
-    });
+    };
+    let glass = {
+        let st_fb = state.clone();
+        GlassPanel::new(
+            state.clone(),
+            GlassPanelOptions::dock(initial_radius),
+            Some(Rc::new(move |w, h| {
+                let st = st_fb.borrow();
+                let mb = st.config.dock_margin_bottom as f32;
+                (
+                    ((st.screen_w as f32) - w as f32) * 0.5,
+                    (st.screen_h as f32) - h as f32 - mb,
+                )
+            })),
+        )
+    };
+    let overlay = glass.overlay.clone();
 
     // Foreground dock content
     let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -334,7 +318,9 @@ pub fn build_taskbar(
     wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
         let glide = trigger_smooth_scroll.clone();
+        let wp_s = win_preview.clone();
         wheel.connect_scroll(move |_, dx, dy| {
+            wp_s.hide_now();
             let delta = if dy.abs() > dx.abs() { dy } else { dx };
             glide(delta * 92.0);
             glib::Propagation::Stop
@@ -427,13 +413,21 @@ pub fn build_taskbar(
         let win_o = win.clone();
         let menu_o = ctx_menu.clone();
         let qp_o = quick_panel.clone();
+        let wp_o = win_preview.clone();
+        let cp_o = clipboard_popup.clone();
         let cb_l = on_toggle_launcher.clone();
         let cb_w = on_open_widgets.clone();
         let cb_s = on_open_settings.clone();
         overflow_btn.connect_clicked(move |b| {
             menu_o.hide();
             qp_o.hide();
+            wp_o.hide_now();
+            cp_o.hide();
             let (sx, sy) = compute_dock_anchor(&st_o, &win_o, b);
+            let cp_cb = cp_o.clone();
+            let on_open_clip: Rc<dyn Fn(i32, i32)> = Rc::new(move |ax, ay| {
+                cp_cb.toggle_at(ax, ay);
+            });
             ov_d.toggle_at(
                 sx,
                 sy,
@@ -442,6 +436,7 @@ pub fn build_taskbar(
                 menu_o.clone(),
                 qp_o.clone(),
                 cb_l.clone(),
+                on_open_clip,
                 cb_w.clone(),
                 cb_s.clone(),
             );
@@ -495,6 +490,7 @@ pub fn build_taskbar(
 
             let other_collapsed = sec.launcher_mode == SectionMode::Collapsed
                 || sec.sys_mode == SectionMode::Collapsed
+                || sec.clipboard_mode == SectionMode::Collapsed
                 || sec.widgets_mode == SectionMode::Collapsed
                 || sec.clock_mode == SectionMode::Collapsed
                 || sec.settings_mode == SectionMode::Collapsed;
@@ -878,6 +874,30 @@ pub fn build_taskbar(
     sys_sep.add_css_class("dock-sep");
     bar.append(&sys_sep);
 
+    // 2d. Clipboard History button (Ctrl+C text & images!)
+    let clip_btn = gtk4::Button::new();
+    clip_btn.add_css_class("dock-btn");
+    clip_btn.set_valign(gtk4::Align::Center);
+    clip_btn.set_tooltip_text(Some("Historial del portapapeles (Ctrl+C: textos e imágenes)"));
+    {
+        let cp = clipboard_popup.clone();
+        let st_cp = state.clone();
+        let win_cp = win.clone();
+        let menu_h = ctx_menu.clone();
+        let qp_h = quick_panel.clone();
+        let ov_h = overflow_drawer.clone();
+        let wp_h = win_preview.clone();
+        clip_btn.connect_clicked(move |b| {
+            menu_h.hide();
+            qp_h.hide();
+            ov_h.hide();
+            wp_h.hide_now();
+            let (sx, sy) = compute_dock_anchor(&st_cp, &win_cp, b);
+            cp.toggle_at(sx, sy);
+        });
+    }
+    bar.append(&clip_btn);
+
     // 3. Widgets gallery quick button
     let widgets_btn = gtk4::Button::new();
     widgets_btn.add_css_class("dock-btn");
@@ -885,8 +905,12 @@ pub fn build_taskbar(
     {
         let cb = on_open_widgets.clone();
         let menu_h = ctx_menu.clone();
+        let wp_h = win_preview.clone();
+        let cp_h = clipboard_popup.clone();
         widgets_btn.connect_clicked(move |_| {
             menu_h.hide();
+            wp_h.hide_now();
+            cp_h.hide();
             cb();
         });
     }
@@ -928,12 +952,66 @@ pub fn build_taskbar(
     {
         let cb = on_open_settings.clone();
         let menu_h = ctx_menu.clone();
+        let wp_h = win_preview.clone();
+        let cp_h = clipboard_popup.clone();
         settings_btn.connect_clicked(move |_| {
             menu_h.hide();
+            wp_h.hide_now();
+            cp_h.hide();
             cb();
         });
     }
     bar.append(&settings_btn);
+
+    // 6. Far-right Show Desktop toggle button (minimizes all windows; click again restores them!)
+    let show_desk_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
+    show_desk_sep.add_css_class("dock-sep");
+    bar.append(&show_desk_sep);
+
+    let show_desk_btn = gtk4::Button::new();
+    show_desk_btn.add_css_class("dock-show-desktop-btn");
+    show_desk_btn.set_valign(gtk4::Align::Center);
+    show_desk_btn.set_tooltip_text(Some(
+        "Mostrar escritorio (clic de nuevo para restaurar las ventanas abiertas)",
+    ));
+    let show_desk_ic = gtk4::Image::from_icon_name("user-desktop-symbolic");
+    show_desk_ic.set_pixel_size(16);
+    show_desk_btn.set_child(Some(&show_desk_ic));
+    {
+        let st_sd = state.clone();
+        let menu_h = ctx_menu.clone();
+        let qp_h = quick_panel.clone();
+        let ov_h = overflow_drawer.clone();
+        let wp_h = win_preview.clone();
+        let cp_h = clipboard_popup.clone();
+        show_desk_btn.connect_clicked(move |_| {
+            menu_h.hide();
+            qp_h.hide();
+            ov_h.hide();
+            wp_h.hide_now();
+            cp_h.hide();
+            st_sd.borrow().window_tracker.toggle_show_desktop();
+        });
+    }
+    bar.append(&show_desk_btn);
+
+    let sync_show_desk_style: Rc<dyn Fn()> = {
+        let st_sd = state.clone();
+        let btn_sd = show_desk_btn.clone();
+        Rc::new(move || {
+            let showing = st_sd.borrow().window_tracker.is_showing_desktop();
+            if showing {
+                btn_sd.add_css_class("dock-show-desktop-active");
+                btn_sd.set_tooltip_text(Some("Restaurar ventanas abiertas"));
+            } else {
+                btn_sd.remove_css_class("dock-show-desktop-active");
+                btn_sd.set_tooltip_text(Some(
+                    "Mostrar escritorio (clic de nuevo para restaurar las ventanas abiertas)",
+                ));
+            }
+        })
+    };
+    sync_show_desk_style();
 
     // Floating non-interactive drag overlay for iOS/Android lifted icon preview!
     let drag_overlay = gtk4::Fixed::new();
@@ -941,9 +1019,7 @@ pub fn build_taskbar(
     drag_overlay.set_hexpand(true);
     drag_overlay.set_vexpand(true);
 
-    overlay.set_child(Some(&glass_bg));
-    overlay.add_overlay(&bar);
-    overlay.set_measure_overlay(&bar, true);
+    glass.set_content(&bar);
     overlay.add_overlay(&drag_overlay);
     win.set_child(Some(&overlay));
 
@@ -1041,6 +1117,7 @@ pub fn build_taskbar(
             let dov_u = drag_overlay.clone();
             let st_u = state.clone();
             let menu_u = ctx_menu.clone();
+            let wp_u = win_preview.clone();
             drag_ctrl.connect_drag_update(move |g, ox, _oy| {
                 let mut guard = dst.borrow_mut();
                 let Some(ds) = guard.as_mut() else {
@@ -1053,6 +1130,7 @@ pub fn build_taskbar(
                     ds.active = true;
                     g.set_state(gtk4::EventSequenceState::Claimed);
                     menu_u.hide();
+                    wp_u.hide_now();
 
                     // Dim source slot and spawn lifted glowing floating icon!
                     let icon_sz = st_u.borrow().config.dock_icon_size.clamp(18, 56);
@@ -1155,10 +1233,14 @@ pub fn build_taskbar(
         let bat_ic_l = bat_icon.clone();
         let bat_lbl_l = bat_lbl.clone();
         let notif_ic_l = notif_icon.clone();
+        let clip_btn_l = clip_btn.clone();
         let widgets_btn_l = widgets_btn.clone();
         let clock_box_l = clock_box.clone();
         let date_lbl_l = date_lbl.clone();
         let settings_btn_l = settings_btn.clone();
+        let show_desk_btn_l = show_desk_btn.clone();
+        let show_desk_sep_l = show_desk_sep.clone();
+        let show_desk_ic_l = show_desk_ic.clone();
         Rc::new(move || {
             let (icon_sz, pad, dock_w, margin_b, screen_w, sec) = {
                 let st = state_l.borrow();
@@ -1217,6 +1299,15 @@ pub fn build_taskbar(
                 sys_pill_l.add_css_class("sys-pill-compact");
             }
 
+            // 2d. Clipboard History section
+            let show_clip = sec.clipboard_mode == SectionMode::Visible;
+            clip_btn_l.set_visible(show_clip);
+            let c_ic_sz = (base_sys * sec.clipboard_scale.clamp(0.65, 1.35)).round() as i32;
+            clip_btn_l.set_child(Some(&make_first_available_icon(
+                &["edit-paste-symbolic", "klipper-symbolic", "edit-copy-symbolic"],
+                c_ic_sz,
+            )));
+
             // 3. Widgets button section
             let show_widgets = sec.widgets_mode == SectionMode::Visible;
             widgets_btn_l.set_visible(show_widgets);
@@ -1254,7 +1345,15 @@ pub fn build_taskbar(
                 s_ic_sz,
             )));
 
-            sys_sep_l.set_visible(show_sys && (show_widgets || show_clock || show_settings));
+            // 6. Far-right Show Desktop edge toggle button
+            let show_desktop_btn = sec.show_desktop_mode == SectionMode::Visible;
+            show_desk_btn_l.set_visible(show_desktop_btn);
+            show_desk_sep_l.set_visible(show_desktop_btn);
+            show_desk_ic_l.set_pixel_size((base_sys * 0.72).round().clamp(13.0, 22.0) as i32);
+
+            sys_sep_l.set_visible(
+                show_sys && (show_clip || show_widgets || show_clock || show_settings || show_desktop_btn),
+            );
 
             if gtk4_layer_shell::is_supported() {
                 win_l.set_margin(Edge::Bottom, margin_b);
@@ -1277,6 +1376,7 @@ pub fn build_taskbar(
                 } else {
                     0
                 })
+                + (if show_clip { c_ic_sz + 18 } else { 0 })
                 + (if show_widgets { w_ic_sz + 18 } else { 0 })
                 + (if show_clock {
                     (54.0 * sec.clock_scale).round() as i32
@@ -1284,6 +1384,7 @@ pub fn build_taskbar(
                     0
                 })
                 + (if show_settings { s_cap_sz + 10 } else { 0 })
+                + (if show_desktop_btn { 42 } else { 0 })
                 + (if sec.tray_mode == SectionMode::Visible {
                     let n = if sec.tray_max_inline > 0 {
                         sec.tray_max_inline
@@ -1320,13 +1421,14 @@ pub fn build_taskbar(
         })
     };
 
-    // Rebuild pinned apps + open windows with PlasmaShell-style Liquid Glass context menus!
+    // Rebuild pinned apps + grouped open windows with PlasmaShell-style Liquid Glass context menus & live hover previews!
     let last_tasks_fp = Rc::new(Cell::new(0u64));
     let rebuild_tasks: Rc<dyn Fn()> = {
         let state_p = state.clone();
         let strip_c = tasks_strip.clone();
         let win_c = win.clone();
         let menu_c = ctx_menu.clone();
+        let wp_c = win_preview.clone();
         let anim_c = animator.clone();
         let pbtns_c = pinned_buttons.clone();
         let fp_c = last_tasks_fp.clone();
@@ -1346,7 +1448,7 @@ pub fn build_taskbar(
             };
 
             // Compute visual fingerprint: skip tearing down & recreating 15-25 buttons when
-            // nothing visually changed (e.g. a browser tab title changed in icon-only mode)!
+            // nothing visually changed! Include titles so hover preview cards always get fresh titles!
             let mut fp = 0xcbf29ce484222325u64;
             let mut mix = |bytes: &[u8]| {
                 for &b in bytes {
@@ -1364,9 +1466,7 @@ pub fn build_taskbar(
                 mix(w.id.as_bytes());
                 mix(w.app_id.as_bytes());
                 mix(&[w.active as u8, w.minimized as u8, w.urgent as u8]);
-                if show_titles {
-                    mix(w.title.as_bytes());
-                }
+                mix(w.title.as_bytes());
             }
             if fp == fp_c.get() && strip_c.first_child().is_some() {
                 return;
@@ -1416,20 +1516,64 @@ pub fn build_taskbar(
                     matching.len(),
                     show_titles && is_running,
                 );
-                btn.set_tooltip_text(Some(&title_text));
+                if !is_running {
+                    btn.set_tooltip_text(Some(&desktop_app.name));
+                }
 
-                // Left click: focus/minimize if running, else launch with custom animation!
+                // Hover preview for running apps (shows live KWin thumbnails for ALL open windows of this app!)
+                if is_running {
+                    let motion = gtk4::EventControllerMotion::new();
+                    let wp_e = wp_c.clone();
+                    let st_e = state_p.clone();
+                    let win_e = win_c.clone();
+                    let btn_w = btn.downgrade();
+                    let gkey = format!("pin:{}", desktop_app.id);
+                    let aname = desktop_app.name.clone();
+                    let aicon = desktop_app.icon.clone();
+                    let m_list = matching.clone();
+                    motion.connect_enter(move |_, _, _| {
+                        let Some(b) = btn_w.upgrade() else {
+                            return;
+                        };
+                        let (ax, ay) = compute_dock_anchor_center(&st_e, &win_e, &b);
+                        wp_e.schedule_show(
+                            gkey.clone(),
+                            aname.clone(),
+                            aicon.clone(),
+                            m_list.clone(),
+                            ax,
+                            ay,
+                        );
+                    });
+                    let wp_l = wp_c.clone();
+                    motion.connect_leave(move |_| {
+                        wp_l.schedule_hide();
+                    });
+                    btn.add_controller(motion);
+                }
+
+                // Left click: focus/cycle/minimize if running, else launch with custom animation!
                 {
                     let st_l = state_p.clone();
                     let app_l = desktop_app.clone();
-                    let win_id = matching.first().map(|w| w.id.clone());
+                    let m_wins = matching.clone();
                     let menu_h = menu_c.clone();
+                    let wp_h = wp_c.clone();
                     let anim_l = anim_c.clone();
                     let win_l = win_c.clone();
                     btn.connect_clicked(move |b| {
                         menu_h.hide();
-                        if let Some(wid) = &win_id {
-                            st_l.borrow().window_tracker.toggle_or_activate(wid);
+                        wp_h.hide_now();
+                        if m_wins.len() == 1 {
+                            st_l.borrow().window_tracker.toggle_or_activate(&m_wins[0].id);
+                        } else if m_wins.len() > 1 {
+                            // Cycle through multiple open windows cleanly!
+                            let next_idx = m_wins
+                                .iter()
+                                .position(|w| w.active && !w.minimized)
+                                .map(|i| (i + 1) % m_wins.len())
+                                .unwrap_or(0);
+                            st_l.borrow().window_tracker.activate(&m_wins[next_idx].id);
                         } else {
                             let (ox, oy) = compute_dock_icon_center(&st_l, &win_l, b);
                             anim_l.launch_app(app_l.clone(), ox, oy, icon_sz as f64);
@@ -1465,6 +1609,7 @@ pub fn build_taskbar(
                     rc.set_button(3);
                     let st_r = state_p.clone();
                     let menu_r = menu_c.clone();
+                    let wp_r = wp_c.clone();
                     let win_r = win_c.clone();
                     let btn_w = btn.downgrade();
                     let app_r = desktop_app.clone();
@@ -1472,6 +1617,7 @@ pub fn build_taskbar(
                     let total_pins = pinned_ids.len();
                     rc.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
+                        wp_r.hide_now();
                         let Some(b) = btn_w.upgrade() else {
                             return;
                         };
@@ -1624,7 +1770,8 @@ pub fn build_taskbar(
                 strip_c.append(&btn);
             }
 
-            // B) Unpinned open windows
+            // B) Unpinned open windows (grouped by app_id so multiple Dolphin/browser windows
+            //    share one clean icon with multi-dots and show ALL windows on hover preview!)
             let unpinned_open: Vec<OpenWindow> = open_windows
                 .into_iter()
                 .filter(|w| !matched_win_ids.contains(&w.id))
@@ -1636,7 +1783,22 @@ pub fn build_taskbar(
                 strip_c.append(&s);
             }
 
+            let mut unpinned_groups: Vec<(String, Vec<OpenWindow>)> = Vec::new();
             for w in unpinned_open {
+                let gk = if !w.app_id.is_empty() {
+                    w.app_id.to_lowercase()
+                } else {
+                    w.id.clone()
+                };
+                if let Some((_, list)) = unpinned_groups.iter_mut().find(|(k, _)| *k == gk) {
+                    list.push(w);
+                } else {
+                    unpinned_groups.push((gk, vec![w]));
+                }
+            }
+
+            for (gk, group_wins) in unpinned_groups {
+                let w = group_wins[0].clone();
                 let (icon_name, matched_app) = {
                     let st = state_p.borrow();
                     if let Some(app_entry) = st.find_app_for_window(&w.app_id) {
@@ -1650,45 +1812,104 @@ pub fn build_taskbar(
                     }
                 };
 
+                let app_label = matched_app
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| {
+                        if !w.title.is_empty() {
+                            Some(w.title.clone())
+                        } else if !w.app_id.is_empty() {
+                            Some(w.app_id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "Ventana".to_string());
+
                 let label = if !w.title.is_empty() {
                     w.title.clone()
-                } else if !w.app_id.is_empty() {
-                    w.app_id.clone()
                 } else {
-                    "Ventana".to_string()
+                    app_label.clone()
                 };
+                let is_active = group_wins.iter().any(|gw| gw.active && !gw.minimized);
+                let is_minimized = group_wins.iter().all(|gw| gw.minimized);
 
                 let btn = make_task_button(
                     &icon_name,
                     &label,
                     icon_sz,
                     true,
-                    w.active && !w.minimized,
-                    w.minimized,
-                    1,
+                    is_active,
+                    is_minimized,
+                    group_wins.len(),
                     show_titles,
                 );
-                btn.set_tooltip_text(Some(&label));
 
-                // Left click: focus / minimize
+                // Hover preview showing ALL open windows in this group!
+                {
+                    let motion = gtk4::EventControllerMotion::new();
+                    let wp_e = wp_c.clone();
+                    let st_e = state_p.clone();
+                    let win_e = win_c.clone();
+                    let btn_w = btn.downgrade();
+                    let gkey = format!("unp:{gk}");
+                    let aname = app_label.clone();
+                    let aicon = icon_name.clone();
+                    let g_list = group_wins.clone();
+                    motion.connect_enter(move |_, _, _| {
+                        let Some(b) = btn_w.upgrade() else {
+                            return;
+                        };
+                        let (ax, ay) = compute_dock_anchor_center(&st_e, &win_e, &b);
+                        wp_e.schedule_show(
+                            gkey.clone(),
+                            aname.clone(),
+                            aicon.clone(),
+                            g_list.clone(),
+                            ax,
+                            ay,
+                        );
+                    });
+                    let wp_l = wp_c.clone();
+                    motion.connect_leave(move |_| {
+                        wp_l.schedule_hide();
+                    });
+                    btn.add_controller(motion);
+                }
+
+                // Left click: focus / cycle / minimize
                 {
                     let st_c = state_p.clone();
-                    let wid = w.id.clone();
+                    let g_wins = group_wins.clone();
                     let menu_h = menu_c.clone();
+                    let wp_h = wp_c.clone();
                     btn.connect_clicked(move |_| {
                         menu_h.hide();
-                        st_c.borrow().window_tracker.toggle_or_activate(&wid);
+                        wp_h.hide_now();
+                        if g_wins.len() == 1 {
+                            st_c.borrow().window_tracker.toggle_or_activate(&g_wins[0].id);
+                        } else {
+                            let next_idx = g_wins
+                                .iter()
+                                .position(|gw| gw.active && !gw.minimized)
+                                .map(|i| (i + 1) % g_wins.len())
+                                .unwrap_or(0);
+                            st_c.borrow().window_tracker.activate(&g_wins[next_idx].id);
+                        }
                     });
                 }
 
-                // Middle click: close window
+                // Middle click: close first/active window
                 {
                     let mid = gtk4::GestureClick::new();
                     mid.set_button(2);
                     let st_m = state_p.clone();
                     let wid = w.id.clone();
+                    let wp_m = wp_c.clone();
                     mid.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
+                        wp_m.hide_now();
                         st_m.borrow().window_tracker.close(&wid);
                     });
                     btn.add_controller(mid);
@@ -1700,13 +1921,16 @@ pub fn build_taskbar(
                     rc.set_button(3);
                     let st_r = state_p.clone();
                     let menu_r = menu_c.clone();
+                    let wp_r = wp_c.clone();
                     let win_r = win_c.clone();
                     let btn_w = btn.downgrade();
                     let w_r = w.clone();
+                    let g_all = group_wins.clone();
                     let icon_r = icon_name.clone();
                     let matched_r = matched_app.clone();
                     rc.connect_pressed(move |g, _, _, _| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
+                        wp_r.hide_now();
                         let Some(b) = btn_w.upgrade() else {
                             return;
                         };
@@ -1717,7 +1941,9 @@ pub fn build_taskbar(
                             .as_ref()
                             .map(|a| a.name.clone())
                             .unwrap_or_else(|| label.clone());
-                        let header_sub = if w_r.title != header_title && !w_r.title.is_empty() {
+                        let header_sub = if g_all.len() > 1 {
+                            Some(format!("{} ventanas abiertas", g_all.len()))
+                        } else if w_r.title != header_title && !w_r.title.is_empty() {
                             Some(w_r.title.clone())
                         } else {
                             Some("Ventana abierta".to_string())
@@ -1796,13 +2022,20 @@ pub fn build_taskbar(
                         entries.push(ContextMenuEntry::Separator);
                         {
                             let st_cl = st_r.clone();
-                            let wid = w_r.id.clone();
+                            let wids: Vec<String> = g_all.iter().map(|gw| gw.id.clone()).collect();
                             entries.push(ContextMenuEntry::Action {
                                 icon: "window-close".into(),
-                                label: "Cerrar ventana".into(),
+                                label: if wids.len() > 1 {
+                                    format!("Cerrar todas ({})", wids.len())
+                                } else {
+                                    "Cerrar ventana".into()
+                                },
                                 destructive: true,
                                 on_click: Box::new(move || {
-                                    st_cl.borrow().window_tracker.close(&wid);
+                                    let st = st_cl.borrow();
+                                    for wid in &wids {
+                                        st.window_tracker.close(wid);
+                                    }
                                 }),
                             });
                         }
@@ -1822,30 +2055,22 @@ pub fn build_taskbar(
 
     // Register reactive callbacks
     {
-        let glass_c = glass_bg.clone();
+        let glass_c = glass.clone();
         let win_c = win.clone();
-        let ov_c = overlay.clone();
         let state_c = state.clone();
-        let update_blur_css = {
-            let ov = ov_c.clone();
+        let update_glass_radius = {
+            let g = glass_c.clone();
             let st = state_c.clone();
             Rc::new(move || {
                 let s = st.borrow();
                 let is_flat = s.config.dock_width >= (s.screen_w as i32 - 8)
                     && s.config.dock_margin_bottom == 0;
-                ov.remove_css_class("live-blur-dock");
-                ov.remove_css_class("live-blur-dock-flat");
-                if s.use_live_gpu_blur() {
-                    ov.add_css_class(if is_flat {
-                        "live-blur-dock-flat"
-                    } else {
-                        "live-blur-dock"
-                    });
-                }
+                g.set_radius(if is_flat { 0.0 } else { -1.0 });
+                g.sync_style();
             })
         };
         let on_vis = {
-            let ub = update_blur_css.clone();
+            let ub = update_glass_radius.clone();
             Rc::new(move || {
                 let dark = state_c.borrow().config.dark;
                 if dark {
@@ -1854,43 +2079,48 @@ pub fn build_taskbar(
                     win_c.add_css_class("light-glass-text");
                 }
                 ub();
-                glass_c.queue_draw();
             })
         };
         on_vis();
         let mut st = state.borrow_mut();
         st.on_change.push(on_vis);
         st.on_pins_change.push(rebuild_tasks.clone());
-        st.on_windows_change.push(rebuild_tasks.clone());
+        let on_wins: Rc<dyn Fn()> = {
+            let rt = rebuild_tasks.clone();
+            let sd = sync_show_desk_style;
+            Rc::new(move || {
+                rt();
+                sd();
+            })
+        };
+        st.on_windows_change.push(on_wins);
         let apply_and_rebuild: Rc<dyn Fn()> = {
             let al = apply_layout.clone();
             let rtr = rebuild_tray.clone();
             let rt = rebuild_tasks.clone();
-            let g = glass_bg.clone();
-            let ub = update_blur_css;
+            let ub = update_glass_radius;
             Rc::new(move || {
                 al();
                 rtr();
                 rt();
                 ub();
-                g.queue_draw();
             })
         };
         st.on_layout_change.push(apply_and_rebuild);
 
         // Live monitor switching without restarting!
         let win_m = win.clone();
-        let glass_m = glass_bg.clone();
+        let glass_m = glass.clone();
         st.on_monitor_change.push(Rc::new(move |mon| {
             if gtk4_layer_shell::is_supported() {
                 win_m.set_visible(false);
                 win_m.set_monitor(Some(mon));
                 win_m.present();
-                glass_m.queue_draw();
+                glass_m.sync_style();
             }
         }));
 
-        // Elevate taskbar to Layer::Overlay above fullscreen programs whenever Launcher or QuickPanel is open!
+        // Elevate taskbar to Layer::Overlay above fullscreen programs whenever Launcher, QuickPanel, or Clipboard is open!
         let win_ov = win.clone();
         st.on_dock_overlay_change.push(Rc::new(move |elevate| {
             if gtk4_layer_shell::is_supported() {
@@ -1900,41 +2130,6 @@ pub fn build_taskbar(
     }
 
     win
-}
-
-fn render_dock_tex(
-    state: &SharedState,
-    width: i32,
-    height: i32,
-) -> gdk::MemoryTexture {
-    let mut st = state.borrow_mut();
-    let w = width as u32;
-    let h = height as u32;
-    let margin_b = st.config.dock_margin_bottom as f32;
-    let panel_x = ((st.screen_w as f32) - (w as f32)) * 0.5;
-    let panel_y = (st.screen_h as f32) - (h as f32) - margin_b;
-    let is_flat =
-        st.config.dock_width >= (st.screen_w as i32 - 8) && st.config.dock_margin_bottom == 0;
-    let radius = if is_flat { 0.0 } else { -1.0 };
-
-    let lg_type = st.config.type_for(Surface::Taskbar).cloned();
-    let veil = st.config.veil_rgba(GlassMaterial::Thin);
-    let backdrop = st.backdrop.clone();
-    let int_a = st.glass_interior_alpha();
-    let rendered = render_liquid_panel_alpha(
-        &backdrop,
-        panel_x,
-        panel_y,
-        w,
-        h,
-        radius,
-        lg_type.as_ref(),
-        veil,
-        int_a,
-        &mut st.disp_cache,
-    );
-    drop(st);
-    image_buf_to_texture(rendered)
 }
 
 fn compute_dock_icon_center(
@@ -1962,6 +2157,33 @@ fn compute_dock_icon_center(
     } else {
         (sw * 0.5, dock_top + dock_h * 0.5)
     }
+}
+
+/// Exact horizontal center of a dock button + Y coordinate directly above the taskbar
+/// (used for centered hover window previews!).
+fn compute_dock_anchor_center(
+    state: &SharedState,
+    win: &gtk4::ApplicationWindow,
+    btn: &gtk4::Button,
+) -> (i32, i32) {
+    let (sw, sh, mb) = {
+        let st = state.borrow();
+        (
+            st.screen_w as i32,
+            st.screen_h as i32,
+            st.config.dock_margin_bottom,
+        )
+    };
+    let dock_w = win.width().max(300);
+    let dock_h = win.height().max(52);
+    let dock_left = (sw - dock_w) / 2;
+    let btn_x = btn
+        .compute_bounds(win)
+        .map(|r| r.x() as i32 + (r.width() as i32 / 2))
+        .unwrap_or(dock_w / 2);
+    let sx = dock_left + btn_x;
+    let sy = sh - mb - dock_h - 10;
+    (sx, sy)
 }
 
 fn compute_dock_anchor(
@@ -2132,49 +2354,20 @@ pub fn build_secondary_taskbar(
         win.set_exclusive_zone(0);
     }
 
-    let overlay = gtk4::Overlay::new();
-    let glass_bg = gtk4::DrawingArea::new();
-    glass_bg.set_hexpand(true);
-    glass_bg.set_vexpand(true);
-
-    let tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
-        Rc::new(RefCell::new(None));
-    {
-        let st_d = state.clone();
-        let conn_d = connector.clone();
-        let cache_d = tex_cache.clone();
-        glass_bg.set_draw_func(move |_area, cr, width, height| {
-            if width < 4 || height < 4 {
-                return;
-            }
-            let ver = st_d.borrow().visual_version;
-            let key = (ver, width, height);
-            let tex = {
-                let mut cache = cache_d.borrow_mut();
-                if let Some((k, t)) = cache.as_ref() {
-                    if *k == key {
-                        t.clone()
-                    } else {
-                        let t = render_secondary_dock_tex(&st_d, &conn_d, mon_w, mon_h, width, height);
-                        *cache = Some((key, t.clone()));
-                        t
-                    }
-                } else {
-                    let t = render_secondary_dock_tex(&st_d, &conn_d, mon_w, mon_h, width, height);
-                    *cache = Some((key, t.clone()));
-                    t
-                }
-            };
-            let snap = gtk4::Snapshot::new();
-            snap.append_texture(
-                &tex,
-                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-            );
-            if let Some(node) = snap.to_node() {
-                node.draw(cr);
-            }
-        });
-    }
+    let glass = {
+        let st_fb = state.clone();
+        GlassPanel::new(
+            state.clone(),
+            GlassPanelOptions::dock(-1.0),
+            Some(Rc::new(move |w, h| {
+                let mb = st_fb.borrow().config.dock_margin_bottom as f32;
+                (
+                    ((mon_w as f32) - w as f32) * 0.5,
+                    (mon_h as f32) - h as f32 - mb,
+                )
+            })),
+        )
+    };
 
     let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     bar.add_css_class("dock-bar");
@@ -2293,15 +2486,12 @@ pub fn build_secondary_taskbar(
     }
     bar.append(&settings_btn);
 
-    overlay.set_child(Some(&glass_bg));
-    overlay.add_overlay(&bar);
-    overlay.set_measure_overlay(&bar, true);
-    win.set_child(Some(&overlay));
+    glass.set_content(&bar);
+    win.set_child(Some(&glass.overlay));
 
     let rebuild_all: Rc<dyn Fn()> = {
         let st_r = state.clone();
         let win_r = win.clone();
-        let ov_r = overlay.clone();
         let bar_r = bar.clone();
         let sc_r = tasks_scroll.clone();
         let strip_r = tasks_strip.clone();
@@ -2313,13 +2503,12 @@ pub fn build_secondary_taskbar(
         let wid_r = widgets_btn.clone();
         let clk_r = clock_box.clone();
         let set_r = settings_btn.clone();
-        let glass_r = glass_bg.clone();
-        let cache_r = tex_cache.clone();
+        let glass_r = glass.clone();
         let menu_r = ctx_menu.clone();
         let anim_r = animator.clone();
         let conn_r = connector.clone();
         Rc::new(move || {
-            let (is_primary, sec, icon_sz, pad, mb, dark, blur_on, pinned_ids, open_wins, show_titles) = {
+            let (is_primary, sec, icon_sz, pad, mb, dark, pinned_ids, open_wins, show_titles) = {
                 let st = st_r.borrow();
                 (
                     st.primary_connector.as_deref() == Some(conn_r.as_str()),
@@ -2328,7 +2517,6 @@ pub fn build_secondary_taskbar(
                     st.config.dock_padding.clamp(2, 18),
                     st.config.dock_margin_bottom.clamp(0, 48),
                     st.config.dark,
-                    st.use_live_gpu_blur(),
                     st.config.pinned_apps.clone(),
                     st.open_windows.clone(),
                     st.config.show_window_titles,
@@ -2348,7 +2536,7 @@ pub fn build_secondary_taskbar(
                     win_r.set_exclusive_zone(0);
                 }
                 win_r.set_visible(false);
-                *cache_r.borrow_mut() = None;
+                glass_r.clear_cache();
                 while let Some(c) = strip_r.first_child() {
                     strip_r.remove(&c);
                 }
@@ -2369,11 +2557,7 @@ pub fn build_secondary_taskbar(
             } else {
                 win_r.add_css_class("light-glass-text");
             }
-            if blur_on {
-                ov_r.add_css_class("live-blur-dock");
-            } else {
-                ov_r.remove_css_class("live-blur-dock");
-            }
+            glass_r.sync_style();
 
             if gtk4_layer_shell::is_supported() {
                 win_r.set_margin(Edge::Bottom, mb);
@@ -2543,38 +2727,4 @@ pub fn build_secondary_taskbar(
     }
 
     win
-}
-
-fn render_secondary_dock_tex(
-    state: &SharedState,
-    connector: &str,
-    mon_w: u32,
-    mon_h: u32,
-    width: i32,
-    height: i32,
-) -> gdk::MemoryTexture {
-    let mut st = state.borrow_mut();
-    let backdrop = st.backdrop_for_monitor(connector, mon_w, mon_h);
-    let w = width as u32;
-    let h = height as u32;
-    let margin_b = st.config.dock_margin_bottom as f32;
-    let panel_x = ((mon_w as f32) - (w as f32)) * 0.5;
-    let panel_y = (mon_h as f32) - (h as f32) - margin_b;
-    let lg_type = st.config.type_for(Surface::Taskbar).cloned();
-    let veil = st.config.veil_rgba(GlassMaterial::Thin);
-    let int_a = st.glass_interior_alpha();
-    let rendered = render_liquid_panel_alpha(
-        &backdrop,
-        panel_x,
-        panel_y,
-        w,
-        h,
-        -1.0,
-        lg_type.as_ref(),
-        veil,
-        int_a,
-        &mut st.disp_cache,
-    );
-    drop(st);
-    image_buf_to_texture(rendered)
 }

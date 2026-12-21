@@ -1,7 +1,7 @@
+use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_themed_icon;
-use crate::liquid_glass::{render_liquid_panel_alpha, GlassMaterial, Surface};
 use crate::notifications::NotificationCenter;
-use crate::state::{image_buf_to_texture, trim_heap, SharedState};
+use crate::state::{trim_heap, SharedState};
 use crate::sys_control::{self, AudioSnapshot, BluetoothSnapshot, NetworkSnapshot, PowerSnapshot};
 use gtk4::gdk;
 use gtk4::glib;
@@ -31,14 +31,14 @@ enum AudioSubTab {
 #[derive(Clone)]
 pub struct QuickPanel {
     win: gtk4::Window,
-    glass_bg: gtk4::DrawingArea,
+    glass: GlassPanel,
     body_box: gtk4::Box,
     nav_buttons: Rc<RefCell<Vec<(QuickTab, gtk4::Button)>>>,
     active_tab: Rc<Cell<QuickTab>>,
     audio_subtab: Rc<Cell<AudioSubTab>>,
     state: SharedState,
     notifs: NotificationCenter,
-    pos: Rc<RefCell<(i32, i32)>>,
+    anchor: Rc<Cell<(i32, i32)>>,
     just_opened: Rc<Cell<bool>>,
     on_vis_change: Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>>,
 }
@@ -66,65 +66,31 @@ impl QuickPanel {
             }
             win.set_namespace(Some("miau-quick-panel"));
             win.set_layer(Layer::Overlay);
+            // Anchor bottom-left so changing tab height ALWAYS grows upward cleanly above the taskbar!
             win.set_anchor(Edge::Left, true);
-            win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Bottom, true);
             win.set_keyboard_mode(KeyboardMode::OnDemand);
         }
 
-        let pos = Rc::new(RefCell::new((800i32, 200i32)));
+        let anchor = Rc::new(Cell::new((800i32, 74i32))); // (margin_left, margin_bottom)
         let just_opened = Rc::new(Cell::new(false));
         let active_tab = Rc::new(Cell::new(QuickTab::Audio));
         let audio_subtab = Rc::new(Cell::new(AudioSubTab::Devices));
         let on_vis_change: Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let overlay = gtk4::Overlay::new();
-        overlay.add_css_class("live-blur-menu");
-
-        let glass_bg = gtk4::DrawingArea::new();
-        glass_bg.set_hexpand(true);
-        glass_bg.set_vexpand(true);
-        let tex_cache: Rc<RefCell<Option<((u64, i32, i32, i32, i32), gdk::MemoryTexture)>>> =
-            Rc::new(RefCell::new(None));
-
-        {
-            let st_d = state.clone();
-            let pos_d = pos.clone();
-            let cache_d = tex_cache.clone();
-            glass_bg.set_draw_func(move |_area, cr, width, height| {
-                if width < 4 || height < 4 {
-                    return;
-                }
-                let (mx, my) = *pos_d.borrow();
-                let vis_ver = st_d.borrow().visual_version;
-                let key = (vis_ver, mx, my, width, height);
-
-                let tex = {
-                    let mut cache = cache_d.borrow_mut();
-                    if let Some((k, t)) = cache.as_ref() {
-                        if *k == key {
-                            t.clone()
-                        } else {
-                            let new_t = render_qp_tex(&st_d, mx, my, width, height);
-                            *cache = Some((key, new_t.clone()));
-                            new_t
-                        }
-                    } else {
-                        let new_t = render_qp_tex(&st_d, mx, my, width, height);
-                        *cache = Some((key, new_t.clone()));
-                        new_t
-                    }
-                };
-
-                let snap = gtk4::Snapshot::new();
-                snap.append_texture(
-                    &tex,
-                    &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-                );
-                if let Some(node) = snap.to_node() {
-                    node.draw(cr);
-                }
-            });
-        }
+        let glass = {
+            let anc_fb = anchor.clone();
+            let st_fb = state.clone();
+            GlassPanel::new(
+                state.clone(),
+                GlassPanelOptions::popup(22.0),
+                Some(Rc::new(move |_w, h| {
+                    let (ml, mb) = anc_fb.get();
+                    let sh = st_fb.borrow().screen_h as i32;
+                    (ml as f32, (sh - mb - h).max(0) as f32)
+                })),
+            )
+        };
 
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         root_box.add_css_class("qp-shell");
@@ -143,21 +109,19 @@ impl QuickPanel {
         root_box.append(&nav_bar);
         root_box.append(&body_box);
 
-        overlay.set_child(Some(&glass_bg));
-        overlay.add_overlay(&root_box);
-        overlay.set_measure_overlay(&root_box, true);
-        win.set_child(Some(&overlay));
+        glass.set_content(&root_box);
+        win.set_child(Some(&glass.overlay));
 
         let panel = Self {
             win: win.clone(),
-            glass_bg: glass_bg.clone(),
+            glass: glass.clone(),
             body_box: body_box.clone(),
             nav_buttons: nav_buttons.clone(),
             active_tab: active_tab.clone(),
             audio_subtab: audio_subtab.clone(),
             state: state.clone(),
             notifs: notifs.clone(),
-            pos: pos.clone(),
+            anchor: anchor.clone(),
             just_opened: just_opened.clone(),
             on_vis_change: on_vis_change.clone(),
         };
@@ -246,14 +210,13 @@ impl QuickPanel {
             let body_h = body_box.clone();
             let st_h = state.clone();
             let ov_h = on_vis_change.clone();
-            let cache_h = tex_cache.clone();
+            let glass_h = glass.clone();
             win.connect_hide(move |_| {
                 st_h.borrow_mut().quick_panel_visible = false;
                 while let Some(c) = body_h.first_child() {
                     body_h.remove(&c);
                 }
-                *cache_h.borrow_mut() = None;
-                st_h.borrow_mut().clear_live_menu();
+                glass_h.clear_cache();
                 for cb in ov_h.borrow().clone() {
                     cb(false);
                 }
@@ -274,7 +237,7 @@ impl QuickPanel {
         // React to monitor or visual config changes
         {
             let w_m = win.clone();
-            let g_c = glass_bg.clone();
+            let g_c = glass.clone();
             let st_c = state.clone();
             let mut st = state.borrow_mut();
             st.on_monitor_change.push(Rc::new(move |mon| {
@@ -291,9 +254,7 @@ impl QuickPanel {
                 } else {
                     w_v.add_css_class("light-glass-text");
                 }
-                if w_v.is_visible() {
-                    g_c.queue_draw();
-                }
+                g_c.sync_style();
             }));
         }
 
@@ -336,25 +297,13 @@ impl QuickPanel {
             self.win.add_css_class("light-glass-text");
         }
 
-        let est_h = 460;
         let x = (anchor_x - PANEL_W / 2).clamp(12, (sw - PANEL_W - 12).max(12));
-        let y = (anchor_y_bottom - est_h).clamp(16, (sh - est_h - 12).max(16));
-        *self.pos.borrow_mut() = (x, y);
+        let margin_b = (sh - anchor_y_bottom).clamp(10, (sh - 120).max(10));
+        self.anchor.set((x, margin_b));
 
         if gtk4_layer_shell::is_supported() {
             self.win.set_margin(Edge::Left, x);
-            self.win.set_margin(Edge::Top, y);
-        }
-
-        // Capture real window pixels right behind the panel (~3 ms, zero spectacle!)
-        if !self.win.is_visible() {
-            let cap_x = (x - 16).max(0);
-            let cap_y = (y - 16).max(0);
-            let cap_w = ((PANEL_W + 32).min(sw - cap_x)).max(16) as u32;
-            let cap_h = ((est_h + 48).min(sh - cap_y)).max(16) as u32;
-            self.state
-                .borrow_mut()
-                .capture_live_menu_area(cap_x, cap_y, cap_w, cap_h);
+            self.win.set_margin(Edge::Bottom, margin_b);
         }
 
         self.just_opened.set(true);
@@ -365,7 +314,7 @@ impl QuickPanel {
 
         self.update_nav_styles();
         self.render_current_tab(false);
-        self.glass_bg.queue_draw();
+        self.glass.sync_style();
         self.win.present();
     }
 
@@ -376,7 +325,7 @@ impl QuickPanel {
         }
         self.update_nav_styles();
         self.render_current_tab(false);
-        self.glass_bg.queue_draw();
+        self.glass.queue_draw();
     }
 
     fn update_nav_styles(&self) {
@@ -1764,37 +1713,4 @@ where
     row.append(&scale);
     row.append(&pct_lbl);
     row
-}
-
-fn render_qp_tex(
-    state: &SharedState,
-    mx: i32,
-    my: i32,
-    width: i32,
-    height: i32,
-) -> gdk::MemoryTexture {
-    let mut st = state.borrow_mut();
-    let lg_type = st.config.type_for(Surface::Menus).cloned();
-    let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
-    veil[3] = veil[3].clamp(0.46, 0.78);
-    let (backdrop, sample_x, sample_y, int_a) =
-        if let Some((live_pyr, ox, oy)) = st.live_menu_backdrop.clone() {
-            (live_pyr, (mx - ox) as f32, (my - oy) as f32, 1.0)
-        } else {
-            (st.backdrop.clone(), mx as f32, my as f32, 1.0)
-        };
-    let rendered = render_liquid_panel_alpha(
-        &backdrop,
-        sample_x,
-        sample_y,
-        width as u32,
-        height as u32,
-        22.0,
-        lg_type.as_ref(),
-        veil,
-        int_a,
-        &mut st.disp_cache,
-    );
-    drop(st);
-    image_buf_to_texture(rendered)
 }

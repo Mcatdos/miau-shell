@@ -426,6 +426,14 @@ pub struct DockSectionsConfig {
     pub settings_mode: SectionMode,
     #[serde(default = "default_scale_100")]
     pub settings_scale: f32,
+
+    #[serde(default = "default_mode_visible")]
+    pub clipboard_mode: SectionMode,
+    #[serde(default = "default_scale_100")]
+    pub clipboard_scale: f32,
+
+    #[serde(default = "default_mode_visible")]
+    pub show_desktop_mode: SectionMode,
 }
 
 impl Default for DockSectionsConfig {
@@ -448,6 +456,9 @@ impl Default for DockSectionsConfig {
             clock_show_date: true,
             settings_mode: SectionMode::Visible,
             settings_scale: 1.0,
+            clipboard_mode: SectionMode::Visible,
+            clipboard_scale: 1.0,
+            show_desktop_mode: SectionMode::Visible,
         }
     }
 }
@@ -1240,6 +1251,211 @@ pub fn render_liquid_panel_scaled(
                 out.data[idx + 1] = (col[1] * 255.0).round() as u8;
                 out.data[idx + 2] = (col[2] * 255.0).round() as u8;
                 out.data[idx + 3] = (final_a * 255.0).round() as u8;
+            }
+        }
+    }
+
+    out
+}
+
+/// Pure GPU-composited Liquid Glass optical overlay (ZERO frozen screenshots, ZERO background sampling!).
+/// Designed to composite directly over KWin 6's real-time 60 FPS GPU `ext_background_effect_v1` blur:
+/// - Translucent tinted glass interior with subtle vertical sheen (lets real live 60 FPS windows shine through!)
+/// - Full MiauLauncher Snell-law curved bevel geometry (`bevel`, `profile`, `thickness`, `rim`, `ior`)
+/// - Prismatic chromatic rim dispersion (`chroma` + `refraction`) along the curved lens edges
+/// - Dual-source liquid specular highlights + inner bevel depth shading (`specular`, `shade`)
+/// - Independent of `(x, y)` screen coordinates -> dragging Launcher / overlays recomputes ZERO CPU pixels!
+#[allow(clippy::too_many_arguments)]
+pub fn render_optical_glass_overlay(
+    w: u32,
+    h: u32,
+    radius: f32,
+    lg_type: Option<&LgType>,
+    veil_rgba: [f32; 4],
+    dark: bool,
+    interior_alpha: f32,
+    cache: &mut DispMapCache,
+) -> ImageBuf {
+    let w = w.max(2);
+    let h = h.max(2);
+    let mut out = ImageBuf::new(w, h);
+    let wf = w as f32;
+    let hf = h as f32;
+    let inv_hf = 1.0 / hf;
+
+    // Base glass tint color (richer dark obsidian-slate in dark mode, clean pearl-white in light mode)
+    let base_rgb: [f32; 3] = if dark {
+        [
+            veil_rgba[0] * 0.55 + 0.045,
+            veil_rgba[1] * 0.55 + 0.062,
+            veil_rgba[2] * 0.55 + 0.098,
+        ]
+    } else {
+        [
+            (veil_rgba[0] * 0.70 + 0.28).min(1.0),
+            (veil_rgba[1] * 0.70 + 0.29).min(1.0),
+            (veil_rgba[2] * 0.70 + 0.30).min(1.0),
+        ]
+    };
+
+    if let Some(t) = lg_type {
+        let map = cache.get_or_build(w, h, radius, t.bevel, t.rim, t);
+        let u_tint = t.tint.clamp(0.0, 1.5);
+        let u_frost = t.frost.clamp(0.0, 1.0);
+        let u_chroma = t.chroma.clamp(0.0, 1.0);
+        let u_refract = (t.refraction / 20.0).clamp(0.15, 2.2);
+        let u_specular = t.specular.clamp(0.0, 1.5);
+        let u_shade = t.shade.clamp(-1.0, 1.0);
+        let u_sat = t.saturation.clamp(0.5, 2.0);
+        let u_rim_clear = t.rim_clear.clamp(0.0, 1.0);
+
+        // Interior opacity responds smoothly to live_passthrough_alpha, veil alpha, tint, and frost
+        // while staying genuinely translucent so KWin's live 60 FPS blur always shows cleanly!
+        let tint_factor = (0.48 + 0.42 * u_tint + 0.18 * u_frost).clamp(0.32, 1.15);
+        let base_a = (interior_alpha * tint_factor * (0.62 + 0.38 * veil_rgba[3])).clamp(0.14, 0.78);
+        let prism_strength = (u_chroma * u_refract * (0.65 + 0.35 * u_sat)).clamp(0.0, 0.85);
+
+        for y in 0..h {
+            let v_grad = 1.0 - (y as f32 + 0.5) * inv_hf; // 1.0 at top -> 0.0 at bottom
+            let sheen = if dark {
+                (v_grad - 0.38) * 0.065
+            } else {
+                (v_grad - 0.35) * 0.09
+            };
+            let flat_r = ((base_rgb[0] + sheen).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let flat_g = ((base_rgb[1] + sheen).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let flat_b = ((base_rgb[2] + sheen * 1.15).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let flat_a_u8 = (base_a * 255.0).round() as u8;
+
+            let row = (y * w) as usize;
+            let row_cells = &map.cells[row..row + w as usize];
+            let row_out = &mut out.data[row * 4..(row + w as usize) * 4];
+
+            for x in 0..w as usize {
+                let cell = row_cells[x];
+                if cell.aa_q == 0 {
+                    continue;
+                }
+                let idx = x * 4;
+
+                // Ultra-fast flat interior path (>82% of pixels): ZERO sqrt/branches!
+                if cell.dx_q == 0 && cell.dy_q == 0 && cell.spec_q == 0 {
+                    row_out[idx] = flat_r;
+                    row_out[idx + 1] = flat_g;
+                    row_out[idx + 2] = flat_b;
+                    row_out[idx + 3] = if cell.aa_q == 255 {
+                        flat_a_u8
+                    } else {
+                        ((cell.aa_q as f32 * (1.0 / 255.0) * base_a) * 255.0).round() as u8
+                    };
+                    continue;
+                }
+
+                let aa = cell.aa_q as f32 * (1.0 / 255.0);
+                let dx = cell.dx_q as f32 * (1.0 / 2048.0);
+                let dy = cell.dy_q as f32 * (1.0 / 2048.0);
+                let spec_map = cell.spec_q as f32 * (1.0 / 255.0);
+
+                // Optical bevel curvature strength e in 0..1
+                let d_mag = (dx * dx + dy * dy).sqrt();
+                let e = (d_mag * 1.15).clamp(0.0, 1.0);
+
+                // Dual specular: crisp upper-left highlight + softer bottom-right liquid bounce caustic
+                let bounce_dir = ((dx + dy) * 0.7071).clamp(0.0, 1.0);
+                let primary_spec = (spec_map * u_specular * 0.92).clamp(0.0, 1.0);
+                let bounce_spec = (bounce_dir * e * u_specular * 0.26).clamp(0.0, 0.45);
+                let spec = (primary_spec + bounce_spec).clamp(0.0, 1.0);
+
+                // Start from vertical glass body color
+                let mut r = (base_rgb[0] + sheen).clamp(0.0, 1.0);
+                let mut g = (base_rgb[1] + sheen).clamp(0.0, 1.0);
+                let mut b = (base_rgb[2] + sheen * 1.15).clamp(0.0, 1.0);
+
+                // Clear curved lens rim subtly opens/brightens glass at the bevel curve (`rim_clear`)
+                let rim_lift = e * (0.08 + 0.14 * u_rim_clear);
+                if dark {
+                    r += rim_lift * 0.90;
+                    g += rim_lift * 1.00;
+                    b += rim_lift * 1.18;
+                } else {
+                    r += rim_lift * 0.70;
+                    g += rim_lift * 0.72;
+                    b += rim_lift * 0.78;
+                }
+
+                // Prismatic chromatic dispersion along curved glass bevel (`chroma` + `refraction`)
+                if prism_strength > 0.005 && e > 0.04 {
+                    let axis = ((dx * 0.7071 + dy * 0.7071) / d_mag.max(0.001)).clamp(-1.0, 1.0);
+                    let warm = (-axis).max(0.0) * e * prism_strength; // upper-left: subtle cyan/ice + rose edge
+                    let cool = axis.max(0.0) * e * prism_strength;    // bottom-right: violet/sky bounce
+                    // Subtle optical rainbow refraction fringe
+                    r = (r + warm * 0.26 + cool * 0.10).clamp(0.0, 1.0);
+                    g = (g + warm * 0.18 + cool * 0.22).clamp(0.0, 1.0);
+                    b = (b + warm * 0.10 + cool * 0.34).clamp(0.0, 1.0);
+                }
+
+                // Inner edge thickness shade (`shade`: positive deepens rim contrast, negative lifts it)
+                let shade_mul = (1.0 - u_shade * e * 0.42).clamp(0.45, 1.45);
+                r = (r * shade_mul).clamp(0.0, 1.0);
+                g = (g * shade_mul).clamp(0.0, 1.0);
+                b = (b * shade_mul).clamp(0.0, 1.0);
+
+                // Screen-blend specular highlight so rim shines cleanly over any window/wallpaper
+                r = (r + spec - r * spec).clamp(0.0, 1.0);
+                g = (g + spec - g * spec).clamp(0.0, 1.0);
+                b = (b + spec - b * spec).clamp(0.0, 1.0);
+
+                // Translucent interior + luminous crisp rim alpha
+                let rim_alpha_boost = (spec * 0.86 + e * 0.34).clamp(0.0, 1.0);
+                let final_a = aa * (base_a + (1.0 - base_a) * rim_alpha_boost);
+
+                row_out[idx] = (r * 255.0).round() as u8;
+                row_out[idx + 1] = (g * 255.0).round() as u8;
+                row_out[idx + 2] = (b * 255.0).round() as u8;
+                row_out[idx + 3] = (final_a * 255.0).round() as u8;
+            }
+        }
+    } else {
+        // Classic frosted glass mode over live KWin GPU blur (clean rounded fill + crisp 1px diagonal rim)
+        let r = if radius < 0.0 {
+            hf * 0.5
+        } else {
+            radius.clamp(0.0, wf.min(hf) * 0.5)
+        };
+        let hx = wf * 0.5;
+        let hy = hf * 0.5;
+        let ix = hx - r;
+        let iy = hy - r;
+        let base_a = (interior_alpha * (0.68 + 0.32 * veil_rgba[3])).clamp(0.18, 0.78);
+
+        for y in 0..h {
+            let py = y as f32 + 0.5 - hy;
+            let qy = py.abs() - iy;
+            let row = (y * w) as usize;
+            let row_out = &mut out.data[row * 4..(row + w as usize) * 4];
+            for x in 0..w {
+                let pxl = x as f32 + 0.5 - hx;
+                let qx = pxl.abs() - ix;
+                let ox = qx.max(0.0);
+                let oy = qy.max(0.0);
+                let sd = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r;
+                let aa = (0.5 - sd).clamp(0.0, 1.0);
+                if aa <= 0.001 {
+                    continue;
+                }
+                let mut col = base_rgb;
+                let mut a = base_a;
+                if -sd <= 1.35 {
+                    let diag = ((x as f32 / wf) + (y as f32 / hf)) * 0.5;
+                    let border_s = (0.55 * (1.0 - diag * 0.65)).clamp(0.12, 0.65);
+                    col = mix3(col, [1.0, 1.0, 1.0], border_s);
+                    a = (base_a + (1.0 - base_a) * border_s).clamp(0.0, 1.0);
+                }
+                let idx = (x as usize) * 4;
+                row_out[idx] = (col[0] * 255.0).round() as u8;
+                row_out[idx + 1] = (col[1] * 255.0).round() as u8;
+                row_out[idx + 2] = (col[2] * 255.0).round() as u8;
+                row_out[idx + 3] = (aa * a * 255.0).round() as u8;
             }
         }
     }

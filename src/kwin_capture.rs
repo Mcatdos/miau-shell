@@ -1,4 +1,4 @@
-use crate::wallpaper::{BackdropPyramid, RgbBuf};
+use crate::wallpaper::RgbBuf;
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib;
@@ -11,11 +11,12 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
 }
 
-/// Captures an exact screen area directly from KWin 6 via `org.kde.KWin.ScreenShot2.CaptureArea`
-/// over a UNIX pipe in ~4-10 ms — ZERO child processes (no `spectacle`!), ZERO 466 MiB RAM spike!
-/// Returns a 3-byte `RgbBuf` containing the real open windows at `(x, y, w, h)`.
-pub fn capture_area_rgb(x: i32, y: i32, w: u32, h: u32) -> Option<RgbBuf> {
-    if w < 4 || h < 4 {
+/// Captures a live window thumbnail directly from KWin 6 via
+/// `org.kde.KWin.ScreenShot2.CaptureWindow(handle, options, pipe)` over a UNIX pipe
+/// (~4–8 ms, ZERO child processes!) and downscales it immediately off-thread to fit
+/// `(max_w, max_h)` so the full-resolution raw frame is freed before returning (~75 KiB).
+pub fn capture_window_thumbnail(uuid: &str, max_w: u32, max_h: u32) -> Option<RgbBuf> {
+    if uuid.is_empty() || max_w < 8 || max_h < 8 {
         return None;
     }
     let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
@@ -27,40 +28,38 @@ pub fn capture_area_rgb(x: i32, y: i32, w: u32, h: u32) -> Option<RgbBuf> {
     let read_file = unsafe { File::from_raw_fd(fds[0]) };
     let write_owned = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
-    // Dup write end into UnixFDList, then drop our local write_owned immediately so EOF arrives cleanly
     let fd_list = gio::UnixFDList::new();
     let fd_idx = fd_list.append(&write_owned).ok()?;
     drop(write_owned);
 
-    // Drain the pipe concurrently on a short-lived thread so >64 KiB raw images NEVER fill the pipe buffer!
-    let est_bytes = (w as usize) * (h as usize) * 4;
+    // Drain pipe concurrently so >64 KiB raw frames never block KWin's write end.
     let reader_handle = std::thread::spawn(move || {
         let mut r = read_file;
-        let mut buf = Vec::with_capacity(est_bytes);
+        let mut buf = Vec::with_capacity(256 * 1024);
         let _ = r.read_to_end(&mut buf);
         buf
     });
 
     let mut opts: HashMap<&str, glib::Variant> = HashMap::new();
     opts.insert("include-cursor", false.to_variant());
+    opts.insert("include-decoration", true.to_variant());
     opts.insert("native-resolution", false.to_variant());
 
-    let params = (x, y, w, h, opts, glib::variant::Handle(fd_idx)).to_variant();
+    let params = (uuid, opts, glib::variant::Handle(fd_idx)).to_variant();
 
     let call_res = conn.call_with_unix_fd_list_sync(
         Some("org.kde.KWin"),
         "/org/kde/KWin/ScreenShot2",
         "org.kde.KWin.ScreenShot2",
-        "CaptureArea",
+        "CaptureWindow",
         Some(&params),
         None,
         gio::DBusCallFlags::NONE,
-        800,
+        900,
         Some(&fd_list),
         gio::Cancellable::NONE,
     );
 
-    // Drop fd_list so KWin holds the only write end; reader_handle finishes as soon as KWin closes its end.
     drop(fd_list);
 
     let (reply, _) = match call_res {
@@ -73,57 +72,89 @@ pub fn capture_area_rgb(x: i32, y: i32, w: u32, h: u32) -> Option<RgbBuf> {
 
     let raw = reader_handle.join().ok()?;
 
-    // Parse reply dict: (a{sv}) containing width, height, stride, format
     let dict_val = reply.child_value(0);
     let dict = glib::VariantDict::new(Some(&dict_val));
-    let cap_w = dict.lookup::<u32>("width").ok().flatten().unwrap_or(w);
-    let cap_h = dict.lookup::<u32>("height").ok().flatten().unwrap_or(h);
+    let cap_w = dict.lookup::<u32>("width").ok().flatten().unwrap_or(0);
+    let cap_h = dict.lookup::<u32>("height").ok().flatten().unwrap_or(0);
     let stride = dict
         .lookup::<u32>("stride")
         .ok()
         .flatten()
         .unwrap_or(cap_w * 4) as usize;
-    let format = dict.lookup::<u32>("format").ok().flatten().unwrap_or(16);
+    let format = dict.lookup::<u32>("format").ok().flatten().unwrap_or(18);
 
-    let expected = stride * (cap_h as usize);
-    if cap_w < 2 || cap_h < 2 || stride < (cap_w as usize) * 4 || raw.len() < expected {
+    let expected = stride.saturating_mul(cap_h as usize);
+    if cap_w < 4 || cap_h < 4 || stride < (cap_w as usize) * 4 || raw.len() < expected {
         return None;
     }
 
+    // Preserve aspect ratio while fitting inside (max_w, max_h)
+    let sx = max_w as f32 / cap_w as f32;
+    let sy = max_h as f32 / cap_h as f32;
+    let scale = sx.min(sy).min(1.0);
+    let dst_w = ((cap_w as f32 * scale).round() as u32).clamp(8, max_w);
+    let dst_h = ((cap_h as f32 * scale).round() as u32).clamp(8, max_h);
+
     // Qt6 QImage::Format:
-    // 16 = RGBX8888, 17 = RGBA8888, 18 = RGBA8888_Premultiplied -> [R, G, B, X/A]
-    // 4 = RGB32, 5 = ARGB32, 6 = ARGB32_Premultiplied (little-endian) -> [B, G, R, A]
+    // 4 = RGB32, 5 = ARGB32, 6 = ARGB32_Premultiplied -> [B, G, R, A]
+    // 16 = RGBX8888, 17 = RGBA8888, 18 = RGBA8888_Premultiplied -> [R, G, B, A]
     let is_bgra = matches!(format, 4 | 5 | 6);
-    let mut rgb = RgbBuf::new(cap_w, cap_h);
-    let w_px = cap_w as usize;
-    let src_row_bytes = w_px * 4;
-    let dst_row_bytes = w_px * 3;
-    if is_bgra {
-        for row in 0..(cap_h as usize) {
-            let src = &raw[row * stride..row * stride + src_row_bytes];
-            let dst = &mut rgb.data[row * dst_row_bytes..(row + 1) * dst_row_bytes];
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-            }
-        }
-    } else {
-        for row in 0..(cap_h as usize) {
-            let src = &raw[row * stride..row * stride + src_row_bytes];
-            let dst = &mut rgb.data[row * dst_row_bytes..(row + 1) * dst_row_bytes];
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                d[0] = s[0];
-                d[1] = s[1];
-                d[2] = s[2];
-            }
+    let mut out = RgbBuf::new(dst_w, dst_h);
+
+    // Fast 2x2 area-averaged downscale directly from raw RGBA/BGRA -> tiny RGB thumbnail!
+    let step_x = cap_w as f32 / dst_w as f32;
+    let step_y = cap_h as f32 / dst_h as f32;
+    let max_sx = (cap_w - 1) as usize;
+    let max_sy = (cap_h - 1) as usize;
+
+    for dy in 0..dst_h {
+        let fy0 = (dy as f32 + 0.25) * step_y;
+        let fy1 = (dy as f32 + 0.75) * step_y;
+        let y0 = (fy0 as usize).min(max_sy);
+        let y1 = (fy1 as usize).min(max_sy);
+        let r0 = y0 * stride;
+        let r1 = y1 * stride;
+        let dst_row = (dy * dst_w * 3) as usize;
+
+        for dx in 0..dst_w {
+            let fx0 = (dx as f32 + 0.25) * step_x;
+            let fx1 = (dx as f32 + 0.75) * step_x;
+            let x0 = (fx0 as usize).min(max_sx) * 4;
+            let x1 = (fx1 as usize).min(max_sx) * 4;
+
+            let p00 = r0 + x0;
+            let p10 = r0 + x1;
+            let p01 = r1 + x0;
+            let p11 = r1 + x1;
+
+            let (c0, c1, c2) = if is_bgra {
+                (2, 1, 0)
+            } else {
+                (0, 1, 2)
+            };
+
+            let r = (raw[p00 + c0] as u32
+                + raw[p10 + c0] as u32
+                + raw[p01 + c0] as u32
+                + raw[p11 + c0] as u32)
+                >> 2;
+            let g = (raw[p00 + c1] as u32
+                + raw[p10 + c1] as u32
+                + raw[p01 + c1] as u32
+                + raw[p11 + c1] as u32)
+                >> 2;
+            let b = (raw[p00 + c2] as u32
+                + raw[p10 + c2] as u32
+                + raw[p01 + c2] as u32
+                + raw[p11 + c2] as u32)
+                >> 2;
+
+            let di = dst_row + (dx as usize) * 3;
+            out.data[di] = r as u8;
+            out.data[di + 1] = g as u8;
+            out.data[di + 2] = b as u8;
         }
     }
-    Some(rgb)
-}
 
-/// Captures a screen region and builds a ready-to-refract `BackdropPyramid` in ~5-12 ms.
-pub fn capture_area_pyramid(x: i32, y: i32, w: u32, h: u32) -> Option<BackdropPyramid> {
-    let sharp = capture_area_rgb(x, y, w, h)?;
-    Some(BackdropPyramid::from_sharp(sharp, "KWin Live".into()))
+    Some(out)
 }

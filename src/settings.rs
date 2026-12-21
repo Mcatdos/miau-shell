@@ -1317,6 +1317,9 @@ pub fn build_settings_window(
                     clock_show_date: false,
                     settings_mode: SectionMode::Visible,
                     settings_scale: 0.85,
+                    clipboard_mode: SectionMode::Visible,
+                    clipboard_scale: 0.85,
+                    show_desktop_mode: SectionMode::Visible,
                 }),
                 ("Equilibrado", DockSectionsConfig::default),
                 ("Minimalista (todo en ▴)", || DockSectionsConfig {
@@ -1337,6 +1340,9 @@ pub fn build_settings_window(
                     clock_show_date: false,
                     settings_mode: SectionMode::Collapsed,
                     settings_scale: 0.85,
+                    clipboard_mode: SectionMode::Collapsed,
+                    clipboard_scale: 0.85,
+                    show_desktop_mode: SectionMode::Visible,
                 }),
             ];
             for (lbl, make_preset) in preset_defs {
@@ -1588,6 +1594,50 @@ pub fn build_settings_window(
                     |c, v| c.dock_sections.settings_scale = (v as f32) / 100.0,
                 );
             }
+
+            // Section 8: Clipboard History (Ctrl+C text & images)
+            add_mode_row(
+                &col_c,
+                "8. Portapapeles (Historial Ctrl+C)",
+                cur_sec.clipboard_mode,
+                |ds, m| ds.clipboard_mode = m,
+            );
+            if cur_sec.clipboard_mode == SectionMode::Visible {
+                add_int_slider(
+                    &col_c,
+                    &state_c,
+                    "Tamaño botón Portapapeles",
+                    (cur_sec.clipboard_scale * 100.0).round() as i32,
+                    65,
+                    135,
+                    "%",
+                    false,
+                    |c, v| c.dock_sections.clipboard_scale = (v as f32) / 100.0,
+                );
+            }
+
+            // Section 9: Show Desktop edge button
+            col_c.append(&make_switch_row(
+                "9. Botón Mostrar escritorio (borde derecho)",
+                cur_sec.show_desktop_mode == SectionMode::Visible,
+                {
+                    let st = state_c.clone();
+                    let reb = trigger_rebuild.clone();
+                    move |on| {
+                        {
+                            let mut s = st.borrow_mut();
+                            s.config.dock_sections.show_desktop_mode = if on {
+                                SectionMode::Visible
+                            } else {
+                                SectionMode::Hidden
+                            };
+                            s.config.save();
+                        }
+                        notify_layout_change(&st);
+                        reb();
+                    }
+                },
+            ));
 
             // KDE icon theme sync row
             let kde_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);

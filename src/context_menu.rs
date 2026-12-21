@@ -1,11 +1,11 @@
+use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_themed_icon;
-use crate::liquid_glass::{render_liquid_panel_alpha, GlassMaterial, Surface};
-use crate::state::{image_buf_to_texture, trim_heap, SharedState};
+use crate::state::{trim_heap, SharedState};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -25,14 +25,14 @@ pub enum ContextMenuEntry {
 }
 
 /// Singleton Liquid Glass context menu window (`Layer::Overlay`) styled like PlasmaShell
-/// with real MiauLauncher Liquid Glass refraction behind it.
+/// with real-time 60 FPS KWin GPU blur + MiauLauncher optical Liquid Glass rim.
 #[derive(Clone)]
 pub struct GlassContextMenu {
     win: gtk4::Window,
     content_box: gtk4::Box,
-    glass_bg: gtk4::DrawingArea,
+    glass: GlassPanel,
     state: SharedState,
-    pos: Rc<RefCell<(i32, i32)>>,
+    pos: Rc<Cell<(i32, i32)>>,
     just_opened: Rc<Cell<bool>>,
 }
 
@@ -63,55 +63,20 @@ impl GlassContextMenu {
             win.set_keyboard_mode(KeyboardMode::OnDemand);
         }
 
-        let pos = Rc::new(RefCell::new((100i32, 100i32)));
+        let pos = Rc::new(Cell::new((100i32, 100i32)));
         let just_opened = Rc::new(Cell::new(false));
 
-        let overlay = gtk4::Overlay::new();
-        let glass_bg = gtk4::DrawingArea::new();
-        glass_bg.set_hexpand(true);
-        glass_bg.set_vexpand(true);
-        let tex_cache: Rc<RefCell<Option<((u64, i32, i32, i32, i32), gdk::MemoryTexture)>>> =
-            Rc::new(RefCell::new(None));
-
-        {
-            let st_d = state.clone();
-            let pos_d = pos.clone();
-            let cache_d = tex_cache.clone();
-            glass_bg.set_draw_func(move |_area, cr, width, height| {
-                if width < 4 || height < 4 {
-                    return;
-                }
-                let (mx, my) = *pos_d.borrow();
-                let vis_ver = st_d.borrow().visual_version;
-                let key = (vis_ver, mx, my, width, height);
-
-                let tex = {
-                    let mut cache = cache_d.borrow_mut();
-                    if let Some((k, t)) = cache.as_ref() {
-                        if *k == key {
-                            t.clone()
-                        } else {
-                            let new_t = render_ctx_tex(&st_d, mx, my, width, height);
-                            *cache = Some((key, new_t.clone()));
-                            new_t
-                        }
-                    } else {
-                        let new_t = render_ctx_tex(&st_d, mx, my, width, height);
-                        *cache = Some((key, new_t.clone()));
-                        new_t
-                    }
-                };
-
-                let snap = gtk4::Snapshot::new();
-                snap.append_texture(
-                    &tex,
-                    &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-                );
-                if let Some(node) = snap.to_node() {
-                    node.draw(cr);
-                }
-            });
-        }
+        let glass = {
+            let pos_fb = pos.clone();
+            GlassPanel::new(
+                state.clone(),
+                GlassPanelOptions::context_menu(),
+                Some(Rc::new(move |_w, _h| {
+                    let (mx, my) = pos_fb.get();
+                    (mx as f32, my as f32)
+                })),
+            )
+        };
 
         let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
         content_box.add_css_class("glass-ctx-box");
@@ -121,10 +86,8 @@ impl GlassContextMenu {
         content_box.set_margin_end(10);
         content_box.set_size_request(248, -1);
 
-        overlay.set_child(Some(&glass_bg));
-        overlay.add_overlay(&content_box);
-        overlay.set_measure_overlay(&content_box, true);
-        win.set_child(Some(&overlay));
+        glass.set_content(&content_box);
+        win.set_child(Some(&glass.overlay));
 
         // Escape dismisses the menu
         let key_ctrl = gtk4::EventControllerKey::new();
@@ -151,14 +114,12 @@ impl GlassContextMenu {
         }
         {
             let box_h = content_box.clone();
-            let st_h = state.clone();
-            let cache_h = tex_cache.clone();
+            let glass_h = glass.clone();
             win.connect_hide(move |_| {
                 while let Some(c) = box_h.first_child() {
                     box_h.remove(&c);
                 }
-                *cache_h.borrow_mut() = None;
-                st_h.borrow_mut().clear_live_menu();
+                glass_h.clear_cache();
                 trim_heap();
             });
         }
@@ -166,27 +127,16 @@ impl GlassContextMenu {
         // Theme + live GPU blur listener
         {
             let w_c = win.clone();
-            let ov_c = overlay.clone();
-            let g_c = glass_bg.clone();
+            let g_c = glass.clone();
             let st_c = state.clone();
             let on_vis = Rc::new(move || {
-                let (dark, blur_on) = {
-                    let s = st_c.borrow();
-                    (s.config.dark, s.use_live_gpu_blur())
-                };
+                let dark = st_c.borrow().config.dark;
                 if dark {
                     w_c.remove_css_class("light-glass-text");
                 } else {
                     w_c.add_css_class("light-glass-text");
                 }
-                if blur_on {
-                    ov_c.add_css_class("live-blur-menu");
-                } else {
-                    ov_c.remove_css_class("live-blur-menu");
-                }
-                if w_c.is_visible() {
-                    g_c.queue_draw();
-                }
+                g_c.sync_style();
             });
             on_vis();
             let mut st = state.borrow_mut();
@@ -203,7 +153,7 @@ impl GlassContextMenu {
         Self {
             win,
             content_box,
-            glass_bg,
+            glass,
             state,
             pos,
             just_opened,
@@ -216,12 +166,17 @@ impl GlassContextMenu {
 
     /// Shows the Liquid Glass context menu at screen coordinates `(screen_x, screen_y)`.
     /// If `anchor_above` is true, `(screen_x, screen_y)` represents the bottom edge where the menu should sit above.
-    pub fn show_at(&self, screen_x: i32, screen_y: i32, anchor_above: bool, entries: Vec<ContextMenuEntry>) {
+    pub fn show_at(
+        &self,
+        screen_x: i32,
+        screen_y: i32,
+        anchor_above: bool,
+        entries: Vec<ContextMenuEntry>,
+    ) {
         while let Some(child) = self.content_box.first_child() {
             self.content_box.remove(&child);
         }
 
-        // Estimate height so clamping & anchor_above stay cleanly on screen
         let mut est_h = 20i32;
 
         for entry in entries {
@@ -314,12 +269,24 @@ impl GlassContextMenu {
         } else {
             screen_y.clamp(8, (sh - est_h - 8).max(8))
         };
+        self.pos.set((x, y));
 
-        *self.pos.borrow_mut() = (x, y);
-
+        self.win.set_visible(false);
         if gtk4_layer_shell::is_supported() {
-            self.win.set_margin(Edge::Left, x);
-            self.win.set_margin(Edge::Top, y);
+            if anchor_above {
+                self.win.set_anchor(Edge::Top, false);
+                self.win.set_anchor(Edge::Bottom, true);
+                let mb = (sh - screen_y).clamp(10, (sh - 64).max(10));
+                self.win.set_margin(Edge::Left, x);
+                self.win.set_margin(Edge::Bottom, mb);
+                self.win.set_margin(Edge::Top, 0);
+            } else {
+                self.win.set_anchor(Edge::Bottom, false);
+                self.win.set_anchor(Edge::Top, true);
+                self.win.set_margin(Edge::Left, x);
+                self.win.set_margin(Edge::Top, y);
+                self.win.set_margin(Edge::Bottom, 0);
+            }
         }
 
         self.just_opened.set(true);
@@ -328,51 +295,11 @@ impl GlassContextMenu {
             jo.set(false);
         });
 
-        self.win.set_visible(false);
-        // Capture real pixels directly behind the context menu (~2.5 ms, 0 child processes!)
-        self.state.borrow_mut().capture_live_menu_area(
-            x,
-            y,
-            (est_w as u32).min(sw as u32),
-            (est_h.max(64) as u32 + 40).min(sh as u32),
-        );
+        self.glass.sync_style();
         self.win.present();
-        self.glass_bg.queue_draw();
     }
 
     pub fn is_visible(&self) -> bool {
         self.win.is_visible()
     }
-}
-
-fn render_ctx_tex(
-    state: &SharedState,
-    mx: i32,
-    my: i32,
-    width: i32,
-    height: i32,
-) -> gdk::MemoryTexture {
-    let mut st = state.borrow_mut();
-    let lg_type = st.config.type_for(Surface::Menus).cloned();
-    let veil = st.config.veil_rgba(GlassMaterial::Thin);
-    let (backdrop, sample_x, sample_y, int_a) =
-        if let Some((live_pyr, ox, oy)) = st.live_menu_backdrop.clone() {
-            (live_pyr, (mx - ox) as f32, (my - oy) as f32, 1.0)
-        } else {
-            (st.backdrop.clone(), mx as f32, my as f32, st.glass_interior_alpha())
-        };
-    let rendered = render_liquid_panel_alpha(
-        &backdrop,
-        sample_x,
-        sample_y,
-        width as u32,
-        height as u32,
-        18.0,
-        lg_type.as_ref(),
-        veil,
-        int_a,
-        &mut st.disp_cache,
-    );
-    drop(st);
-    image_buf_to_texture(rendered)
 }

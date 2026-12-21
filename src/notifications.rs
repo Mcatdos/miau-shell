@@ -1,6 +1,6 @@
+use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_themed_icon;
-use crate::liquid_glass::{render_liquid_panel_alpha, GlassMaterial, Surface};
-use crate::state::{image_buf_to_texture, trim_heap, SharedState};
+use crate::state::{trim_heap, SharedState};
 use chrono::Local;
 use gtk4::gdk;
 use gtk4::gio;
@@ -69,7 +69,7 @@ struct NotifInner {
     _reg_id: Option<gio::RegistrationId>,
     toast_win: gtk4::Window,
     toast_box: gtk4::Box,
-    toast_glass: gtk4::DrawingArea,
+    toast_glass: GlassPanel,
     toast_gen: u64,
 }
 
@@ -109,48 +109,17 @@ impl NotificationCenter {
             toast_win.set_keyboard_mode(KeyboardMode::None);
         }
 
-        let overlay = gtk4::Overlay::new();
-        let toast_glass = gtk4::DrawingArea::new();
-        toast_glass.set_hexpand(true);
-        toast_glass.set_vexpand(true);
-        let tex_cache: Rc<RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>> =
-            Rc::new(RefCell::new(None));
-
-        {
-            let st_d = state.clone();
-            let cache_d = tex_cache.clone();
-            toast_glass.set_draw_func(move |_area, cr, width, height| {
-                if width < 4 || height < 4 {
-                    return;
-                }
-                let ver = st_d.borrow().visual_version;
-                let key = (ver, width, height);
-                let tex = {
-                    let mut cache = cache_d.borrow_mut();
-                    if let Some((k, t)) = cache.as_ref() {
-                        if *k == key {
-                            t.clone()
-                        } else {
-                            let new_t = render_toast_tex(&st_d, width, height);
-                            *cache = Some((key, new_t.clone()));
-                            new_t
-                        }
-                    } else {
-                        let new_t = render_toast_tex(&st_d, width, height);
-                        *cache = Some((key, new_t.clone()));
-                        new_t
-                    }
-                };
-                let snap = gtk4::Snapshot::new();
-                snap.append_texture(
-                    &tex,
-                    &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-                );
-                if let Some(node) = snap.to_node() {
-                    node.draw(cr);
-                }
-            });
-        }
+        let toast_glass = {
+            let st_fb = state.clone();
+            GlassPanel::new(
+                state.clone(),
+                GlassPanelOptions::popup(18.0),
+                Some(Rc::new(move |w, _h| {
+                    let sw = st_fb.borrow().screen_w as f32;
+                    ((sw - w as f32 - 16.0).max(0.0), 16.0)
+                })),
+            )
+        };
 
         let toast_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         toast_box.add_css_class("notif-toast-box");
@@ -159,28 +128,39 @@ impl NotificationCenter {
         // Free toast child widgets & cached glass texture when hidden -> 0 idle RAM!
         {
             let tb_h = toast_box.clone();
-            let tc_h = tex_cache.clone();
+            let tg_h = toast_glass.clone();
             toast_win.connect_hide(move |_| {
                 while let Some(c) = tb_h.first_child() {
                     tb_h.remove(&c);
                 }
-                *tc_h.borrow_mut() = None;
+                tg_h.clear_cache();
                 trim_heap();
             });
         }
 
-        overlay.set_child(Some(&toast_glass));
-        overlay.add_overlay(&toast_box);
-        overlay.set_measure_overlay(&toast_box, true);
-        toast_win.set_child(Some(&overlay));
+        toast_glass.set_content(&toast_box);
+        toast_win.set_child(Some(&toast_glass.overlay));
 
-        // Update monitor if user moves primary screen
+        // Update monitor & glass style on config changes
         {
             let tw_m = toast_win.clone();
-            state.borrow_mut().on_monitor_change.push(Rc::new(move |mon| {
+            let tg_c = toast_glass.clone();
+            let tw_c = toast_win.clone();
+            let st_c = state.clone();
+            let mut st = state.borrow_mut();
+            st.on_monitor_change.push(Rc::new(move |mon| {
                 if gtk4_layer_shell::is_supported() {
                     tw_m.set_monitor(Some(mon));
                 }
+            }));
+            st.on_change.push(Rc::new(move || {
+                let dark = st_c.borrow().config.dark;
+                if dark {
+                    tw_c.remove_css_class("light-glass-text");
+                } else {
+                    tw_c.add_css_class("light-glass-text");
+                }
+                tg_c.sync_style();
             }));
         }
 
@@ -410,7 +390,7 @@ impl NotificationCenter {
             tbox.append(&body_lbl);
         }
 
-        glass.queue_draw();
+        glass.sync_style();
         win.present();
 
         let inner_t = self.inner.clone();
@@ -507,29 +487,4 @@ fn strip_basic_markup(s: &str) -> String {
         .replace("&quot;", "\"")
         .trim()
         .to_string()
-}
-
-fn render_toast_tex(state: &SharedState, width: i32, height: i32) -> gdk::MemoryTexture {
-    let mut st = state.borrow_mut();
-    let sw = st.screen_w as f32;
-    let tx = (sw - width as f32 - 16.0).max(0.0);
-    let ty = 16.0f32;
-    let lg_type = st.config.type_for(Surface::Menus).cloned();
-    let mut veil = st.config.veil_rgba(GlassMaterial::Regular);
-    veil[3] = veil[3].max(0.68);
-    let backdrop = st.backdrop.clone();
-    let rendered = render_liquid_panel_alpha(
-        &backdrop,
-        tx,
-        ty,
-        width as u32,
-        height as u32,
-        18.0,
-        lg_type.as_ref(),
-        veil,
-        1.0,
-        &mut st.disp_cache,
-    );
-    drop(st);
-    image_buf_to_texture(rendered)
 }

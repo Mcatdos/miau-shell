@@ -7,7 +7,6 @@ use crate::windows::{OpenWindow, WindowTracker};
 use gtk4::gdk;
 use gtk4::glib;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -42,12 +41,6 @@ pub type SharedState = Rc<RefCell<AppState>>;
 pub struct AppState {
     pub config: ShellConfig,
     pub backdrop: Arc<BackdropPyramid>,
-    /// Real live-window capture of the active monitor via KWin ScreenShot2 (ONLY held while Launcher is open -> 0 MB idle!).
-    pub live_screen_backdrop: Option<Arc<BackdropPyramid>>,
-    /// Real live-window capture of the small region behind an open Context Menu (ONLY held while open -> 0 MB idle!).
-    pub live_menu_backdrop: Option<(Arc<BackdropPyramid>, i32, i32)>,
-    /// Per-monitor cached wallpaper pyramids (so secondary monitors can have totally different wallpapers!)
-    pub monitor_backdrops: HashMap<String, Arc<BackdropPyramid>>,
     pub primary_connector: Option<String>,
     pub visual_version: u64,
     pub wallpaper_version: u64,
@@ -62,6 +55,7 @@ pub struct AppState {
     pub disp_cache: DispMapCache,
     pub launcher_visible: bool,
     pub quick_panel_visible: bool,
+    pub clipboard_visible: bool,
     pub dock_reserved_bottom: i32,
     pub last_dock_click: Option<Instant>,
     pub save_gen: u64,
@@ -111,9 +105,6 @@ impl AppState {
         Rc::new(RefCell::new(Self {
             config,
             backdrop,
-            live_screen_backdrop: None,
-            live_menu_backdrop: None,
-            monitor_backdrops: HashMap::new(),
             primary_connector,
             visual_version: 1,
             wallpaper_version: 1,
@@ -128,6 +119,7 @@ impl AppState {
             disp_cache: DispMapCache::default(),
             launcher_visible: false,
             quick_panel_visible: false,
+            clipboard_visible: false,
             dock_reserved_bottom: 72,
             last_dock_click: None,
             save_gen: 0,
@@ -180,52 +172,6 @@ impl AppState {
         self.reload_wallpaper();
     }
 
-    /// Captures the REAL open windows on the primary monitor via KWin ScreenShot2 (~6 ms, 0 child processes!)
-    /// right before presenting the Launcher so Liquid Glass physically refracts real windows!
-    pub fn capture_live_screen_now(&mut self) {
-        if !self.config.live_backdrop_enabled {
-            self.live_screen_backdrop = None;
-            return;
-        }
-        if let Some(pyr) = crate::kwin_capture::capture_area_pyramid(
-            self.mon_x,
-            self.mon_y,
-            self.screen_w,
-            self.screen_h,
-        ) {
-            self.live_screen_backdrop = Some(Arc::new(pyr));
-            self.visual_version += 1;
-        }
-    }
-
-    pub fn clear_live_screen(&mut self) {
-        if self.live_screen_backdrop.take().is_some() {
-            self.disp_cache.clear();
-            trim_heap();
-        }
-    }
-
-    /// Captures ONLY the small rectangle behind a context menu (~2.5 ms, ~350 KiB) right before showing it!
-    pub fn capture_live_menu_area(&mut self, local_x: i32, local_y: i32, w: u32, h: u32) {
-        if !self.config.live_backdrop_enabled {
-            self.live_menu_backdrop = None;
-            return;
-        }
-        let gx = self.mon_x + local_x;
-        let gy = self.mon_y + local_y;
-        if let Some(pyr) = crate::kwin_capture::capture_area_pyramid(gx, gy, w, h) {
-            self.live_menu_backdrop = Some((Arc::new(pyr), local_x, local_y));
-            self.visual_version += 1;
-        }
-    }
-
-    pub fn clear_live_menu(&mut self) {
-        if self.live_menu_backdrop.take().is_some() {
-            self.disp_cache.clear();
-            trim_heap();
-        }
-    }
-
     pub fn reload_wallpaper(&mut self) {
         let wall = self
             .config
@@ -236,7 +182,6 @@ impl AppState {
             self.screen_h,
             wall.as_deref(),
         ));
-        self.monitor_backdrops.clear();
         self.disp_cache.clear();
         self.visual_version += 1;
         self.wallpaper_version += 1;
@@ -256,7 +201,6 @@ impl AppState {
             }
         }
         self.config.save();
-        self.monitor_backdrops.remove(connector);
         if self.primary_connector.as_deref() == Some(connector) {
             let wall = self
                 .config
@@ -273,42 +217,9 @@ impl AppState {
         trim_heap();
     }
 
-    /// Returns the cached `BackdropPyramid` for any monitor (loading its custom wallpaper if configured).
-    pub fn backdrop_for_monitor(&mut self, connector: &str, w: u32, h: u32) -> Arc<BackdropPyramid> {
-        if self.primary_connector.as_deref() == Some(connector)
-            && self.backdrop.sharp.w == w
-            && self.backdrop.sharp.h == h
-        {
-            return self.backdrop.clone();
-        }
-        if let Some(existing) = self.monitor_backdrops.get(connector) {
-            if existing.sharp.w == w && existing.sharp.h == h {
-                return existing.clone();
-            }
-        }
-        let wall = self
-            .config
-            .wallpaper_for_monitor(Some(connector))
-            .map(|s| s.to_string());
-        let pyr = Arc::new(BackdropPyramid::load_for_screen(w, h, wall.as_deref()));
-        self.monitor_backdrops
-            .insert(connector.to_string(), pyr.clone());
-        trim_heap();
-        pyr
-    }
-
     /// Whether live KWin GPU blur (via GTK 4.24 CSS `backdrop-filter` -> `ext_background_effect_v1`) is active.
     pub fn use_live_gpu_blur(&self) -> bool {
         self.config.live_backdrop_enabled
-    }
-
-    pub fn glass_interior_alpha(&self) -> f32 {
-        if self.use_live_gpu_blur() {
-            // Keep center translucent so KWin's real-time 60 FPS GPU-blurred live windows shine through!
-            self.config.live_passthrough_alpha.clamp(0.14, 0.92)
-        } else {
-            1.0
-        }
     }
 
     pub fn reload_kde_icons(&mut self) -> String {
@@ -559,13 +470,13 @@ pub fn notify_secondary_change(state: &SharedState) {
 }
 
 /// Keeps the taskbar elevated to `Layer::Overlay` (above fullscreen games/videos!)
-/// whenever the App Launcher or the System Quick Panel is open, and returns it to
-/// `Layer::Top` when both are closed.
+/// whenever the App Launcher, Quick Panel, or Clipboard History is open, and returns it to
+/// `Layer::Top` when all are closed.
 pub fn sync_dock_overlay(state: &SharedState) {
     let (elevate, callbacks) = {
         let st = state.borrow();
         (
-            st.launcher_visible || st.quick_panel_visible,
+            st.launcher_visible || st.quick_panel_visible || st.clipboard_visible,
             st.on_dock_overlay_change.clone(),
         )
     };

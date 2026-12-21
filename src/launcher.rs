@@ -1,12 +1,10 @@
 use crate::apps::{AppCategory, DesktopApp};
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::launch_anim::LaunchAnimator;
-use crate::liquid_glass::{
-    render_liquid_panel_scaled, DesktopWidgetKind, GlassMaterial, LauncherSort, Surface,
-};
+use crate::liquid_glass::{DesktopWidgetKind, LauncherSort};
 use crate::state::{
-    image_buf_to_texture, notify_pins_change, notify_widgets_change, sync_dock_overlay, trim_heap,
-    SharedState,
+    notify_pins_change, notify_widgets_change, sync_dock_overlay, trim_heap, SharedState,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -20,11 +18,6 @@ use std::time::{Duration, Instant};
 
 const LAUNCHER_W: i32 = 700;
 const LAUNCHER_H: i32 = 500;
-
-struct CachedLauncherTex {
-    key: (u64, i32, i32, i32, i32),
-    tex: gdk::MemoryTexture,
-}
 
 /// Draggable, virtualized 60 FPS App Launcher using `gtk4::GridView`:
 /// even with 400+ installed `.desktop` apps, GTK4 only instantiates ~25 visible tiles
@@ -85,62 +78,20 @@ pub fn build_launcher(
     let card_pos = Rc::new(Cell::new(initial_pos));
     let just_opened = Rc::new(Cell::new(false));
 
-    let overlay = gtk4::Overlay::new();
+    // GPU-direct Liquid Glass card (live 60 FPS KWin GPU blur + optical bevel rim, ZERO frozen screenshots!)
+    let glass = {
+        let pos_fb = card_pos.clone();
+        GlassPanel::new(
+            state.clone(),
+            GlassPanelOptions::launcher(),
+            Some(Rc::new(move |_w, _h| {
+                let (cx, cy) = pos_fb.get();
+                (cx as f32, cy as f32)
+            })),
+        )
+    };
+    let overlay = glass.overlay.clone();
     overlay.set_size_request(LAUNCHER_W, LAUNCHER_H);
-
-    // Cached Liquid Glass panel texture (0.5x scale = ~1.5 ms render, silky smooth!)
-    let tex_cache: Rc<RefCell<Option<CachedLauncherTex>>> = Rc::new(RefCell::new(None));
-    let glass_bg = gtk4::DrawingArea::new();
-    glass_bg.set_content_width(LAUNCHER_W);
-    glass_bg.set_content_height(LAUNCHER_H);
-    glass_bg.set_hexpand(true);
-    glass_bg.set_vexpand(true);
-
-    {
-        let state_draw = state.clone();
-        let pos_draw = card_pos.clone();
-        let cache_draw = tex_cache.clone();
-        glass_bg.set_draw_func(move |_area, cr, width, height| {
-            if width < 4 || height < 4 {
-                return;
-            }
-            let (cx, cy) = pos_draw.get();
-            let vis_ver = state_draw.borrow().visual_version;
-            let key = (vis_ver, cx.round() as i32, cy.round() as i32, width, height);
-
-            let tex = {
-                let mut cache = cache_draw.borrow_mut();
-                if let Some(entry) = cache.as_ref() {
-                    if entry.key == key {
-                        entry.tex.clone()
-                    } else {
-                        let new_tex = render_launcher_tex(&state_draw, cx, cy, width, height);
-                        *cache = Some(CachedLauncherTex {
-                            key,
-                            tex: new_tex.clone(),
-                        });
-                        new_tex
-                    }
-                } else {
-                    let new_tex = render_launcher_tex(&state_draw, cx, cy, width, height);
-                    *cache = Some(CachedLauncherTex {
-                        key,
-                        tex: new_tex.clone(),
-                    });
-                    new_tex
-                }
-            };
-
-            let snapshot = gtk4::Snapshot::new();
-            snapshot.append_texture(
-                &tex,
-                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-            );
-            if let Some(node) = snapshot.to_node() {
-                node.draw(cr);
-            }
-        });
-    }
 
     // 1. Bulletproof click-outside close on `backdrop_catcher` (sits strictly behind the card!)
     {
@@ -230,7 +181,7 @@ pub fn build_launcher(
         let start_u = drag_start_pos.clone();
         let fixed_u = fixed.clone();
         let ov_u = overlay.clone();
-        let glass_u = glass_bg.clone();
+        let glass_u = glass.clone();
         let last_u = last_glass_draw.clone();
         let st_u = state.clone();
         drag.connect_drag_update(move |_, ox, oy| {
@@ -238,28 +189,34 @@ pub fn build_launcher(
                 return;
             }
             let (sx, sy) = start_u.get();
-            let (sw, usable_h) = {
+            let (sw, usable_h, live_gpu) = {
                 let st = st_u.borrow();
                 (
                     st.screen_w as f64,
-                    (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(LAUNCHER_H as f64 + 16.0),
+                    (st.screen_h as f64 - st.dock_reserved_bottom as f64)
+                        .max(LAUNCHER_H as f64 + 16.0),
+                    st.use_live_gpu_blur(),
                 )
             };
             let nx = (sx + ox).clamp(8.0, (sw - LAUNCHER_W as f64 - 8.0).max(8.0));
             let ny = (sy + oy).clamp(8.0, (usable_h - LAUNCHER_H as f64 - 8.0).max(8.0));
             pos_u.set((nx, ny));
             fixed_u.move_(&ov_u, nx, ny);
-            // Live Liquid Glass bending while dragging, throttled to ~30ms so drag stays silky 60 FPS!
-            let now = Instant::now();
-            if now.duration_since(last_u.get()) >= Duration::from_millis(28) {
-                last_u.set(now);
-                glass_u.queue_draw();
+            // In live KWin GPU blur mode, dragging needs ZERO CPU pixel recomputation -> locked 60 FPS!
+            // Only refresh static wallpaper refraction fallback when live blur is disabled.
+            if !live_gpu {
+                let now = Instant::now();
+                if now.duration_since(last_u.get()) >= Duration::from_millis(32) {
+                    last_u.set(now);
+                    glass_u.clear_cache();
+                    glass_u.queue_draw();
+                }
             }
         });
 
         let pos_e = card_pos.clone();
         let active_e = dragging_active.clone();
-        let glass_e = glass_bg.clone();
+        let glass_e = glass.clone();
         let st_e = state.clone();
         drag.connect_drag_end(move |_, _, _| {
             if !active_e.get() {
@@ -267,13 +224,17 @@ pub fn build_launcher(
             }
             active_e.set(false);
             let (nx, ny) = pos_e.get();
-            {
+            let live_gpu = {
                 let mut st = st_e.borrow_mut();
                 st.config.launcher_x = Some(nx);
                 st.config.launcher_y = Some(ny);
                 st.config.save();
+                st.use_live_gpu_blur()
+            };
+            if !live_gpu {
+                glass_e.clear_cache();
+                glass_e.queue_draw();
             }
-            glass_e.queue_draw();
         });
 
         fixed.add_controller(drag);
@@ -308,9 +269,9 @@ pub fn build_launcher(
         let pos_c = card_pos.clone();
         let fixed_c = fixed.clone();
         let ov_c = overlay.clone();
-        let glass_c = glass_bg.clone();
+        let glass_c = glass.clone();
         center_btn.connect_clicked(move |_| {
-            let (nx, ny) = {
+            let (nx, ny, live_gpu) = {
                 let mut st = st_c.borrow_mut();
                 let sw = st.screen_w as f64;
                 let sh = st.screen_h as f64;
@@ -319,11 +280,14 @@ pub fn build_launcher(
                 st.config.launcher_x = None;
                 st.config.launcher_y = None;
                 st.config.save();
-                (nx, ny)
+                (nx, ny, st.use_live_gpu_blur())
             };
             pos_c.set((nx, ny));
             fixed_c.move_(&ov_c, nx, ny);
-            glass_c.queue_draw();
+            if !live_gpu {
+                glass_c.clear_cache();
+                glass_c.queue_draw();
+            }
         });
     }
     drag_bar.append(&center_btn);
@@ -838,7 +802,7 @@ pub fn build_launcher(
     // On show: resize click-catcher, position safely, populate virtual store, focus search
     {
         let search_f = search.clone();
-        let glass_f = glass_bg.clone();
+        let glass_f = glass.clone();
         let catcher_f = backdrop_catcher.clone();
         let st_s = state.clone();
         let fixed_s = fixed.clone();
@@ -875,59 +839,43 @@ pub fn build_launcher(
             search_f.set_text("");
             rm_s();
             search_f.grab_focus();
-            glass_f.queue_draw();
+            glass_f.sync_style();
         });
     }
 
-    // On hide: empty store, live captured screen & texture cache so hidden launcher uses ~0 MB RAM
+    // On hide: empty store & optical rim cache so hidden launcher uses ~0 MB RAM
     {
-        let cache_h = tex_cache.clone();
+        let glass_h = glass.clone();
         let store_h = store.clone();
         let apps_h = filtered_apps.clone();
         let st_h = state.clone();
         win.connect_hide(move |_| {
             store_h.remove_all();
             apps_h.borrow_mut().clear();
-            *cache_h.borrow_mut() = None;
-            {
-                let mut st = st_h.borrow_mut();
-                st.launcher_visible = false;
-                st.clear_live_screen();
-            }
+            glass_h.clear_cache();
+            st_h.borrow_mut().launcher_visible = false;
             sync_dock_overlay(&st_h);
             trim_heap();
         });
     }
 
-    overlay.set_child(Some(&glass_bg));
     overlay.add_overlay(&vbox);
     fixed.put(&overlay, initial_pos.0, initial_pos.1);
     win.set_child(Some(&fixed));
 
     // React to theme, glass, pins, layout, and monitor changes
     {
-        let glass_c = glass_bg.clone();
+        let glass_c = glass.clone();
         let win_c = win.clone();
-        let ov_c = overlay.clone();
         let st_c = state.clone();
         let on_vis = Rc::new(move || {
-            let (dark, blur_on) = {
-                let s = st_c.borrow();
-                (s.config.dark, s.use_live_gpu_blur())
-            };
+            let dark = st_c.borrow().config.dark;
             if dark {
                 win_c.remove_css_class("light-glass-text");
             } else {
                 win_c.add_css_class("light-glass-text");
             }
-            if blur_on {
-                ov_c.add_css_class("live-blur-launcher");
-            } else {
-                ov_c.remove_css_class("live-blur-launcher");
-            }
-            if win_c.is_visible() {
-                glass_c.queue_draw();
-            }
+            glass_c.sync_style();
         });
         on_vis();
         let mut st = state.borrow_mut();
@@ -964,7 +912,8 @@ fn apply_icon_fast(img: &gtk4::Image, icon_name: &str) {
 fn compute_safe_pos(state: &SharedState) -> (f64, f64) {
     let st = state.borrow();
     let sw = st.screen_w as f64;
-    let usable_h = (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(LAUNCHER_H as f64 + 16.0);
+    let usable_h =
+        (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(LAUNCHER_H as f64 + 16.0);
     let max_x = (sw - LAUNCHER_W as f64 - 12.0).max(12.0);
     let max_y = (usable_h - LAUNCHER_H as f64 - 12.0).max(12.0);
     let def_x = ((sw - LAUNCHER_W as f64) * 0.5).clamp(12.0, max_x);
@@ -972,38 +921,4 @@ fn compute_safe_pos(state: &SharedState) -> (f64, f64) {
     let cx = st.config.launcher_x.unwrap_or(def_x).clamp(12.0, max_x);
     let cy = st.config.launcher_y.unwrap_or(def_y).clamp(12.0, max_y);
     (cx, cy)
-}
-
-fn render_launcher_tex(
-    state: &SharedState,
-    cx: f64,
-    cy: f64,
-    width: i32,
-    height: i32,
-) -> gdk::MemoryTexture {
-    let mut st = state.borrow_mut();
-    let lg_type = st.config.type_for(Surface::Launcher).cloned();
-    let veil = st.config.veil_rgba(GlassMaterial::Thin);
-    // Use KWin ScreenShot2 live window capture when available -> REAL refractive Liquid Glass
-    // bending, magnifying, and splitting the actual windows behind the card!
-    let (backdrop, int_a) = if let Some(live_pyr) = st.live_screen_backdrop.clone() {
-        (live_pyr, 1.0)
-    } else {
-        (st.backdrop.clone(), st.glass_interior_alpha())
-    };
-    let rendered = render_liquid_panel_scaled(
-        &backdrop,
-        cx as f32,
-        cy as f32,
-        width as u32,
-        height as u32,
-        26.0,
-        lg_type.as_ref(),
-        veil,
-        int_a,
-        0.5,
-        &mut st.disp_cache,
-    );
-    drop(st);
-    image_buf_to_texture(rendered)
 }

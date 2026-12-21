@@ -1,4 +1,5 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::glass_panel::GlassSurface;
 use crate::launch_anim::LaunchAnimator;
 use crate::liquid_glass::{
     render_liquid_panel, render_liquid_panel_scaled, DesktopWidgetConfig, DesktopWidgetKind,
@@ -24,7 +25,7 @@ struct DesktopWidgetItem {
     h: f64,
     is_note: bool,
     overlay: gtk4::Overlay,
-    glass: gtk4::DrawingArea,
+    glass: GlassSurface,
     pos: Rc<RefCell<(f64, f64)>>,
     dragging_flag: Rc<Cell<bool>>,
 }
@@ -34,7 +35,7 @@ struct BubbleDragState {
     w: f64,
     h: f64,
     overlay: gtk4::Overlay,
-    glass: gtk4::DrawingArea,
+    glass: GlassSurface,
     pos: Rc<RefCell<(f64, f64)>>,
     dragging_flag: Rc<Cell<bool>>,
     start_x: f64,
@@ -760,16 +761,16 @@ fn build_single_desktop_widget(
     let pos = Rc::new(RefCell::new((cfg.x, cfg.y)));
     let dragging_flag = Rc::new(Cell::new(false));
 
-    // Liquid Glass bubble background sampling exact (x, y) on the desktop wallpaper!
-    // Uses ultra-smooth organic corner radius (pill/bubble feel) and 0.5x fast scale during drag
-    // -> 60 FPS locked while bending the background, 1.0x crisp on settle!
-    let glass = gtk4::DrawingArea::new();
-    glass.set_content_width(cfg.w);
-    glass.set_content_height(cfg.h);
-    glass.set_hexpand(true);
-    glass.set_vexpand(true);
+    // GPU-direct Liquid Glass bubble background sampling exact (x, y) on the desktop wallpaper!
+    // Uses `GlassSurface` (`WidgetImpl::snapshot` -> direct GPU texture quad, ZERO Cairo!)
+    // and 0.35x fast scale during drag -> 60 FPS locked while bending the background, 1.0x crisp on settle!
+    let glass = GlassSurface::new();
+    glass.set_size_request(cfg.w, cfg.h);
 
     {
+        let st_v = state.clone();
+        let pos_v = pos.clone();
+        let drag_v = dragging_flag.clone();
         let st_d = state.clone();
         let pos_d = pos.clone();
         let drag_d = dragging_flag.clone();
@@ -778,46 +779,26 @@ fn build_single_desktop_widget(
         } else {
             (cfg.w.min(cfg.h) as f32 * 0.32).clamp(32.0, 46.0)
         };
-        let wtex_cache: Rc<RefCell<Option<((u64, i32, i32, bool), gtk4::gdk::MemoryTexture)>>> =
-            Rc::new(RefCell::new(None));
-        glass.set_draw_func(move |_area, cr, width, height| {
-            if width < 4 || height < 4 {
-                return;
-            }
-            let (px, py) = *pos_d.borrow();
-            let is_drag = drag_d.get();
-            let ver = st_d.borrow().visual_version;
-            let key = (ver, px.round() as i32, py.round() as i32, is_drag);
-            let tex = {
-                let mut cache = wtex_cache.borrow_mut();
-                if let Some((k, t)) = cache.as_ref() {
-                    if *k == key {
-                        t.clone()
-                    } else {
-                        let t = render_widget_glass(
-                            &st_d, px, py, width, height, radius, is_drag,
-                        );
-                        *cache = Some((key, t.clone()));
-                        t
-                    }
-                } else {
-                    let t = render_widget_glass(
-                        &st_d, px, py, width, height, radius, is_drag,
-                    );
-                    *cache = Some((key, t.clone()));
-                    t
-                }
-            };
-
-            let snap = gtk4::Snapshot::new();
-            snap.append_texture(
-                &tex,
-                &gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32),
-            );
-            if let Some(node) = snap.to_node() {
-                node.draw(cr);
-            }
-        });
+        let key_of = |ver: u64, px: f64, py: f64, is_drag: bool| -> u64 {
+            let mut h = ver.wrapping_mul(0x9e3779b97f4a7c15);
+            h ^= (px.round() as i32 as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+            h = h.rotate_left(17) ^ (py.round() as i32 as u64).wrapping_mul(0x94d049bb133111eb);
+            h ^ if is_drag { 1 } else { 0 }
+        };
+        glass.set_renderer(
+            move || {
+                let (px, py) = *pos_v.borrow();
+                key_of(st_v.borrow().visual_version, px, py, drag_v.get())
+            },
+            move |width, height| {
+                let (px, py) = *pos_d.borrow();
+                let is_drag = drag_d.get();
+                let ver = st_d.borrow().visual_version;
+                let k = key_of(ver, px, py, is_drag);
+                let tex = render_widget_glass(&st_d, px, py, width, height, radius, is_drag);
+                (k, Some(tex))
+            },
+        );
     }
 
     // Content container with generous concentric padding inside the rounded bubble edges

@@ -1,0 +1,405 @@
+use crate::liquid_glass::{
+    render_liquid_panel_alpha, render_optical_glass_overlay, GlassMaterial, Surface,
+};
+use crate::state::{image_buf_to_texture, SharedState};
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::graphene;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GLASS_ID: AtomicU64 = AtomicU64::new(1);
+
+// ============================================================================
+// Native GPU-Direct GTK4 Custom Widget (`GlassSurface`)
+// Replaces `gtk4::DrawingArea` + `Snapshot::to_node().draw(cr)` everywhere!
+// Zero CPU Cairo surfaces, zero texture readbacks, exact automatic (w, h)!
+// ============================================================================
+
+mod imp {
+    use super::*;
+
+    type RenderFn = Box<dyn Fn(i32, i32) -> (u64, Option<gdk::MemoryTexture>)>;
+
+    #[derive(Default)]
+    pub struct GlassSurface {
+        pub renderer: RefCell<Option<RenderFn>>,
+        pub version_fn: RefCell<Option<Box<dyn Fn() -> u64>>>,
+        pub cache: RefCell<Option<((u64, i32, i32), gdk::MemoryTexture)>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GlassSurface {
+        const NAME: &'static str = "MiauGlassSurface";
+        type Type = super::GlassSurface;
+        type ParentType = gtk4::Widget;
+    }
+
+    impl ObjectImpl for GlassSurface {}
+
+    impl WidgetImpl for GlassSurface {
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            let obj = self.obj();
+            let w = obj.width();
+            let h = obj.height();
+            if w < 4 || h < 4 {
+                return;
+            }
+
+            let cur_ver = self
+                .version_fn
+                .borrow()
+                .as_ref()
+                .map(|f| f())
+                .unwrap_or(0);
+            let key = (cur_ver, w, h);
+
+            let tex_opt = {
+                let cache = self.cache.borrow();
+                cache
+                    .as_ref()
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, t)| t.clone())
+            };
+
+            let tex = if let Some(t) = tex_opt {
+                Some(t)
+            } else {
+                let rendered = self
+                    .renderer
+                    .borrow()
+                    .as_ref()
+                    .and_then(|f| {
+                        let (actual_ver, tex) = f(w, h);
+                        tex.map(|t| (actual_ver, t))
+                    });
+                if let Some((actual_ver, t)) = rendered {
+                    *self.cache.borrow_mut() = Some(((actual_ver, w, h), t.clone()));
+                    Some(t)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(t) = tex {
+                snapshot.append_texture(
+                    &t,
+                    &graphene::Rect::new(0.0, 0.0, w as f32, h as f32),
+                );
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GlassSurface(ObjectSubclass<imp::GlassSurface>)
+        @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl GlassSurface {
+    pub fn new() -> Self {
+        let obj: Self = glib::Object::new();
+        obj.set_hexpand(true);
+        obj.set_vexpand(true);
+        obj.set_can_target(false);
+        obj
+    }
+
+    /// Installs the version key function and GPU texture renderer.
+    /// `render_fn(w, h)` returns `(version_key, Some(texture))`.
+    pub fn set_renderer(
+        &self,
+        version_fn: impl Fn() -> u64 + 'static,
+        render_fn: impl Fn(i32, i32) -> (u64, Option<gdk::MemoryTexture>) + 'static,
+    ) {
+        let imp = self.imp();
+        *imp.version_fn.borrow_mut() = Some(Box::new(version_fn));
+        *imp.renderer.borrow_mut() = Some(Box::new(render_fn));
+        *imp.cache.borrow_mut() = None;
+        self.queue_draw();
+    }
+
+    /// Drops the cached `gdk::MemoryTexture` immediately (call on popup `hide` -> 0 idle RAM!).
+    pub fn clear_cache(&self) {
+        *self.imp().cache.borrow_mut() = None;
+    }
+}
+
+// ============================================================================
+// Unified `GlassPanel` (KWin 6 Live 60 FPS GPU Blur + Optical Bevel Rim)
+// ============================================================================
+
+/// Options configuring a `GlassPanel` surface.
+#[derive(Clone, Copy)]
+pub struct GlassPanelOptions {
+    pub surface: Surface,
+    pub material: GlassMaterial,
+    /// Corner radius in logical pixels (`-1.0` = full pill capsule, `0.0` = sharp flat corners).
+    pub radius: f32,
+    /// Minimum interior opacity when KWin live GPU blur is active (higher for dense text panels).
+    pub min_live_alpha: f32,
+    /// Maximum interior opacity when KWin live GPU blur is active.
+    pub max_live_alpha: f32,
+    /// Extra veil alpha floor (e.g. `0.55` for QuickPanel/Notifications readability).
+    pub veil_alpha_floor: f32,
+}
+
+impl GlassPanelOptions {
+    pub fn dock(radius: f32) -> Self {
+        Self {
+            surface: Surface::Taskbar,
+            material: GlassMaterial::Thin,
+            radius,
+            min_live_alpha: 0.22,
+            max_live_alpha: 0.72,
+            veil_alpha_floor: 0.0,
+        }
+    }
+
+    pub fn launcher() -> Self {
+        Self {
+            surface: Surface::Launcher,
+            material: GlassMaterial::Thin,
+            radius: 26.0,
+            min_live_alpha: 0.34,
+            max_live_alpha: 0.76,
+            veil_alpha_floor: 0.28,
+        }
+    }
+
+    pub fn popup(radius: f32) -> Self {
+        Self {
+            surface: Surface::Menus,
+            material: GlassMaterial::Regular,
+            radius,
+            min_live_alpha: 0.44,
+            max_live_alpha: 0.78,
+            veil_alpha_floor: 0.46,
+        }
+    }
+
+    pub fn context_menu() -> Self {
+        Self {
+            surface: Surface::Menus,
+            material: GlassMaterial::Thin,
+            radius: 18.0,
+            min_live_alpha: 0.36,
+            max_live_alpha: 0.76,
+            veil_alpha_floor: 0.34,
+        }
+    }
+}
+
+/// Reusable GPU-direct Liquid Glass container:
+/// - Live 60 FPS KWin GPU compositor blur via GTK 4.24 CSS `backdrop-filter: blur(Npx)` (`ext_background_effect_v1`)
+/// - Pure GPU-cached Snell-law optical bevel/rim/chromatic/specular texture via `GlassSurface`
+/// - Seamless static wallpaper refraction fallback when user disables live GPU blur in Settings
+#[derive(Clone)]
+pub struct GlassPanel {
+    pub overlay: gtk4::Overlay,
+    pub surface_widget: GlassSurface,
+    css_provider: gtk4::CssProvider,
+    css_class: String,
+    state: SharedState,
+    opts: Rc<Cell<GlassPanelOptions>>,
+}
+
+impl GlassPanel {
+    /// Creates a new `GlassPanel`. Optional `fallback_pos_fn` supplies `(panel_x, panel_y)` ONLY
+    /// when the user disables live KWin GPU blur and wants static wallpaper refraction instead.
+    pub fn new(
+        state: SharedState,
+        options: GlassPanelOptions,
+        fallback_pos_fn: Option<Rc<dyn Fn(i32, i32) -> (f32, f32)>>,
+    ) -> Self {
+        let id = NEXT_GLASS_ID.fetch_add(1, Ordering::Relaxed);
+        let css_class = format!("miau-glass-panel-{id}");
+
+        let css_provider = gtk4::CssProvider::new();
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css_provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+            );
+        }
+
+        let overlay = gtk4::Overlay::new();
+        overlay.add_css_class(&css_class);
+
+        let opts = Rc::new(Cell::new(options));
+        let surface_widget = GlassSurface::new();
+
+        // Wire GPU renderer directly into `GlassSurface`
+        {
+            let st_v = state.clone();
+            let opts_v = opts.clone();
+            let st_r = state.clone();
+            let opts_r = opts.clone();
+            let pos_r = fallback_pos_fn;
+
+            surface_widget.set_renderer(
+                move || {
+                    let s = st_v.borrow();
+                    let o = opts_v.get();
+                    let r_bits = (o.radius * 10.0).round() as i32 as u64;
+                    s.visual_version
+                        .wrapping_mul(31)
+                        .wrapping_add(r_bits)
+                        .wrapping_add(if s.config.live_backdrop_enabled { 1 } else { 0 } << 48)
+                },
+                move |w, h| {
+                    let o = opts_r.get();
+                    let mut st = st_r.borrow_mut();
+                    let ver = st
+                        .visual_version
+                        .wrapping_mul(31)
+                        .wrapping_add((o.radius * 10.0).round() as i32 as u64)
+                        .wrapping_add(if st.config.live_backdrop_enabled { 1 } else { 0 } << 48);
+
+                    let lg_type = st.config.type_for(o.surface).cloned();
+                    let mut veil = st.config.veil_rgba(o.material);
+                    if o.veil_alpha_floor > 0.0 {
+                        veil[3] = veil[3].max(o.veil_alpha_floor);
+                    }
+
+                    let img = if st.use_live_gpu_blur() {
+                        let raw_a = st.config.live_passthrough_alpha;
+                        let int_a = raw_a.clamp(o.min_live_alpha, o.max_live_alpha);
+                        let dark = st.config.dark;
+                        render_optical_glass_overlay(
+                            w as u32,
+                            h as u32,
+                            o.radius,
+                            lg_type.as_ref(),
+                            veil,
+                            dark,
+                            int_a,
+                            &mut st.disp_cache,
+                        )
+                    } else {
+                        let (px, py) = pos_r
+                            .as_ref()
+                            .map(|f| f(w, h))
+                            .unwrap_or_else(|| {
+                                (
+                                    ((st.screen_w as f32) - w as f32) * 0.5,
+                                    ((st.screen_h as f32) - h as f32) * 0.5,
+                                )
+                            });
+                        let backdrop = st.backdrop.clone();
+                        render_liquid_panel_alpha(
+                            &backdrop,
+                            px,
+                            py,
+                            w as u32,
+                            h as u32,
+                            o.radius,
+                            lg_type.as_ref(),
+                            veil,
+                            1.0,
+                            &mut st.disp_cache,
+                        )
+                    };
+                    drop(st);
+                    (ver, Some(image_buf_to_texture(img)))
+                },
+            );
+        }
+
+        overlay.set_child(Some(&surface_widget));
+
+        let panel = Self {
+            overlay,
+            surface_widget,
+            css_provider,
+            css_class,
+            state,
+            opts,
+        };
+        panel.sync_style();
+        panel
+    }
+
+    /// Sets the foreground content child inside the `GlassPanel` and measures it automatically.
+    pub fn set_content(&self, widget: &impl IsA<gtk4::Widget>) {
+        self.overlay.add_overlay(widget);
+        self.overlay.set_measure_overlay(widget, true);
+    }
+
+    /// Updates corner radius dynamically (e.g. pill vs full-width flat taskbar) and refreshes CSS + rim.
+    pub fn set_radius(&self, radius: f32) {
+        let mut o = self.opts.get();
+        if (o.radius - radius).abs() > 0.25 {
+            o.radius = radius;
+            self.opts.set(o);
+            self.sync_style();
+        }
+    }
+
+    /// Synchronizes live KWin GPU `backdrop-filter: blur(Npx)` CSS and triggers a GPU redraw.
+    pub fn sync_style(&self) {
+        let o = self.opts.get();
+        let (blur_on, blur_px) = {
+            let st = self.state.borrow();
+            if !st.use_live_gpu_blur() {
+                (false, 0u32)
+            } else {
+                let frost = st
+                    .config
+                    .type_for(o.surface)
+                    .map(|t| t.frost)
+                    .unwrap_or(0.45);
+                let intensity = st.config.intensity.clamp(0.4, 1.5);
+                // Smooth KWin Kawase GPU blur strength driven by frost + intensity (always crisp 14..32px)
+                let px = ((14.0 + frost * 18.0) * (0.75 + 0.25 * intensity))
+                    .round()
+                    .clamp(12.0, 34.0) as u32;
+                (true, px)
+            }
+        };
+
+        let radius_css = if o.radius < 0.0 {
+            "9999px".to_string()
+        } else if o.radius <= 0.1 {
+            "0px".to_string()
+        } else {
+            format!("{}px", o.radius.round() as i32)
+        };
+
+        let css = if blur_on {
+            format!(
+                ".{} {{\n\
+                 background-color: rgba(0, 0, 0, 0.01);\n\
+                 backdrop-filter: blur({}px);\n\
+                 border-radius: {};\n\
+                 }}\n",
+                self.css_class, blur_px, radius_css
+            )
+        } else {
+            format!(
+                ".{} {{\n\
+                 background: transparent;\n\
+                 backdrop-filter: none;\n\
+                 border-radius: {};\n\
+                 }}\n",
+                self.css_class, radius_css
+            )
+        };
+        self.css_provider.load_from_string(&css);
+        self.surface_widget.queue_draw();
+    }
+
+    pub fn queue_draw(&self) {
+        self.surface_widget.queue_draw();
+    }
+
+    /// Releases cached GPU rim texture immediately when the window hides -> 0 idle RAM!
+    pub fn clear_cache(&self) {
+        self.surface_widget.clear_cache();
+    }
+}

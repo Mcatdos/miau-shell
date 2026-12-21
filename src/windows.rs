@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,12 +33,15 @@ pub struct OpenWindow {
 #[derive(Debug)]
 pub enum WindowCmd {
     ToggleOrActivate(String),
+    Activate(String),
     Close(String),
+    ToggleShowDesktopFallback,
 }
 
 pub struct WindowTracker {
     pub windows: Arc<Mutex<Vec<OpenWindow>>>,
     pub version: Arc<AtomicU64>,
+    pub showing_desktop: Arc<AtomicBool>,
     cmd_tx: Sender<WindowCmd>,
 }
 
@@ -46,12 +49,21 @@ impl WindowTracker {
     pub fn start() -> Self {
         let windows = Arc::new(Mutex::new(Vec::new()));
         let version = Arc::new(AtomicU64::new(0));
+        let showing_desktop = Arc::new(AtomicBool::new(
+            query_kwin_showing_desktop().unwrap_or(false),
+        ));
         let (cmd_tx, cmd_rx) = mpsc::channel();
+
+        // Live-sync `showing_desktop` via KWin D-Bus signal (tracks button clicks, Meta+D, and window focus!)
+        subscribe_kwin_showing_desktop(showing_desktop.clone(), version.clone());
 
         let w_clone = windows.clone();
         let v_clone = version.clone();
+        let sd_clone = showing_desktop.clone();
         thread::spawn(move || {
-            if run_kwin_wayland_tracker(w_clone.clone(), v_clone.clone(), &cmd_rx).is_err() {
+            if run_kwin_wayland_tracker(w_clone.clone(), v_clone.clone(), sd_clone.clone(), &cmd_rx)
+                .is_err()
+            {
                 // Fallback to Hyprland IPC if running under Hyprland
                 run_hyprland_tracker(w_clone, v_clone, &cmd_rx);
             }
@@ -60,8 +72,13 @@ impl WindowTracker {
         Self {
             windows,
             version,
+            showing_desktop,
             cmd_tx,
         }
+    }
+
+    pub fn is_showing_desktop(&self) -> bool {
+        self.showing_desktop.load(Ordering::Acquire)
     }
 
     /// Lock-free, zero-allocation version check so idle ticks never lock or clone `Vec<OpenWindow>`.
@@ -83,9 +100,104 @@ impl WindowTracker {
         let _ = self.cmd_tx.send(WindowCmd::ToggleOrActivate(id.to_string()));
     }
 
+    /// Always focuses and unminimizes the chosen window (used when clicking a window preview card).
+    pub fn activate(&self, id: &str) {
+        let _ = self.cmd_tx.send(WindowCmd::Activate(id.to_string()));
+    }
+
     pub fn close(&self, id: &str) {
         let _ = self.cmd_tx.send(WindowCmd::Close(id.to_string()));
     }
+
+    /// Toggles "Show Desktop" (minimizes all open windows to reveal the desktop; clicking again
+    /// restores the exact previously open windows). Uses KWin 6 D-Bus `org.kde.KWin /KWin showDesktop`
+    /// with seamless fallback to Wayland window-state minimize/restore.
+    pub fn toggle_show_desktop(&self) {
+        let tx_fb = self.cmd_tx.clone();
+        let sd = self.showing_desktop.clone();
+        let ver = self.version.clone();
+        thread::spawn(move || {
+            if let Some(next_state) = kwin_toggle_show_desktop_dbus() {
+                sd.store(next_state, Ordering::Release);
+                ver.fetch_add(1, Ordering::Release);
+            } else {
+                let _ = tx_fb.send(WindowCmd::ToggleShowDesktopFallback);
+            }
+        });
+    }
+}
+
+/// Queries KWin 6's `org.kde.KWin.showingDesktop` property synchronously (fast ~0.5 ms local D-Bus).
+pub fn query_kwin_showing_desktop() -> Option<bool> {
+    use gtk4::gio;
+    use gtk4::prelude::*;
+    let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let reply = conn
+        .call_sync(
+            Some("org.kde.KWin"),
+            "/KWin",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&("org.kde.KWin", "showingDesktop").to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            400,
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+    let inner = reply.child_value(0).get::<gtk4::glib::Variant>()?;
+    inner.get::<bool>()
+}
+
+fn kwin_toggle_show_desktop_dbus() -> Option<bool> {
+    use gtk4::gio;
+    use gtk4::prelude::*;
+    let cur = query_kwin_showing_desktop()?;
+    let next = !cur;
+    let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    conn.call_sync(
+        Some("org.kde.KWin"),
+        "/KWin",
+        "org.kde.KWin",
+        "showDesktop",
+        Some(&(next,).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        600,
+        gio::Cancellable::NONE,
+    )
+    .ok()?;
+    Some(next)
+}
+
+/// Subscribes to KWin's `showingDesktopChanged` D-Bus signal so the taskbar Show Desktop button
+/// stays live-synced even with `Meta+D` or window activations!
+fn subscribe_kwin_showing_desktop(showing_desktop: Arc<AtomicBool>, version: Arc<AtomicU64>) {
+    use gtk4::gio;
+    let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return;
+    };
+    conn.signal_subscribe(
+        Some("org.kde.KWin"),
+        Some("org.kde.KWin"),
+        Some("showingDesktopChanged"),
+        Some("/KWin"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, params| {
+            let showing = if params.n_children() > 0 {
+                params
+                    .child_value(0)
+                    .get::<bool>()
+                    .or_else(query_kwin_showing_desktop)
+                    .unwrap_or(false)
+            } else {
+                query_kwin_showing_desktop().unwrap_or(false)
+            };
+            showing_desktop.store(showing, Ordering::Release);
+            version.fetch_add(1, Ordering::Release);
+        },
+    );
 }
 
 // ------------------------------------------------------------------ KWin Wayland backend
@@ -303,6 +415,7 @@ extern "C" {
 fn run_kwin_wayland_tracker(
     shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
     shared_version: Arc<AtomicU64>,
+    showing_desktop: Arc<AtomicBool>,
     cmd_rx: &Receiver<WindowCmd>,
 ) -> Result<(), ()> {
     let conn = Connection::connect_to_env().map_err(|_| ())?;
@@ -330,8 +443,9 @@ fn run_kwin_wayland_tracker(
     let _ = queue.roundtrip(&mut state);
     state.sync_shared();
 
+    let mut fallback_minimized: Vec<String> = Vec::new();
     loop {
-        // 1. Handle UI commands (activate / minimize / close)
+        // 1. Handle UI commands (activate / minimize / close / fallback show-desktop)
         let mut sent_req = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -347,10 +461,40 @@ fn run_kwin_wayland_tracker(
                         sent_req = true;
                     }
                 }
+                WindowCmd::Activate(id) => {
+                    if let Some(entry) = state.entries.get(&id) {
+                        entry
+                            .proxy
+                            .set_state(STATE_ACTIVE | STATE_MINIMIZED, STATE_ACTIVE);
+                        sent_req = true;
+                    }
+                }
                 WindowCmd::Close(id) => {
                     if let Some(entry) = state.entries.get(&id) {
                         entry.proxy.close();
                         sent_req = true;
+                    }
+                }
+                WindowCmd::ToggleShowDesktopFallback => {
+                    if !fallback_minimized.is_empty() {
+                        for wid in fallback_minimized.drain(..) {
+                            if let Some(entry) = state.entries.get(&wid) {
+                                entry.proxy.set_state(STATE_MINIMIZED, 0);
+                                sent_req = true;
+                            }
+                        }
+                        showing_desktop.store(false, Ordering::Release);
+                        state.dirty = true;
+                    } else {
+                        for (wid, entry) in &state.entries {
+                            if !entry.info.skip_taskbar && !entry.info.minimized {
+                                entry.proxy.set_state(STATE_MINIMIZED, STATE_MINIMIZED);
+                                fallback_minimized.push(wid.clone());
+                                sent_req = true;
+                            }
+                        }
+                        showing_desktop.store(!fallback_minimized.is_empty(), Ordering::Release);
+                        state.dirty = true;
                     }
                 }
             }
@@ -401,7 +545,7 @@ fn run_hyprland_tracker(
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                WindowCmd::ToggleOrActivate(addr) => {
+                WindowCmd::ToggleOrActivate(addr) | WindowCmd::Activate(addr) => {
                     let _ = Command::new("hyprctl")
                         .args(["dispatch", "focuswindow", &format!("address:{addr}")])
                         .output();
@@ -409,6 +553,11 @@ fn run_hyprland_tracker(
                 WindowCmd::Close(addr) => {
                     let _ = Command::new("hyprctl")
                         .args(["dispatch", "closewindow", &format!("address:{addr}")])
+                        .output();
+                }
+                WindowCmd::ToggleShowDesktopFallback => {
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "togglespecialworkspace", "desktop"])
                         .output();
                 }
             }
