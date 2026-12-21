@@ -1,10 +1,10 @@
 use crate::liquid_glass::{GlassEngine, ShellConfig, Surface};
 use std::ffi::CString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const MIAU_GLASS_SHM_NAME: &str = "/miau-liquid-glass-v1";
@@ -185,12 +185,18 @@ fn init_shm() -> Option<ShmWriter> {
             return None;
         }
         let shm = raw as *mut MiauGlassShm;
-        ptr::write_bytes(shm, 0, 1);
+        // The effect may be reading this mapping already (shell restart): clear it as a normal write
+        let s = (*shm).seq.load(Ordering::Relaxed);
+        (*shm).seq.store(s.wrapping_add(1) | 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        let seq_end = ptr::addr_of!((*shm).seq).add(1) as *mut u8;
+        let tail = size - (seq_end as usize - raw as usize);
+        ptr::write_bytes(seq_end, 0, tail);
         (*shm).magic = MIAU_GLASS_MAGIC;
         (*shm).version = MIAU_GLASS_VERSION;
         (*shm).owner_pid = std::process::id() as i32;
         (*shm).enabled = 1;
-        (*shm).seq.store(0, Ordering::Release);
+        (*shm).seq.store(s.wrapping_add(2) & !1, Ordering::Release);
 
         let mut slots = [MiauGlassRect::default(); MIAU_MAX_RECTS];
         // Pre-enable primary/secondary dock full-window slot by default
@@ -218,7 +224,9 @@ fn flush_rects(w: &mut ShmWriter) {
     unsafe {
         let shm = &mut *w.ptr;
         let s = shm.seq.load(Ordering::Relaxed);
-        shm.seq.store(s.wrapping_add(1) | 1, Ordering::Release);
+        shm.seq.store(s.wrapping_add(1) | 1, Ordering::Relaxed);
+        // The odd sequence must be visible before any of the data written below
+        fence(Ordering::Release);
         let mut out_idx = 0usize;
         for r in &w.slots {
             if r.win_id != WIN_NONE && r.alpha > 0.005 {
@@ -276,7 +284,9 @@ pub fn sync_config(cfg: &ShellConfig) {
     with_shm(|w| unsafe {
         let shm = &mut *w.ptr;
         let s = shm.seq.load(Ordering::Relaxed);
-        shm.seq.store(s.wrapping_add(1) | 1, Ordering::Release);
+        shm.seq.store(s.wrapping_add(1) | 1, Ordering::Relaxed);
+        // The odd sequence must be visible before any of the data written below
+        fence(Ordering::Release);
 
         shm.owner_pid = std::process::id() as i32;
         shm.enabled = if cfg.live_backdrop_enabled { 1 } else { 0 };
@@ -509,18 +519,16 @@ pub fn check_kwin_plugin_status() -> KwinPluginStatus {
     }
 }
 
-/// Locates `kwin-miau-glass/build-and-install.sh` relative to the project or current binary.
-pub fn find_updater_script() -> Option<String> {
-    let candidates = [
-        "/home/miau/Documentos/geminerto/miau-shell/kwin-miau-glass/build-and-install.sh",
-        "/usr/share/miau-shell/kwin-miau-glass/build-and-install.sh",
-    ];
-    for p in candidates {
-        if Path::new(p).exists() {
-            return Some(p.to_string());
-        }
-    }
-    None
+/// Locates `kwin-miau-glass/build-and-install.sh` next to the running binary's project
+/// (`dist-cloud/`, `target/release/`) or in the system-wide copy.
+pub fn find_updater_script() -> Option<PathBuf> {
+    const REL: &str = "kwin-miau-glass/build-and-install.sh";
+    let exe = std::env::current_exe().ok();
+    exe.iter()
+        .flat_map(|e| e.ancestors().skip(1).take(3))
+        .map(|dir| dir.join(REL))
+        .chain([Path::new("/usr/share/miau-shell").join(REL)])
+        .find(|p| p.is_file())
 }
 
 /// Spawns the KWin plugin builder/updater in the background (uses `pkexec` for install,
@@ -547,7 +555,10 @@ pub fn spawn_kwin_plugin_updater(on_done: impl Fn(bool) + 'static) {
                 gtk4::glib::ControlFlow::Break
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
-            Err(_) => gtk4::glib::ControlFlow::Break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                on_done(false);
+                gtk4::glib::ControlFlow::Break
+            }
         }
     });
 }

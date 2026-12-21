@@ -838,7 +838,15 @@ pub fn build_launcher(
     {
         let f_apps = filtered_apps.clone();
         let win_e = win.clone();
-        search.connect_activate(move |_| {
+        let q_ref = current_query.clone();
+        let rm = refresh_model.clone();
+        search.connect_activate(move |entry| {
+            // `search-changed` is delayed: Enter right after typing must use the current text
+            let text = entry.text().to_string();
+            if *q_ref.borrow() != text {
+                *q_ref.borrow_mut() = text;
+                rm();
+            }
             let first = f_apps.borrow().first().cloned();
             if let Some(a) = first {
                 win_e.set_visible(false);

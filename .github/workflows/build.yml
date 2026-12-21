@@ -31,12 +31,15 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-arch-cargo-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ runner.os }}-arch-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-arch-cargo-
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
+
+      - name: Run unit tests
+        run: cargo test --release --locked
 
       - name: Package binary
         run: |

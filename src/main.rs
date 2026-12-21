@@ -1426,7 +1426,12 @@ fn main() {
 
     let app = gtk4::Application::builder().application_id(APP_ID).build();
 
-    app.connect_activate(|app| {
+    let started = Cell::new(false);
+    app.connect_activate(move |app| {
+        // Running `miau-shell` again activates this same process: do not build everything twice
+        if started.replace(true) {
+            return;
+        }
         if let Some(display) = gdk::Display::default() {
             let provider = gtk4::CssProvider::new();
             provider.load_from_string(APP_CSS);

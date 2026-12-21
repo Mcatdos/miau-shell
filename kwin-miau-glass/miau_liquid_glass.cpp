@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace KWin;
@@ -55,6 +56,12 @@ bool MiauLiquidGlassEffect::ensureShmMapped()
     if (fd < 0) {
         return false;
     }
+    // Reading past the end of a short mapping raises SIGBUS, which would take the compositor down
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || st.st_uid != getuid() || st.st_size < off_t(sizeof(MiauGlassShm))) {
+        close(fd);
+        return false;
+    }
     void *ptr = mmap(nullptr, sizeof(MiauGlassShm), PROT_READ, MAP_SHARED, fd, 0);
     if (ptr == MAP_FAILED) {
         close(fd);
@@ -65,6 +72,7 @@ bool MiauLiquidGlassEffect::ensureShmMapped()
     return true;
 }
 
+// `out` keeps the previous frame's snapshot when the writer is busy, so glass never blinks off.
 bool MiauLiquidGlassEffect::readSnapshot(MiauGlassShm &out) const
 {
     if (!m_shm || m_shm == MAP_FAILED) {
@@ -75,13 +83,17 @@ bool MiauLiquidGlassEffect::readSnapshot(MiauGlassShm &out) const
         if (s1 & 1u) {
             continue;
         }
-        std::memcpy(&out, const_cast<const MiauGlassShm *>(m_shm), sizeof(MiauGlassShm));
-        uint32_t s2 = __atomic_load_n(&m_shm->seq, __ATOMIC_ACQUIRE);
-        if (s1 == s2 && out.magic == MIAU_GLASS_MAGIC && out.version == MIAU_GLASS_VERSION) {
-            return out.enabled != 0 && out.owner_pid > 0 && out.rect_count > 0;
+        MiauGlassShm tmp;
+        std::memcpy(&tmp, const_cast<const MiauGlassShm *>(m_shm), sizeof(MiauGlassShm));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&m_shm->seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            out = tmp;
+            break;
         }
     }
-    return false;
+    return out.magic == MIAU_GLASS_MAGIC && out.version == MIAU_GLASS_VERSION
+        && out.enabled != 0 && out.owner_pid > 0 && out.rect_count > 0;
 }
 
 uint32_t MiauLiquidGlassEffect::identifyWindow(EffectWindow *w, const MiauGlassShm &snap) const

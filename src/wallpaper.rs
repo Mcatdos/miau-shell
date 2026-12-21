@@ -391,9 +391,8 @@ pub fn detect_system_wallpaper() -> Option<(PathBuf, DynamicImage)> {
             let mut candidates = Vec::new();
             for line in text.lines() {
                 if let Some(rest) = line.strip_prefix("Image=") {
-                    let clean = rest.trim().strip_prefix("file://").unwrap_or(rest.trim());
-                    if !clean.is_empty() {
-                        candidates.push(PathBuf::from(clean));
+                    if !rest.trim().is_empty() {
+                        candidates.push(path_from_uri(rest.trim()));
                     }
                 }
             }
@@ -424,6 +423,16 @@ pub fn detect_system_wallpaper() -> Option<(PathBuf, DynamicImage)> {
         }
     }
     None
+}
+
+/// Accepts a plain path or a `file://` URI (decoding `%20`, `%C3%B1`...).
+pub fn path_from_uri(s: &str) -> PathBuf {
+    if s.starts_with("file://") {
+        if let Some(p) = gtk4::gio::prelude::FileExt::path(&gtk4::gio::File::for_uri(s)) {
+            return p;
+        }
+    }
+    PathBuf::from(s)
 }
 
 fn expand_tilde(s: &str) -> PathBuf {
@@ -606,4 +615,15 @@ fn inside_round_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -
     let ox = qx.max(0.0);
     let oy = qy.max(0.0);
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r <= 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uris_and_paths() {
+        assert_eq!(path_from_uri("file:///home/a/mi%20foto%C3%B1.png"), PathBuf::from("/home/a/mi fotoñ.png"));
+        assert_eq!(path_from_uri("/usr/share/100%25.png"), PathBuf::from("/usr/share/100%25.png"));
+    }
 }

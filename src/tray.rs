@@ -3,7 +3,7 @@ use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -33,6 +33,8 @@ pub struct TrayManager {
     conn: Option<gio::DBusConnection>,
     items: Rc<RefCell<Vec<TrayItem>>>,
     on_update: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
+    refreshing: Rc<Cell<bool>>,
+    refresh_again: Rc<Cell<bool>>,
 }
 
 impl TrayManager {
@@ -42,6 +44,8 @@ impl TrayManager {
             conn: conn.clone(),
             items: Rc::new(RefCell::new(Vec::new())),
             on_update: Rc::new(RefCell::new(Vec::new())),
+            refreshing: Rc::new(Cell::new(false)),
+            refresh_again: Rc::new(Cell::new(false)),
         };
 
         if let Some(ref c) = conn {
@@ -92,19 +96,39 @@ impl TrayManager {
         self.on_update.borrow_mut().push(Rc::new(f));
     }
 
+    /// Asks every tray app for its state on a worker thread: one that hangs must not freeze the bar.
     pub fn refresh(&self) {
-        let Some(ref conn) = self.conn else {
+        let Some(conn) = self.conn.clone() else {
             return;
         };
-
-        let raw_list = query_registered_items(conn);
-        let mut parsed = Vec::with_capacity(raw_list.len());
-        for raw in raw_list {
-            if let Some(item) = fetch_tray_item(conn, &raw) {
-                parsed.push(item);
-            }
+        if self.refreshing.replace(true) {
+            self.refresh_again.set(true);
+            return;
         }
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            loop {
+                me.refresh_again.set(false);
+                let c = conn.clone();
+                let parsed = gio::spawn_blocking(move || {
+                    query_registered_items(&c)
+                        .iter()
+                        .filter_map(|raw| fetch_tray_item(&c, raw))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+                if let Ok(parsed) = parsed {
+                    me.apply_items(parsed);
+                }
+                if !me.refresh_again.get() {
+                    break;
+                }
+            }
+            me.refreshing.set(false);
+        });
+    }
 
+    fn apply_items(&self, parsed: Vec<TrayItem>) {
         // Skip UI rebuild completely when tray items & icons did not change!
         let changed = {
             let cur = self.items.borrow();
@@ -135,7 +159,8 @@ impl TrayManager {
         let Some(ref conn) = self.conn else {
             return;
         };
-        let res = conn.call_sync(
+        let (me, it, menu) = (self.clone(), item.clone(), ctx_menu.clone());
+        conn.call(
             Some(&item.service),
             &item.path,
             SNI_IFACE,
@@ -143,13 +168,17 @@ impl TrayManager {
             Some(&(sx, sy).to_variant()),
             None,
             gio::DBusCallFlags::NONE,
-            400,
+            3000,
             gio::Cancellable::NONE,
+            move |res| {
+                // Some apps (like Qt tray-only apps) don't implement Activate -> fall back to menu!
+                // A slow answer is not a refusal: the app may still be opening its window
+                let refused = res.is_err_and(|e| !e.matches(gio::IOErrorEnum::TimedOut));
+                if refused && !it.menu_path.is_empty() {
+                    me.open_context_menu(&it, sx, sy, &menu);
+                }
+            },
         );
-        // Some apps (like Qt tray-only apps) don't implement Activate -> fall back to menu!
-        if res.is_err() && !item.menu_path.is_empty() {
-            self.open_context_menu(item, sx, sy, ctx_menu);
-        }
     }
 
     /// Right-click action: reads live `com.canonical.dbusmenu` and renders it inside our

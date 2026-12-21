@@ -3,13 +3,7 @@ use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd};
-
-extern "C" {
-    fn pipe(fds: *mut i32) -> i32;
-}
 
 /// Captures a live window thumbnail directly from KWin 6 via
 /// `org.kde.KWin.ScreenShot2.CaptureWindow(handle, options, pipe)` over a UNIX pipe
@@ -21,20 +15,17 @@ pub fn capture_window_thumbnail(uuid: &str, max_w: u32, max_h: u32) -> Option<Rg
     }
     let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
 
-    let mut fds = [-1i32; 2];
-    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let read_file = unsafe { File::from_raw_fd(fds[0]) };
-    let write_owned = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    // Both ends are close-on-exec: a child spawned meanwhile by another thread must not inherit the
+    // write end, or the reader below would never see EOF
+    let (read_end, write_end) = std::io::pipe().ok()?;
 
     let fd_list = gio::UnixFDList::new();
-    let fd_idx = fd_list.append(&write_owned).ok()?;
-    drop(write_owned);
+    let fd_idx = fd_list.append(&write_end).ok()?;
+    drop(write_end);
 
     // Drain pipe concurrently so >64 KiB raw frames never block KWin's write end.
     let reader_handle = std::thread::spawn(move || {
-        let mut r = read_file;
+        let mut r = read_end;
         let mut buf = Vec::with_capacity(256 * 1024);
         let _ = r.read_to_end(&mut buf);
         buf
@@ -98,7 +89,7 @@ pub fn capture_window_thumbnail(uuid: &str, max_w: u32, max_h: u32) -> Option<Rg
     // Qt6 QImage::Format:
     // 4 = RGB32, 5 = ARGB32, 6 = ARGB32_Premultiplied -> [B, G, R, A]
     // 16 = RGBX8888, 17 = RGBA8888, 18 = RGBA8888_Premultiplied -> [R, G, B, A]
-    let is_bgra = matches!(format, 4 | 5 | 6);
+    let is_bgra = matches!(format, 4..=6);
     let mut out = RgbBuf::new(dst_w, dst_h);
 
     // Fast 2x2 area-averaged downscale directly from raw RGBA/BGRA -> tiny RGB thumbnail!

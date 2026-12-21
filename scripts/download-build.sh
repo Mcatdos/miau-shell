@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Descarga y ejecuta el binario compilado desde el último run exitoso de GitHub Actions.
+# Descarga el binario compilado desde el último run exitoso de GitHub Actions.
 # Requiere tener instalado `gh` (sudo pacman -S github-cli && gh auth login).
 
 OUT_DIR="${1:-./dist-cloud}"
@@ -16,7 +16,7 @@ if [[ -z "${RUN_ID:-}" || "$RUN_ID" == "null" ]]; then
 fi
 
 echo "Descargando artefacto del run #$RUN_ID..."
-rm -rf "$OUT_DIR"/*
+rm -f "$OUT_DIR/miau-shell" "$OUT_DIR/miau-shell-linux-x86_64.tar.gz"
 gh run download "$RUN_ID" -n miau-shell-linux-x86_64 -D "$OUT_DIR"
 tar -xzf "$OUT_DIR/miau-shell-linux-x86_64.tar.gz" -C "$OUT_DIR"
 chmod +x "$OUT_DIR/miau-shell"

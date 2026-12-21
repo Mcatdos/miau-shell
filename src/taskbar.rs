@@ -1203,9 +1203,11 @@ pub fn build_taskbar(
                         dov_e.remove(&ghost);
                     }
                     if ds.active && ds.target_idx != ds.drag_idx {
-                        let moved = st_e
-                            .borrow_mut()
-                            .reorder_pinned_to_index(&ds.drag_id, ds.target_idx);
+                        // By id: pinned apps that are not installed have no button, so button
+                        // positions do not match positions in the saved list
+                        let to_id = pbtns.borrow().get(ds.target_idx).map(|(id, _, _)| id.clone());
+                        let moved = to_id
+                            .is_some_and(|to| st_e.borrow_mut().reorder_pinned(&ds.drag_id, &to));
                         if moved {
                             notify_pins_change(&st_e);
                         }
@@ -1432,7 +1434,7 @@ pub fn build_taskbar(
         let pbtns_c = pinned_buttons.clone();
         let fp_c = last_tasks_fp.clone();
         Rc::new(move || {
-            let (pinned_ids, open_windows, icon_sz, show_titles) = {
+            let (pinned_ids, open_windows, icon_sz, show_titles, icon_theme) = {
                 let st = state_p.borrow();
                 let base_sz = st.config.dock_icon_size.clamp(18, 56) as f32;
                 let scaled = (base_sz * st.config.dock_sections.tasks_scale.clamp(0.70, 1.40))
@@ -1443,6 +1445,7 @@ pub fn build_taskbar(
                     st.open_windows.clone(),
                     scaled,
                     st.config.show_window_titles,
+                    st.kde_icon_theme.clone(),
                 )
             };
 
@@ -1460,6 +1463,7 @@ pub fn build_taskbar(
             };
             mix(&icon_sz.to_le_bytes());
             mix(&[show_titles as u8]);
+            mix(icon_theme.as_bytes());
             for id in &pinned_ids {
                 mix(id.as_bytes());
             }
@@ -2641,7 +2645,10 @@ pub fn build_secondary_taskbar(
                 || sec.show_widgets
                 || sec.show_clock
                 || sec.show_settings;
-            let show_win = sec.enabled && !is_primary && any_content;
+            let show_win = sec.enabled
+                && !is_primary
+                && any_content
+                && crate::state::connector_is_live(&conn_r);
             if !show_win {
                 if gtk4_layer_shell::is_supported() {
                     win_r.set_exclusive_zone(0);

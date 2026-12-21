@@ -57,6 +57,8 @@ struct BubbleDragState {
     holding: bool,
     engaged: bool,
     anim_running: bool,
+    /// Identifies this drag, so the tick loop of a previous one stops instead of driving it too.
+    serial: u64,
     last_frame_us: i64,
     last_glass_draw: Instant,
 }
@@ -258,11 +260,30 @@ pub fn build_desktop(
             let bs_b = bubble_state.clone();
             let canvas_b = canvas.clone();
             let menu_b = ctx_menu.clone();
+            let st_b = state.clone();
+            let drag_serial = Cell::new(0u64);
             drag.connect_drag_begin(move |g, x, y| {
                 menu_b.hide();
                 // Commit any previous settling bubble cleanly before picking a new one
-                if let Some(prev) = bs_b.borrow_mut().take() {
+                let prev = bs_b.borrow_mut().take();
+                if let Some(prev) = prev {
                     canvas_b.move_(&prev.overlay, prev.cur_x, prev.cur_y);
+                    if prev.engaged {
+                        // Its tick loop will not get to settle: save where it was left
+                        crate::kwin_glass_bridge::update_desktop_widget_slot(
+                            prev.widget_idx,
+                            prev.cur_x as f32,
+                            prev.cur_y as f32,
+                            prev.w as f32,
+                            prev.h as f32,
+                            prev.radius,
+                            1.0,
+                            1.0,
+                            0.0,
+                        );
+                        st_b.borrow_mut()
+                            .move_desktop_widget(&prev.widget_id, prev.cur_x, prev.cur_y);
+                    }
                     *prev.pos.borrow_mut() = (prev.cur_x, prev.cur_y);
                     prev.overlay.remove_css_class("desktop-widget-bubble");
                     prev.dragging_flag.set(false);
@@ -290,6 +311,7 @@ pub fn build_desktop(
                 }
 
                 if let Some((idx, px, py, it)) = picked {
+                    drag_serial.set(drag_serial.get().wrapping_add(1));
                     *bs_b.borrow_mut() = Some(BubbleDragState {
                         widget_idx: idx,
                         widget_id: it.id.clone(),
@@ -317,6 +339,7 @@ pub fn build_desktop(
                         holding: true,
                         engaged: false,
                         anim_running: false,
+                        serial: drag_serial.get(),
                         last_frame_us: 0,
                         last_glass_draw: Instant::now(),
                     });
@@ -334,6 +357,7 @@ pub fn build_desktop(
             drag.connect_drag_update(move |g, ox, oy| {
                 let mut should_claim = false;
                 let mut should_start_loop = false;
+                let serial;
                 {
                     let Ok(mut guard) = bs_u.try_borrow_mut() else {
                         return;
@@ -367,6 +391,7 @@ pub fn build_desktop(
                     bs.target_x = (bs.start_x + ox).clamp(8.0, max_x);
                     bs.target_y = (bs.start_y + oy).clamp(8.0, max_y);
 
+                    serial = bs.serial;
                     if !bs.anim_running {
                         bs.anim_running = true;
                         bs.last_frame_us = 0;
@@ -386,7 +411,7 @@ pub fn build_desktop(
                         let mut finished_info: Option<(String, f64, f64)> = None;
                         {
                             let mut guard = bs_loop.borrow_mut();
-                            let Some(bs) = guard.as_mut() else {
+                            let Some(bs) = guard.as_mut().filter(|b| b.serial == serial) else {
                                 return glib::ControlFlow::Break;
                             };
 
@@ -565,27 +590,14 @@ pub fn build_desktop(
             items_c.borrow_mut().clear();
 
             let widgets_list = state_w.borrow().config.desktop_widgets.clone();
-            let mut shm_rects = Vec::with_capacity(widgets_list.len());
             for wcfg in widgets_list {
                 let item = build_single_desktop_widget(&wcfg, state_w.clone());
                 canvas_c.put(&item.overlay, wcfg.x, wcfg.y);
-                shm_rects.push(crate::kwin_glass_bridge::MiauGlassRect {
-                    win_id: crate::kwin_glass_bridge::WIN_WIDGETS,
-                    surface_idx: 3,
-                    x: wcfg.x as f32,
-                    y: wcfg.y as f32,
-                    w: item.w as f32,
-                    h: item.h as f32,
-                    radius: item.radius,
-                    scale_x: 1.0,
-                    scale_y: 1.0,
-                    rot_deg: 0.0,
-                    alpha: 1.0,
-                    pad0: 0.0,
-                });
                 items_c.borrow_mut().push(item);
             }
-            crate::kwin_glass_bridge::set_desktop_widget_rects(&shm_rects);
+            if state_w.borrow().config.desktop_enabled {
+                publish_widget_rects(&items_c.borrow());
+            }
         })
     };
 
@@ -602,6 +614,7 @@ pub fn build_desktop(
         let wwin_c = widgets_win.clone();
         let st_c = state.clone();
         let lver_c = last_wall_ver;
+        let rects_hidden = Cell::new(false);
         let on_vis = Rc::new(move || {
             let (dark, enabled, wver) = {
                 let st = st_c.borrow();
@@ -613,8 +626,12 @@ pub fn build_desktop(
                 wall_c.set_paintable(gtk4::gdk::Paintable::NONE);
                 lver_c.set(0);
                 crate::kwin_glass_bridge::set_desktop_widget_rects(&[]);
+                rects_hidden.set(true);
                 trim_heap();
                 return;
+            }
+            if rects_hidden.replace(false) {
+                publish_widget_rects(&items_c.borrow());
             }
             if dark {
                 win_c.remove_css_class("light-glass-text");
@@ -808,7 +825,7 @@ pub fn build_secondary_desktop(
                     ov,
                 )
             };
-            let show = enabled && !is_primary;
+            let show = enabled && !is_primary && crate::state::connector_is_live(&conn_c);
             if show {
                 if lver_c.get() != wver {
                     let tex = if let Some(custom_p) = custom_override {
@@ -843,6 +860,31 @@ pub fn build_secondary_desktop(
     }
 
     win
+}
+
+/// Tells the KWin effect where to refract the wallpaper behind each widget.
+fn publish_widget_rects(items: &[DesktopWidgetItem]) {
+    let rects: Vec<_> = items
+        .iter()
+        .map(|it| {
+            let (x, y) = *it.pos.borrow();
+            crate::kwin_glass_bridge::MiauGlassRect {
+                win_id: crate::kwin_glass_bridge::WIN_WIDGETS,
+                surface_idx: 3,
+                x: x as f32,
+                y: y as f32,
+                w: it.w as f32,
+                h: it.h as f32,
+                radius: it.radius,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rot_deg: 0.0,
+                alpha: 1.0,
+                pad0: 0.0,
+            }
+        })
+        .collect();
+    crate::kwin_glass_bridge::set_desktop_widget_rects(&rects);
 }
 
 fn build_single_desktop_widget(

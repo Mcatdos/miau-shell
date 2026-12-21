@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use wayland_client::protocol::wl_registry;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{backend::WaylandError, Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_plasma::plasma_window_management::client::{
     org_kde_plasma_window::{self, OrgKdePlasmaWindow},
     org_kde_plasma_window_management::{self, OrgKdePlasmaWindowManagement},
@@ -517,15 +517,25 @@ fn run_kwin_wayland_tracker(
             };
             let ret = unsafe { poll(&mut pfd as *mut PollFd, 1, 100) };
             if ret > 0 && (pfd.revents & POLLIN) != 0 {
-                let _ = guard.read();
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return Ok(()),
+                }
             } else {
                 drop(guard);
+                if ret > 0 {
+                    // POLLHUP / POLLERR: the compositor is gone, looping would burn a whole core
+                    return Ok(());
+                }
             }
         } else {
             thread::sleep(Duration::from_millis(20));
         }
 
-        let _ = queue.dispatch_pending(&mut state);
+        if queue.dispatch_pending(&mut state).is_err() {
+            return Ok(());
+        }
         state.sync_shared();
     }
 }

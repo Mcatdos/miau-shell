@@ -20,3 +20,10 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
    ./miau-shell
    ```
    (Puedes probarlo encima de tu sesión actual de Plasma o Hyprland sin cerrar sesión.)
+
+## Refracción por GPU en KWin (opcional)
+El efecto nativo de KWin se compila contra tu versión exacta de KWin:
+```bash
+./kwin-miau-glass/build-and-install.sh
+```
+Compila con tu usuario y pide la contraseña (`pkexec`) solo para instalar. También deja un *hook* de pacman que lo recompila cuando KWin se actualiza, usando una copia del código propiedad de root en `/usr/share/miau-shell/kwin-miau-glass`. Si lo instalaste con la versión 0.23.0 o anterior, vuelve a ejecutarlo una vez: el *hook* antiguo ejecutaba como root un script de tu carpeta personal.

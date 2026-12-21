@@ -5,6 +5,7 @@ use crate::plasma_import::read_plasma_pinned_apps;
 use crate::wallpaper::{BackdropPyramid, ImageBuf, RgbBuf};
 use crate::windows::{OpenWindow, WindowTracker};
 use gtk4::gdk;
+use gtk4::prelude::*;
 use gtk4::glib;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -67,6 +68,20 @@ pub struct AppState {
     pub on_monitor_change: Vec<Rc<dyn Fn(&gdk::Monitor)>>,
     pub on_secondary_change: Vec<Rc<dyn Fn()>>,
     pub on_dock_overlay_change: Vec<Rc<dyn Fn(bool)>>,
+}
+
+/// Whether that monitor is connected right now. Windows of an unplugged monitor stay in memory and
+/// must not be shown again: the compositor would place them on another screen.
+pub fn connector_is_live(connector: &str) -> bool {
+    let Some(display) = gdk::Display::default() else {
+        return false;
+    };
+    let monitors = display.monitors();
+    (0..monitors.n_items())
+        .filter_map(|i| monitors.item(i).and_downcast::<gdk::Monitor>())
+        .filter(|m| m.is_valid())
+        // Without a name we cannot tell them apart ("Monitor N" is our own label)
+        .any(|m| m.connector().is_none_or(|c| c == connector))
 }
 
 impl AppState {
@@ -299,20 +314,6 @@ impl AppState {
                 self.config.save();
             }
         }
-    }
-
-    pub fn reorder_pinned_to_index(&mut self, from_id: &str, target_idx: usize) -> bool {
-        let Some(from_pos) = self.config.pinned_apps.iter().position(|p| p == from_id) else {
-            return false;
-        };
-        let to_pos = target_idx.min(self.config.pinned_apps.len().saturating_sub(1));
-        if from_pos == to_pos {
-            return false;
-        }
-        let item = self.config.pinned_apps.remove(from_pos);
-        self.config.pinned_apps.insert(to_pos, item);
-        self.config.save();
-        true
     }
 
     pub fn reorder_pinned(&mut self, from_id: &str, to_id: &str) -> bool {

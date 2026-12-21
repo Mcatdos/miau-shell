@@ -1,4 +1,3 @@
 /target
 /dist-cloud
-Cargo.lock
 *.tar.gz

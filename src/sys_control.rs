@@ -56,6 +56,21 @@ fn run_cmd_stdout(prog: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Splits one `nmcli -t` line into `n` fields, honoring its `\:` and `\\` escapes.
+fn split_nmcli_terse(line: &str, n: usize) -> Option<Vec<String>> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        let last = fields.last_mut()?;
+        match c {
+            '\\' => last.extend(chars.next()),
+            ':' => fields.push(String::new()),
+            _ => last.push(c),
+        }
+    }
+    (fields.len() == n).then_some(fields)
+}
+
 fn spawn_detached_cmd(prog: &str, args: &[String]) {
     let p = prog.to_string();
     let a = args.to_vec();
@@ -306,7 +321,10 @@ pub fn set_default_sink(name: &str) {
 
 pub fn bump_default_sink_volume(delta_pct: i32) {
     // Clamp upward adjustments at 150% so wheel scroll never blasts speakers
+    // One read-modify-write at a time, or fast wheel events would overwrite each other
+    static BUMP: std::sync::Mutex<()> = std::sync::Mutex::new(());
     std::thread::spawn(move || {
+        let _guard = BUMP.lock().unwrap_or_else(|e| e.into_inner());
         let cur = fetch_default_volume_fast().0 as i32;
         let target = (cur + delta_pct).clamp(0, 150);
         let _ = Command::new("pactl")
@@ -436,6 +454,36 @@ pub struct NetworkSnapshot {
     pub ip_address: String,
 }
 
+/// One entry per SSID: networks with several access points keep the strongest signal, and count as
+/// in use if any of their access points is.
+fn parse_wifi_list(out: &str) -> Vec<WifiNetwork> {
+    let mut list: Vec<WifiNetwork> = Vec::new();
+    for line in out.lines() {
+        let Some(parts) = split_nmcli_terse(line, 4) else {
+            continue;
+        };
+        let in_use = parts[0].trim() == "*";
+        let signal = parts[2].trim().parse::<u8>().unwrap_or(0);
+        // Kept verbatim: spaces are part of an SSID and `nmcli dev wifi connect` needs them
+        let ssid = parts[1].clone();
+        if ssid.trim().is_empty() {
+            continue;
+        }
+        if let Some(known) = list.iter_mut().find(|w| w.ssid == ssid) {
+            known.in_use |= in_use;
+            known.signal = known.signal.max(signal);
+            continue;
+        }
+        list.push(WifiNetwork {
+            in_use,
+            ssid,
+            signal,
+            security: parts[3].trim().to_string(),
+        });
+    }
+    list
+}
+
 pub fn fetch_network_snapshot(rescan: bool) -> NetworkSnapshot {
     let wifi_enabled = run_cmd_stdout("nmcli", &["radio", "wifi"])
         .map(|s| s.trim().eq_ignore_ascii_case("enabled"))
@@ -448,11 +496,10 @@ pub fn fetch_network_snapshot(rescan: bool) -> NetworkSnapshot {
     if let Some(out) = run_cmd_stdout("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"])
     {
         for line in out.lines() {
-            let parts: Vec<&str> = line.splitn(4, ':').collect();
-            if parts.len() < 4 {
+            let Some(parts) = split_nmcli_terse(line, 4) else {
                 continue;
-            }
-            let kind = parts[1];
+            };
+            let kind = parts[1].as_str();
             if kind != "wifi" && kind != "ethernet" {
                 continue;
             }
@@ -490,26 +537,7 @@ pub fn fetch_network_snapshot(rescan: bool) -> NetworkSnapshot {
                 rescan_arg,
             ],
         ) {
-            let mut seen = std::collections::HashSet::new();
-            for line in out.lines() {
-                let parts: Vec<&str> = line.splitn(4, ':').collect();
-                if parts.len() < 4 {
-                    continue;
-                }
-                let in_use = parts[0].trim() == "*";
-                let ssid = parts[1].replace("\\:", ":").trim().to_string();
-                if ssid.is_empty() || !seen.insert(ssid.clone()) {
-                    continue;
-                }
-                let signal = parts[2].trim().parse::<u8>().unwrap_or(0);
-                let security = parts[3].trim().to_string();
-                wifi_networks.push(WifiNetwork {
-                    in_use,
-                    ssid,
-                    signal,
-                    security,
-                });
-            }
+            wifi_networks = parse_wifi_list(&out);
             wifi_networks.sort_by(|a, b| b.in_use.cmp(&a.in_use).then(b.signal.cmp(&a.signal)));
             wifi_networks.truncate(16);
         }
@@ -631,7 +659,12 @@ pub fn read_battery_fast() -> BatteryInfo {
         for entry in rd.flatten() {
             let p = entry.path();
             let kind = read_trim(&p.join("type")).unwrap_or_default();
-            if kind == "Mains" {
+            // scope=Device are mouse / headset / gamepad batteries, not the laptop's
+            if read_trim(&p.join("scope")).as_deref() == Some("Device") {
+                continue;
+            }
+            // USB-C chargers show up as "USB"
+            if kind == "Mains" || kind == "USB" {
                 if read_trim(&p.join("online")).as_deref() == Some("1") {
                     ac_online = true;
                 }
@@ -1053,12 +1086,14 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
     let mut wifi_conn = None;
     if let Some(out) = run_cmd_stdout("nmcli", &["-t", "-f", "TYPE,STATE,CONNECTION", "dev"]) {
         for line in out.lines() {
-            let p: Vec<&str> = line.splitn(3, ':').collect();
-            if p.len() == 3 && p[1] == "connected" {
+            let Some(p) = split_nmcli_terse(line, 3) else {
+                continue;
+            };
+            if p[1] == "connected" {
                 if p[0] == "ethernet" {
-                    eth_conn = Some(p[2].to_string());
+                    eth_conn = Some(p[2].clone());
                 } else if p[0] == "wifi" {
-                    wifi_conn = Some(p[2].to_string());
+                    wifi_conn = Some(p[2].clone());
                 }
             }
         }
@@ -1131,5 +1166,27 @@ pub fn battery_icon_name(pct: u32, charging: bool) -> &'static str {
         "battery-low-symbolic"
     } else {
         "battery-caution-symbolic"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nmcli_escapes() {
+        assert_eq!(
+            split_nmcli_terse(r"wlan0:wifi:connected:Casa\: 5G \\ x", 4).unwrap(),
+            ["wlan0", "wifi", "connected", r"Casa: 5G \ x"]
+        );
+        assert!(split_nmcli_terse("a:b", 4).is_none());
+    }
+
+    #[test]
+    fn wifi_access_points_are_merged() {
+        let l = parse_wifi_list(" :Casa:80:WPA2\n*:Casa:60:WPA2\n ::50:WPA2\n :Bar\\:1:90:\n");
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0].ssid.as_str(), l[0].in_use, l[0].signal), ("Casa", true, 80));
+        assert_eq!((l[1].ssid.as_str(), l[1].in_use), ("Bar:1", false));
     }
 }

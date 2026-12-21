@@ -63,6 +63,8 @@ struct BubbleMotionState {
     holding: bool,
     engaged: bool,
     anim_running: bool,
+    /// Identifies the live tick loop: a stopped one must not resume when a new one starts.
+    anim_gen: u64,
     last_frame_us: i64,
     moved_by_user: bool,
     tuning: BubblePhysicsTuning,
@@ -122,6 +124,7 @@ impl BubbleDragHandle {
             holding: false,
             engaged: false,
             anim_running: false,
+            anim_gen: 0,
             last_frame_us: 0,
             moved_by_user: false,
             tuning,
@@ -399,7 +402,7 @@ impl BubbleDragHandle {
     }
 
     fn ensure_tick_loop(&self) {
-        {
+        let gen = {
             let Ok(mut st) = self.motion.try_borrow_mut() else {
                 return;
             };
@@ -407,8 +410,10 @@ impl BubbleDragHandle {
                 return;
             }
             st.anim_running = true;
+            st.anim_gen = st.anim_gen.wrapping_add(1);
             st.last_frame_us = 0;
-        }
+            st.anim_gen
+        };
 
         let motion_l = self.motion.clone();
         let pos_l = self.pos.clone();
@@ -427,7 +432,7 @@ impl BubbleDragHandle {
                 let Ok(mut st) = motion_l.try_borrow_mut() else {
                     return glib::ControlFlow::Continue;
                 };
-                if !st.anim_running {
+                if !st.anim_running || st.anim_gen != gen {
                     FrameAction::Stop
                 } else {
                     // Refresh actual size once GTK finishes layout

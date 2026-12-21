@@ -307,7 +307,9 @@ impl QuickPanel {
             let st_h = state.clone();
             let ov_h = on_vis_change.clone();
             let glass_h = glass.clone();
+            let bub_h = panel.bubble.clone();
             win.connect_hide(move |_| {
+                bub_h.cancel_anim();
                 st_h.borrow_mut().quick_panel_visible = false;
                 crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_QUICK_PANEL);
                 while let Some(c) = body_h.first_child() {
@@ -494,6 +496,13 @@ impl QuickPanel {
         }
     }
 
+    /// For reloads that arrive late: the user may have switched tab or closed the panel meanwhile.
+    fn reload_if_active(&self, tab: QuickTab) {
+        if self.is_visible() && self.active_tab.get() == tab {
+            self.render_current_tab(false);
+        }
+    }
+
     fn show_loading(&self, msg: &str) {
         self.clear_body();
         let lbl = gtk4::Label::new(Some(msg));
@@ -630,7 +639,7 @@ impl QuickPanel {
                             sys_control::set_default_sink(&sname);
                             let p2 = p.clone();
                             glib::timeout_add_local_once(Duration::from_millis(140), move || {
-                                p2.load_audio_tab();
+                                p2.reload_if_active(QuickTab::Audio);
                             });
                         });
                     }
@@ -704,7 +713,7 @@ impl QuickPanel {
                                 sys_control::set_default_source(&sname);
                                 let p2 = p.clone();
                                 glib::timeout_add_local_once(Duration::from_millis(140), move || {
-                                    p2.load_audio_tab();
+                                    p2.reload_if_active(QuickTab::Audio);
                                 });
                             });
                         }
@@ -972,7 +981,7 @@ impl QuickPanel {
                         sys_control::disconnect_device(&dname);
                         let p2 = p.clone();
                         glib::timeout_add_local_once(Duration::from_millis(450), move || {
-                            p2.load_network_tab(false);
+                            p2.reload_if_active(QuickTab::Network);
                         });
                     });
                 }
@@ -1035,7 +1044,7 @@ impl QuickPanel {
                         if let Some(st_l2) = st_w2.upgrade() {
                             st_l2.set_text("Conectado correctamente");
                         }
-                        p2.load_network_tab(false);
+                        p2.reload_if_active(QuickTab::Network);
                         glib::ControlFlow::Break
                     }
                     Ok(Err(e)) => {
@@ -1150,7 +1159,7 @@ impl QuickPanel {
                             match rx.try_recv() {
                                 Ok(Ok(())) => {
                                     st_l2.set_visible(false);
-                                    p2.load_network_tab(false);
+                                    p2.reload_if_active(QuickTab::Network);
                                     glib::ControlFlow::Break
                                 }
                                 Ok(Err(e)) => {
@@ -1305,7 +1314,7 @@ impl QuickPanel {
                 sys_control::set_power_profile(&key_s);
                 let p2 = p.clone();
                 glib::timeout_add_local_once(Duration::from_millis(160), move || {
-                    p2.load_power_tab();
+                    p2.reload_if_active(QuickTab::Power);
                 });
             });
             prof_row.append(&btn);

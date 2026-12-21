@@ -1,19 +1,56 @@
 #!/usr/bin/env bash
-# Builds kwin_miau_liquid_glass.so in /tmp (~3s, 0 bytes used on /home!) against the
+# Builds miau_liquid_glass.so in a private temp dir (~3s, 0 bytes used on /home!) against the
 # exact installed KWin 6 headers and installs it into /usr/lib/qt6/plugins/kwin/effects/plugins/.
+#
+#   build-and-install.sh                      build, then install through pkexec
+#   build-and-install.sh --build-only [DIR]   only build; copies the .so to DIR if given
+#
+# Installing also copies these sources to /usr/share/miau-shell/kwin-miau-glass (root-owned) and
+# points the pacman hook there. The hook runs as root on every KWin update, so it must never
+# execute anything a regular user can modify.
 set -euo pipefail
+umask 022
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="/tmp/miau-kwin-glass-build"
-OUT_SO="$BUILD_DIR/miau_liquid_glass.so"
 INSTALL_DIR="/usr/lib/qt6/plugins/kwin/effects/plugins"
 STAMP_SYS="/usr/share/miau-shell/kwin-glass-version.txt"
+SYS_SRC_DIR="/usr/share/miau-shell/kwin-miau-glass"
+HOOK_DIR="/etc/pacman.d/hooks"
 
-KWIN_VER="$(kwin_wayland --version 2>/dev/null | awk '{print $2}' || echo unknown)"
+# Installs a built plugin plus root-owned sources and the pacman hook. Needs root.
+install_system_files() {
+    local so="$1" ver="$2"
+    install -d -m 755 "$INSTALL_DIR" "$(dirname "$STAMP_SYS")"
+    install -m 755 "$so" "$INSTALL_DIR/miau_liquid_glass.so"
+    printf '%s\n' "$ver" > "$STAMP_SYS"
+
+    if [[ "$SRC_DIR" != "$SYS_SRC_DIR" ]]; then
+        rm -rf "$SYS_SRC_DIR"
+        install -d -o root -g root -m 755 "$SYS_SRC_DIR" "$SYS_SRC_DIR/shaders"
+        install -o root -g root -m 755 "$SRC_DIR/build-and-install.sh" "$SYS_SRC_DIR/"
+        install -o root -g root -m 644 "$SRC_DIR"/{metadata.json,miau_glass_shm.h,miau_liquid_glass.h,miau_liquid_glass.cpp,miau-kwin-glass.hook} "$SYS_SRC_DIR/"
+        install -o root -g root -m 644 "$SRC_DIR"/shaders/* "$SYS_SRC_DIR/shaders/"
+        if [[ -d /etc/pacman.d ]]; then
+            install -D -o root -g root -m 644 "$SRC_DIR/miau-kwin-glass.hook" "$HOOK_DIR/miau-kwin-glass.hook"
+        fi
+    fi
+}
+
+# Internal step: re-executed by pkexec from the user path below.
+if [[ "${1:-}" == "--install-built" ]]; then
+    [[ "$EUID" -eq 0 && $# -eq 3 ]] || { echo "--install-built SO VERSION needs root" >&2; exit 1; }
+    install_system_files "$2" "$3"
+    exit 0
+fi
+
+KWIN_VER="$(kwin_wayland --version 2>/dev/null | awk '{print $2}' || true)"
+[[ "$KWIN_VER" =~ ^[0-9]+(\.[0-9]+)*$ ]] || KWIN_VER="unknown"
 echo "[miau-kwin-glass] Building for KWin $KWIN_VER ..."
 
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
+# Private, unpredictable directory (0700): nobody can pre-create it or swap files inside it.
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/miau-kwin-glass.XXXXXXXX")"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+OUT_SO="$BUILD_DIR/miau_liquid_glass.so"
 
 # 1. Embed GLSL shaders into a single generated C++ header
 python3 - "$SRC_DIR/shaders" "$BUILD_DIR/miau_shaders_gen.h" <<'PY'
@@ -70,38 +107,54 @@ strip --strip-unneeded "$OUT_SO" || true
 ls -lh "$OUT_SO"
 
 if [[ "${1:-}" == "--build-only" ]]; then
+    if [[ -n "${2:-}" ]]; then
+        install -D -m 755 "$OUT_SO" "$2/miau_liquid_glass.so"
+        OUT_SO="$2/miau_liquid_glass.so"
+    fi
     echo "[miau-kwin-glass] Build-only succeeded: $OUT_SO"
     exit 0
 fi
 
-# 4. Install (works directly when invoked by pacman hook as root, or via pkexec/sudo from user session)
+# The compositor that is running right now. After a KWin package update it is still the OLD one,
+# and loading a plugin built for the new version into it is not safe.
+running_kwin_version() {
+    qdbus6 org.kde.KWin /KWin supportInformation 2>/dev/null | awk '/^KWin version:/ {print $3; exit}'
+}
+
+reload_effect() {
+    qdbus6 org.kde.KWin /Effects unloadEffect miau_liquid_glass >/dev/null 2>&1 || true
+    qdbus6 org.kde.KWin /Effects loadEffect miau_liquid_glass >/dev/null 2>&1 || true
+}
+
+# Reloads live when it is safe and prints what the user should know.
+activate_for_session() {
+    if [[ "$(running_kwin_version)" == "$KWIN_VER" ]]; then
+        reload_effect
+        echo "Plugin nativo de KWin recompilado y activado para KWin $KWIN_VER."
+    else
+        echo "Plugin recompilado para KWin $KWIN_VER. Se activará al cerrar sesión y volver a entrar."
+    fi
+}
+
+# 4. Install (works directly when invoked by pacman hook as root, or via pkexec from user session)
 if [[ "$EUID" -eq 0 ]]; then
-    mkdir -p "$INSTALL_DIR" "$(dirname "$STAMP_SYS")"
-    install -m 755 "$OUT_SO" "$INSTALL_DIR/miau_liquid_glass.so"
-    printf '%s\n' "$KWIN_VER" > "$STAMP_SYS"
-    rm -rf "$BUILD_DIR"
+    install_system_files "$OUT_SO" "$KWIN_VER"
     echo "[miau-kwin-glass] Installed to $INSTALL_DIR/miau_liquid_glass.so (KWin $KWIN_VER)"
 
-    # Reload effect in active user KWin session(s) and notify user if running under pacman hook
+    # Tell every logged-in user, running as that user on their own session bus
     for uid_dir in /run/user/[0-9]*; do
         uid="${uid_dir##*/}"
         user="$(id -nu "$uid" 2>/dev/null || true)"
         [[ -n "$user" && -S "$uid_dir/bus" ]] || continue
-        sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="unix:path=$uid_dir/bus" \
-            qdbus6 org.kde.KWin /Effects unloadEffect miau_liquid_glass >/dev/null 2>&1 || true
-        sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="unix:path=$uid_dir/bus" \
-            qdbus6 org.kde.KWin /Effects loadEffect miau_liquid_glass >/dev/null 2>&1 || true
-        sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="unix:path=$uid_dir/bus" \
-            notify-send -a "MiauShell" "Liquid Glass GPU actualizado" \
-            "Plugin nativo de KWin recompilado y activado para KWin $KWIN_VER." >/dev/null 2>&1 || true
+        runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$uid_dir/bus" KWIN_VER="$KWIN_VER" \
+            bash -c "$(declare -f running_kwin_version reload_effect activate_for_session)"'
+                notify-send -a "MiauShell" "Liquid Glass GPU actualizado" "$(activate_for_session)"
+            ' >/dev/null 2>&1 || true
     done
 else
     echo "[miau-kwin-glass] Built $OUT_SO — installing with elevated privileges..."
-    pkexec bash -c "mkdir -p '$INSTALL_DIR' '$(dirname "$STAMP_SYS")' && install -m 755 '$OUT_SO' '$INSTALL_DIR/miau_liquid_glass.so' && printf '%s\n' '$KWIN_VER' > '$STAMP_SYS'"
-    rm -rf "$BUILD_DIR"
-    qdbus6 org.kde.KWin /Effects unloadEffect miau_liquid_glass >/dev/null 2>&1 || true
-    qdbus6 org.kde.KWin /Effects loadEffect miau_liquid_glass >/dev/null 2>&1 || true
+    pkexec bash "$SRC_DIR/build-and-install.sh" --install-built "$OUT_SO" "$KWIN_VER"
     # Persist enabled state in kwinrc so KWin loads it automatically on every login!
     kwriteconfig6 --file kwinrc --group Plugins --key miau_liquid_glassEnabled true 2>/dev/null || true
-    echo "[miau-kwin-glass] Installed and loaded into live KWin $KWIN_VER!"
+    echo "[miau-kwin-glass] $(activate_for_session)"
 fi

@@ -495,6 +495,7 @@ impl Default for SecondaryDockConfig {
 
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ShellConfig {
     pub enabled: bool,
     pub dark: bool,
@@ -600,12 +601,34 @@ impl ShellConfig {
             .join("config.json")
     }
 
+    /// Reads the file, or falls back to the defaults. A file that exists but cannot be understood is
+    /// copied aside first, because the next `save()` replaces it.
+    fn read_or_backup(path: &std::path::Path) -> Self {
+        let Ok(raw) = fs::read(path) else {
+            return Self::default();
+        };
+        match serde_json::from_slice(&raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_extension(format!("json.corrupt-{ts}"));
+                let _ = fs::copy(path, &backup);
+                eprintln!(
+                    "miau-shell: {} no es válido ({e}); copia guardada en {}",
+                    path.display(),
+                    backup.display()
+                );
+                Self::default()
+            }
+        }
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
-        let mut cfg = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<ShellConfig>(&s).ok())
-            .unwrap_or_default();
+        let mut cfg = Self::read_or_backup(&path);
 
         if cfg.config_version < 12 {
             if cfg.live_passthrough_alpha > 0.50 {
@@ -832,8 +855,8 @@ impl DispMap {
         }
 
         // Upper-left light source matching MiauLauncher
-        let lx = -0.7071f32;
-        let ly = -0.7071f32;
+        let lx = -std::f32::consts::FRAC_1_SQRT_2;
+        let ly = -std::f32::consts::FRAC_1_SQRT_2;
         let reach = bevel + rim_w * 4.0 + 2.0;
 
         let mut cells = vec![
@@ -1710,7 +1733,7 @@ pub fn render_optical_glass_overlay(
                 let e2 = e * e;
 
                 // Dual specular: crisp upper-left highlight + softer bottom-right liquid bounce caustic
-                let bounce_dir = ((dx + dy) * 0.7071).clamp(0.0, 1.0);
+                let bounce_dir = ((dx + dy) * std::f32::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
                 let primary_spec = (spec_map * u_specular * 0.92).clamp(0.0, 1.0);
                 let bounce_spec = (bounce_dir * e2 * u_specular * 0.24).clamp(0.0, 0.42);
                 let spec = (primary_spec + bounce_spec).clamp(0.0, 1.0);
@@ -1734,7 +1757,7 @@ pub fn render_optical_glass_overlay(
 
                 // Prismatic chromatic dispersion along curved glass bevel (`chroma` + `refraction`)
                 if prism_strength > 0.005 && e > 0.04 {
-                    let axis = ((dx * 0.7071 + dy * 0.7071) / d_mag.max(0.001)).clamp(-1.0, 1.0);
+                    let axis = ((dx * std::f32::consts::FRAC_1_SQRT_2 + dy * std::f32::consts::FRAC_1_SQRT_2) / d_mag.max(0.001)).clamp(-1.0, 1.0);
                     let warm = (-axis).max(0.0) * e2 * prism_strength;
                     let cool = axis.max(0.0) * e2 * prism_strength;
                     r = (r + warm * 0.26 + cool * 0.10).clamp(0.0, 1.0);
@@ -2130,7 +2153,7 @@ pub fn render_yoshuke_glass_overlay(
                 let dx = cell.dx_q as f32;
                 let dy = cell.dy_q as f32;
                 let mag = (dx * dx + dy * dy).sqrt().max(1.0);
-                let axis = ((dx * 0.7071 + dy * 0.7071) / mag).clamp(-1.0, 1.0);
+                let axis = ((dx * std::f32::consts::FRAC_1_SQRT_2 + dy * std::f32::consts::FRAC_1_SQRT_2) / mag).clamp(-1.0, 1.0);
                 let warm = (-axis).max(0.0) * edge_c * chroma * 0.45;
                 let cool = axis.max(0.0) * edge_c * chroma * 0.45;
                 r = (r + warm * 0.35 + cool * 0.12).clamp(0.0, 1.0);
@@ -2188,5 +2211,35 @@ pub fn blit_over(dst: &mut RgbBuf, fg: &ImageBuf, dst_x: i32, dst_y: i32) {
             dst.data[di + 2] =
                 (fg.data[si + 2] as f32 * a + dst.data[di + 2] as f32 * inv).round() as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_missing_fields_and_corruption() {
+        let dir = std::env::temp_dir().join(format!("miau-shell-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let backups = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+                .count()
+        };
+
+        fs::write(&path, r#"{"dark": false, "dock_icon_size": 40}"#).unwrap();
+        let cfg = ShellConfig::read_or_backup(&path);
+        assert!(!cfg.dark && cfg.enabled && cfg.dock_icon_size == 40);
+        assert_eq!(backups(), 0);
+
+        fs::write(&path, "{ roto").unwrap();
+        assert!(ShellConfig::read_or_backup(&path).dark);
+        assert_eq!(backups(), 1);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

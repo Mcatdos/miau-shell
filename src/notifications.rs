@@ -8,6 +8,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -71,7 +72,18 @@ struct NotifInner {
     toast_box: gtk4::Box,
     toast_glass: GlassPanel,
     toast_gen: u64,
+    /// Id shown in the toast right now.
+    toast_id: u32,
+    conn: Option<gio::DBusConnection>,
+    /// Notifications whose `NotificationClosed` was not sent yet -> push counter.
+    open: HashMap<u32, u64>,
+    push_seq: u64,
 }
+
+/// `NotificationClosed` reasons from the freedesktop specification.
+const CLOSED_EXPIRED: u32 = 1;
+const CLOSED_DISMISSED: u32 = 2;
+const CLOSED_BY_CALL: u32 = 3;
 
 #[derive(Clone)]
 pub struct NotificationCenter {
@@ -195,6 +207,10 @@ impl NotificationCenter {
                 toast_box,
                 toast_glass,
                 toast_gen: 0,
+                toast_id: 0,
+                conn: None,
+                open: HashMap::new(),
+                push_seq: 0,
             })),
             state,
         };
@@ -217,6 +233,7 @@ impl NotificationCenter {
             "org.freedesktop.Notifications",
             gio::BusNameOwnerFlags::ALLOW_REPLACEMENT,
             move |conn, _name| {
+                center_bus.inner.borrow_mut().conn = Some(conn.clone());
                 let c_call = center_bus.clone();
                 let reg_res = conn
                     .register_object("/org/freedesktop/Notifications", &iface_info)
@@ -266,7 +283,7 @@ impl NotificationCenter {
                             }
                             "CloseNotification" => {
                                 let id = params.child_value(0).get::<u32>().unwrap_or(0);
-                                c_call.remove(id);
+                                c_call.close(id, CLOSED_BY_CALL);
                                 inv.return_value(None);
                             }
                             _ => {
@@ -296,9 +313,13 @@ impl NotificationCenter {
         body: String,
         expire_timeout: i32,
     ) -> u32 {
-        let (id, show_toast, item) = {
+        let (id, show_toast, item, seq) = {
             let mut inn = self.inner.borrow_mut();
             let id = if replaces_id > 0 {
+                // Never hand out later an id that a client is already using
+                if replaces_id >= inn.next_id {
+                    inn.next_id = replaces_id.wrapping_add(1).max(1);
+                }
                 replaces_id
             } else {
                 let id = inn.next_id;
@@ -313,7 +334,9 @@ impl NotificationCenter {
                 } else {
                     app_name
                 },
-                app_icon,
+                app_icon: crate::wallpaper::path_from_uri(&app_icon)
+                    .to_string_lossy()
+                    .into_owned(),
                 summary: if summary.trim().is_empty() {
                     "Notificación".into()
                 } else {
@@ -328,17 +351,28 @@ impl NotificationCenter {
             if inn.items.len() > 40 {
                 inn.items.truncate(40);
             }
-            (id, !inn.dnd, item)
+            inn.push_seq += 1;
+            let seq = inn.push_seq;
+            inn.open.insert(id, seq);
+            (id, !inn.dnd, item, seq)
         };
 
+        let ms = if expire_timeout > 500 && expire_timeout <= 20_000 {
+            expire_timeout as u64
+        } else {
+            5000
+        };
         if show_toast {
-            let ms = if expire_timeout > 500 && expire_timeout <= 20_000 {
-                expire_timeout as u64
-            } else {
-                5000
-            };
             self.show_toast(&item, ms);
         }
+        // The item stays in the panel, but for its sender it is over (`notify-send --wait`)
+        let me = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(ms), move || {
+            let current = me.inner.borrow().open.get(&id) == Some(&seq);
+            if current {
+                me.emit_closed(id, CLOSED_EXPIRED);
+            }
+        });
         self.emit_change();
         id
     }
@@ -347,6 +381,7 @@ impl NotificationCenter {
         let (win, tbox, glass, my_gen) = {
             let mut inn = self.inner.borrow_mut();
             inn.toast_gen = inn.toast_gen.wrapping_add(1);
+            inn.toast_id = item.id;
             (
                 inn.toast_win.clone(),
                 inn.toast_box.clone(),
@@ -386,7 +421,12 @@ impl NotificationCenter {
         close_btn.add_css_class("qp-icon-btn");
         {
             let w_c = win.clone();
-            close_btn.connect_clicked(move |_| w_c.set_visible(false));
+            let me = self.clone();
+            let id = item.id;
+            close_btn.connect_clicked(move |_| {
+                w_c.set_visible(false);
+                me.emit_closed(id, CLOSED_DISMISSED);
+            });
         }
         header.append(&close_btn);
         tbox.append(&header);
@@ -461,20 +501,54 @@ impl NotificationCenter {
     }
 
     pub fn remove(&self, id: u32) {
-        {
+        self.close(id, CLOSED_DISMISSED);
+    }
+
+    fn close(&self, id: u32, reason: u32) {
+        let toast = {
             let mut inn = self.inner.borrow_mut();
             inn.items.retain(|it| it.id != id);
+            (inn.toast_id == id).then(|| inn.toast_win.clone())
+        };
+        if let Some(win) = toast {
+            win.set_visible(false);
         }
+        self.emit_closed(id, reason);
         self.emit_change();
     }
 
     pub fn clear_all(&self) {
-        {
+        let (win, open) = {
             let mut inn = self.inner.borrow_mut();
             inn.items.clear();
-            inn.toast_win.set_visible(false);
+            let open: Vec<u32> = inn.open.keys().copied().collect();
+            (inn.toast_win.clone(), open)
+        };
+        win.set_visible(false);
+        for id in open {
+            self.emit_closed(id, CLOSED_DISMISSED);
         }
         self.emit_change();
+    }
+
+    /// Sends `NotificationClosed` at most once per notification.
+    fn emit_closed(&self, id: u32, reason: u32) {
+        let conn = {
+            let mut inn = self.inner.borrow_mut();
+            if inn.open.remove(&id).is_none() {
+                return;
+            }
+            inn.conn.clone()
+        };
+        if let Some(conn) = conn {
+            let _ = conn.emit_signal(
+                None,
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "NotificationClosed",
+                Some(&(id, reason).to_variant()),
+            );
+        }
     }
 
     pub fn connect_changed(&self, cb: impl Fn() + 'static) {
@@ -489,21 +563,44 @@ impl NotificationCenter {
     }
 }
 
+/// Removes markup tags and decodes entities. A `<` that does not open a tag ("2 < 3") is text.
 fn strip_basic_markup(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = s;
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let opens_tag = after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
+        match after.find('>') {
+            Some(end) if opens_tag => rest = &after[end + 1..],
+            _ => {
+                out.push('<');
+                rest = after;
+            }
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    out.push_str(rest);
+    // `&amp;` goes last so that "&amp;lt;" becomes the literal text "&lt;"
+    out.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_basic_markup as strip;
+
+    #[test]
+    fn markup() {
+        assert_eq!(strip("<b>Hola</b> <a href=\"x\">link</a>"), "Hola link");
+        assert_eq!(strip("2 < 3 y 5 > 4"), "2 < 3 y 5 > 4");
+        assert_eq!(strip("te quiero <3"), "te quiero <3");
+        assert_eq!(strip("corte <sin cerrar"), "corte <sin cerrar");
+        assert_eq!(strip("a &amp;lt; b &amp; c &#39;d&apos;"), "a &lt; b & c 'd'");
+    }
 }

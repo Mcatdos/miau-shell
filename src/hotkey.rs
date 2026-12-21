@@ -1,5 +1,4 @@
 use gtk4::gio;
-use gtk4::prelude::*;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;

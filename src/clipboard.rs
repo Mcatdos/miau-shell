@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -208,7 +209,10 @@ fn clipboard_path() -> PathBuf {
 }
 
 fn load_persisted_texts() -> Vec<ClipboardEntry> {
-    let Ok(raw) = fs::read_to_string(clipboard_path()) else {
+    let path = clipboard_path();
+    // Files written by versions <= 0.23.0 were readable by every user of the machine
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
     let Ok(items) = serde_json::from_str::<Vec<PersistedTextEntry>>(&raw) else {
@@ -253,7 +257,12 @@ fn save_persisted_texts(entries: &[ClipboardEntry]) {
     };
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let ok = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
         fs::rename(&tmp, &path)?;
@@ -324,7 +333,7 @@ fn capture_current_clipboard(
     }
     let types_str = String::from_utf8_lossy(&types_out.stdout);
     let types: Vec<&str> = types_str.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-    if types.is_empty() {
+    if types.is_empty() || is_secret_clipboard(&types) {
         return;
     }
 
@@ -403,6 +412,14 @@ fn capture_current_clipboard(
         return;
     }
     insert_entry(store, version, ClipboardKind::Text(text), hash);
+}
+
+/// Password managers (KeePassXC, Bitwarden, KWallet...) mark what they copy with this type so that
+/// clipboard histories do not keep it.
+fn is_secret_clipboard(types: &[&str]) -> bool {
+    types
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("x-kde-passwordManagerHint"))
 }
 
 fn normalize_image_to_png(raw: &[u8], mime: &str) -> Option<(Vec<u8>, u32, u32)> {
@@ -825,7 +842,9 @@ impl ClipboardPopup {
                 p_c.rebuild_list();
             });
             let p_act = popup.clone();
-            search_entry.connect_activate(move |_| {
+            search_entry.connect_activate(move |e| {
+                // `search-changed` is delayed: Enter right after typing must use the current text
+                *p_act.query.borrow_mut() = e.text().to_string();
                 p_act.copy_first_visible();
             });
         }
@@ -881,7 +900,9 @@ impl ClipboardPopup {
             let lb_h = list_box.clone();
             let g_h = glass.clone();
             let st_h = state.clone();
+            let bub_h = popup.bubble.clone();
             win.connect_hide(move |_| {
+                bub_h.cancel_anim();
                 st_h.borrow_mut().clipboard_visible = false;
                 crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_CLIPBOARD);
                 sync_dock_overlay(&st_h);
@@ -1248,4 +1269,15 @@ fn compact_preview(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_manager_hint_is_secret() {
+        assert!(is_secret_clipboard(&["text/plain", "x-kde-passwordManagerHint"]));
+        assert!(!is_secret_clipboard(&["text/plain", "UTF8_STRING"]));
+    }
 }
