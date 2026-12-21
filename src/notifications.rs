@@ -125,11 +125,30 @@ impl NotificationCenter {
         toast_box.add_css_class("notif-toast-box");
         toast_box.set_size_request(330, -1);
 
+        // Sync Notification toast full-window glass slot with KWin GPU shader
+        toast_win.connect_show(|_| {
+            crate::kwin_glass_bridge::set_panel_rect(
+                crate::kwin_glass_bridge::SLOT_NOTIFICATION,
+                crate::kwin_glass_bridge::WIN_NOTIFICATION,
+                2,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                18.0,
+                1.0,
+                1.0,
+                0.0,
+                1.0,
+            );
+        });
+
         // Free toast child widgets & cached glass texture when hidden -> 0 idle RAM!
         {
             let tb_h = toast_box.clone();
             let tg_h = toast_glass.clone();
             toast_win.connect_hide(move |_| {
+                crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_NOTIFICATION);
                 while let Some(c) = tb_h.first_child() {
                     tb_h.remove(&c);
                 }

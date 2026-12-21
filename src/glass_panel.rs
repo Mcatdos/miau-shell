@@ -261,6 +261,7 @@ impl GlassPanel {
                             live: bool,
                             engine: GlassEngine,
                             is_drag: bool,
+                            kwin_gpu: bool,
                             dp: (f32, f32)|
              -> u64 {
                 let mut k = vis_ver
@@ -268,7 +269,8 @@ impl GlassPanel {
                     .wrapping_add((radius * 10.0).round() as i32 as u64)
                     .wrapping_add(if live { 1 } else { 0 } << 48)
                     .wrapping_add(if engine == GlassEngine::Yoshuke123 { 1 } else { 0 } << 50)
-                    .wrapping_add(if is_drag { 1 } else { 0 } << 52);
+                    .wrapping_add(if is_drag { 1 } else { 0 } << 52)
+                    .wrapping_add(if kwin_gpu { 1 } else { 0 } << 54);
                 if is_drag {
                     let qx = (dp.0 / 4.0).round() as i32 as u64;
                     let qy = (dp.1 / 4.0).round() as i32 as u64;
@@ -288,12 +290,14 @@ impl GlassPanel {
                         s.config.live_backdrop_enabled,
                         s.config.glass_engine,
                         drag_v.get(),
+                        crate::kwin_glass_bridge::is_kwin_gpu_active(),
                         dpos_v.get(),
                     )
                 },
                 move |w, h| {
                     let o = opts_r.get();
                     let is_drag = drag_r.get();
+                    let kwin_gpu = crate::kwin_glass_bridge::is_kwin_gpu_active();
                     let dp = dpos_r.get();
                     let mut st = st_r.borrow_mut();
                     let engine = st.config.glass_engine;
@@ -303,8 +307,15 @@ impl GlassPanel {
                         st.config.live_backdrop_enabled,
                         engine,
                         is_drag,
+                        kwin_gpu,
                         dp,
                     );
+
+                    // When native KWin 6 GPU Liquid Glass plugin is active, KWin's GLSL shader
+                    // renders real-time 60/120 FPS refraction behind this window -> 0 CPU, 0 RAM!
+                    if kwin_gpu {
+                        return (ver, None);
+                    }
 
                     let lg_type = st.config.type_for(o.surface).cloned();
                     let yosh_cfg = st.config.yoshuke.clone();
@@ -485,6 +496,9 @@ impl GlassPanel {
     /// Updates corner radius dynamically (e.g. pill vs full-width flat taskbar) and refreshes CSS + rim.
     pub fn set_radius(&self, radius: f32) {
         let mut o = self.opts.get();
+        if o.surface == Surface::Taskbar {
+            crate::kwin_glass_bridge::set_dock_radius(radius);
+        }
         if (o.radius - radius).abs() > 0.25 {
             o.radius = radius;
             self.opts.set(o);
@@ -496,7 +510,11 @@ impl GlassPanel {
     pub fn sync_style(&self) {
         let o = self.opts.get();
         let is_drag = self.dragging.get();
-        let (blur_on, blur_px) = if is_drag {
+        let kwin_gpu = crate::kwin_glass_bridge::is_kwin_gpu_active();
+        if kwin_gpu {
+            self.surface_widget.clear_cache();
+        }
+        let (blur_on, blur_px) = if is_drag || kwin_gpu {
             (false, 0u32)
         } else {
             let st = self.state.borrow();

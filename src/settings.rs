@@ -463,6 +463,82 @@ pub fn build_settings_window(
             eng_hint.set_margin_bottom(6);
             col_c.append(&eng_hint);
 
+            // 1c. Live KWin 6 GPU Liquid Glass plugin status + 1-click install/update/reload
+            {
+                let status = crate::kwin_glass_bridge::check_kwin_plugin_status();
+                let kwin_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                kwin_row.set_margin_bottom(8);
+                let (status_txt, btn_label) = match &status {
+                    crate::kwin_glass_bridge::KwinPluginStatus::Active(ver) => (
+                        format!(
+                            "GPU KWin {ver}: Activo (refracción real a 60/120 FPS · 0% CPU)"
+                        ),
+                        "Recompilar",
+                    ),
+                    crate::kwin_glass_bridge::KwinPluginStatus::NeedsUpdate {
+                        kwin_ver,
+                        plugin_ver,
+                    } => (
+                        format!(
+                            "KWin actualizado ({plugin_ver} → {kwin_ver}): requiere recompilar plugin GPU"
+                        ),
+                        "Actualizar ahora",
+                    ),
+                    crate::kwin_glass_bridge::KwinPluginStatus::InstalledInactive(ver) => (
+                        format!(
+                            "Plugin GPU KWin {ver} instalado pero inactivo (usando respaldo)"
+                        ),
+                        "Activar GPU",
+                    ),
+                    crate::kwin_glass_bridge::KwinPluginStatus::NotInstalled(ver) => (
+                        format!(
+                            "Plugin GPU KWin {ver} no instalado (usando respaldo)"
+                        ),
+                        "Instalar GPU",
+                    ),
+                };
+                let st_lbl = gtk4::Label::new(Some(&status_txt));
+                st_lbl.add_css_class("settings-subtext");
+                st_lbl.set_halign(gtk4::Align::Start);
+                st_lbl.set_hexpand(true);
+                st_lbl.set_wrap(true);
+                kwin_row.append(&st_lbl);
+
+                let act_btn = gtk4::Button::with_label(btn_label);
+                act_btn.add_css_class("chip-btn");
+                if !matches!(
+                    status,
+                    crate::kwin_glass_bridge::KwinPluginStatus::Active(_)
+                ) {
+                    act_btn.add_css_class("chip-selected");
+                }
+                let st_u = state_c.clone();
+                let reb_u = trigger_rebuild.clone();
+                let is_inactive = matches!(
+                    status,
+                    crate::kwin_glass_bridge::KwinPluginStatus::InstalledInactive(_)
+                );
+                act_btn.connect_clicked(move |b| {
+                    b.set_sensitive(false);
+                    if is_inactive && crate::kwin_glass_bridge::try_load_kwin_effect() {
+                        crate::kwin_glass_bridge::sync_config(&st_u.borrow().config);
+                        notify_visual_change(&st_u);
+                        reb_u();
+                        return;
+                    }
+                    b.set_label("Compilando...");
+                    let st_d = st_u.clone();
+                    let reb_d = reb_u.clone();
+                    crate::kwin_glass_bridge::spawn_kwin_plugin_updater(move |_ok| {
+                        crate::kwin_glass_bridge::sync_config(&st_d.borrow().config);
+                        notify_visual_change(&st_d);
+                        reb_d();
+                    });
+                });
+                kwin_row.append(&act_btn);
+                col_c.append(&kwin_row);
+            }
+
             // 2. Dark / Light veil switch
             let dark_row = make_switch_row("Modo oscuro (velo del cristal)", dark, {
                 let st = state_c.clone();

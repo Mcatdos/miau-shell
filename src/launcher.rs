@@ -227,8 +227,22 @@ pub fn build_launcher(
                 // 100% continuous frost even while tilting!)
                 glass_d.set_dragging(true);
             })),
-            Some(Rc::new(move |cx, cy| {
+            Some(Rc::new(move |cx, cy, w, h, sx, sy, rot| {
                 glass_f.update_drag_pos(cx, cy);
+                crate::kwin_glass_bridge::set_panel_rect(
+                    crate::kwin_glass_bridge::SLOT_LAUNCHER,
+                    crate::kwin_glass_bridge::WIN_LAUNCHER,
+                    1,
+                    cx as f32,
+                    cy as f32,
+                    w as f32,
+                    h as f32,
+                    26.0,
+                    sx as f32,
+                    sy as f32,
+                    rot as f32,
+                    1.0,
+                );
             })),
             Some(Rc::new(move |nx, ny| {
                 pos_s.set((nx, ny));
@@ -903,6 +917,7 @@ pub fn build_launcher(
         let st_h = state.clone();
         win.connect_hide(move |_| {
             bub_h.cancel_anim();
+            crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_LAUNCHER);
             vb_h.set_opacity(1.0);
             vb_h.set_can_target(true);
             pic_h.set_visible(false);

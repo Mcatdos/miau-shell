@@ -178,8 +178,22 @@ impl QuickPanel {
                 Some(Rc::new(move || {
                     glass_d.set_dragging(true);
                 })),
-                Some(Rc::new(move |cx, cy| {
+                Some(Rc::new(move |cx, cy, w, h, sx, sy, rot| {
                     glass_f.update_drag_pos(cx, cy);
+                    crate::kwin_glass_bridge::set_panel_rect(
+                        crate::kwin_glass_bridge::SLOT_QUICK_PANEL,
+                        crate::kwin_glass_bridge::WIN_QUICK_PANEL,
+                        2,
+                        cx as f32,
+                        cy as f32,
+                        w as f32,
+                        h as f32,
+                        22.0,
+                        sx as f32,
+                        sy as f32,
+                        rot as f32,
+                        1.0,
+                    );
                 })),
                 Some(Rc::new(move |nx, ny| {
                     anc_s.set((nx.round() as i32, ny.round() as i32));
@@ -295,6 +309,7 @@ impl QuickPanel {
             let glass_h = glass.clone();
             win.connect_hide(move |_| {
                 st_h.borrow_mut().quick_panel_visible = false;
+                crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_QUICK_PANEL);
                 while let Some(c) = body_h.first_child() {
                     body_h.remove(&c);
                 }

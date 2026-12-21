@@ -86,6 +86,27 @@ impl WindowPreviewPopup {
         glass.set_content(&root_box);
         win.set_child(Some(&glass.overlay));
 
+        // Sync WindowPreview full-window glass slot with KWin GPU shader
+        win.connect_show(|_| {
+            crate::kwin_glass_bridge::set_panel_rect(
+                crate::kwin_glass_bridge::SLOT_PREVIEW,
+                crate::kwin_glass_bridge::WIN_PREVIEW,
+                2,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                18.0,
+                1.0,
+                1.0,
+                0.0,
+                1.0,
+            );
+        });
+        win.connect_hide(|_| {
+            crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_PREVIEW);
+        });
+
         let popup = Self {
             win: win.clone(),
             glass: glass.clone(),

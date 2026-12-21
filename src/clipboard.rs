@@ -749,8 +749,22 @@ impl ClipboardPopup {
                 Some(Rc::new(move || {
                     glass_d.set_dragging(true);
                 })),
-                Some(Rc::new(move |cx, cy| {
+                Some(Rc::new(move |cx, cy, w, h, sx, sy, rot| {
                     glass_f.update_drag_pos(cx, cy);
+                    crate::kwin_glass_bridge::set_panel_rect(
+                        crate::kwin_glass_bridge::SLOT_CLIPBOARD,
+                        crate::kwin_glass_bridge::WIN_CLIPBOARD,
+                        2,
+                        cx as f32,
+                        cy as f32,
+                        w as f32,
+                        h as f32,
+                        22.0,
+                        sx as f32,
+                        sy as f32,
+                        rot as f32,
+                        1.0,
+                    );
                 })),
                 Some(Rc::new(move |nx, ny| {
                     anc_s.set((nx.round() as i32, ny.round() as i32));
@@ -869,6 +883,7 @@ impl ClipboardPopup {
             let st_h = state.clone();
             win.connect_hide(move |_| {
                 st_h.borrow_mut().clipboard_visible = false;
+                crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_CLIPBOARD);
                 sync_dock_overlay(&st_h);
                 while let Some(c) = lb_h.first_child() {
                     lb_h.remove(&c);

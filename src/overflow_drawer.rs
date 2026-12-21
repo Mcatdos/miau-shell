@@ -143,8 +143,22 @@ impl OverflowDrawer {
                 Some(Rc::new(move || {
                     glass_d.set_dragging(true);
                 })),
-                Some(Rc::new(move |cx, cy| {
+                Some(Rc::new(move |cx, cy, w, h, sx, sy, rot| {
                     glass_f.update_drag_pos(cx, cy);
+                    crate::kwin_glass_bridge::set_panel_rect(
+                        crate::kwin_glass_bridge::SLOT_OVERFLOW,
+                        crate::kwin_glass_bridge::WIN_OVERFLOW,
+                        2,
+                        cx as f32,
+                        cy as f32,
+                        w as f32,
+                        h as f32,
+                        20.0,
+                        sx as f32,
+                        sy as f32,
+                        rot as f32,
+                        1.0,
+                    );
                 })),
                 Some(Rc::new(move |nx, ny| {
                     anc_s.set((nx.round() as i32, ny.round() as i32));
@@ -203,6 +217,7 @@ impl OverflowDrawer {
             let bub_h = bubble.clone();
             win.connect_hide(move |_| {
                 bub_h.cancel_anim();
+                crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_OVERFLOW);
                 glass_h.set_dragging(false);
                 while let Some(c) = cb_h.first_child() {
                     cb_h.remove(&c);

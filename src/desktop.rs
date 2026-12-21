@@ -22,6 +22,7 @@ struct DesktopWidgetItem {
     id: String,
     w: f64,
     h: f64,
+    radius: f32,
     is_note: bool,
     overlay: gtk4::Overlay,
     glass: GlassSurface,
@@ -30,9 +31,11 @@ struct DesktopWidgetItem {
 }
 
 struct BubbleDragState {
+    widget_idx: usize,
     widget_id: String,
     w: f64,
     h: f64,
+    radius: f32,
     overlay: gtk4::Overlay,
     glass: GlassSurface,
     pos: Rc<RefCell<(f64, f64)>>,
@@ -93,7 +96,30 @@ pub fn build_desktop(
         win.set_keyboard_mode(KeyboardMode::OnDemand);
     }
 
-    let overlay = gtk4::Overlay::new();
+    // Dedicated transparent Layer::Bottom window for Desktop Widgets so they sit cleanly
+    // ABOVE the Layer::Background wallpaper (allowing KWin's GPU shader to refract the
+    // full-resolution wallpaper at 60/120 FPS!) and BELOW all normal application windows!
+    let widgets_win = gtk4::Window::builder()
+        .application(app)
+        .title("MiauShell Widgets")
+        .decorated(false)
+        .build();
+    widgets_win.set_hide_on_close(true);
+    widgets_win.add_css_class("transparent-window");
+    if gtk4_layer_shell::is_supported() {
+        widgets_win.init_layer_shell();
+        if let Some(m) = monitor {
+            widgets_win.set_monitor(Some(m));
+        }
+        widgets_win.set_namespace(Some("miau-widgets"));
+        widgets_win.set_layer(Layer::Bottom);
+        widgets_win.set_anchor(Edge::Top, true);
+        widgets_win.set_anchor(Edge::Bottom, true);
+        widgets_win.set_anchor(Edge::Left, true);
+        widgets_win.set_anchor(Edge::Right, true);
+        widgets_win.set_exclusive_zone(-1);
+        widgets_win.set_keyboard_mode(KeyboardMode::OnDemand);
+    }
 
     // 1. Fullscreen GPU-direct Wallpaper surface via gtk4::Picture (ZERO 4 MiB Cairo surface,
     //    ZERO 3 MiB duplicate copy — shares `BackdropPyramid.sharp`'s `glib::Bytes` directly!)
@@ -104,12 +130,12 @@ pub fn build_desktop(
     wall_pic.set_content_fit(gtk4::ContentFit::Fill);
     let last_wall_ver = Rc::new(Cell::new(0u64));
 
-    // 2. Draggable desktop widgets canvas
+    // 2. Draggable desktop widgets canvas (inside Layer::Bottom `widgets_win`)
     let canvas = gtk4::Fixed::new();
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
 
-    // 3. Left-click on wallpaper dismisses any open context menu
+    // 3. Left-click on empty desktop dismisses any open context menu
     {
         let left_click = gtk4::GestureClick::new();
         left_click.set_button(1);
@@ -117,7 +143,7 @@ pub fn build_desktop(
         left_click.connect_pressed(move |_, _, _, _| {
             menu_h.hide();
         });
-        wall_pic.add_controller(left_click);
+        canvas.add_controller(left_click);
     }
 
     // 4. Right-click desktop context menu (PlasmaShell style + Liquid Glass!)
@@ -211,7 +237,7 @@ pub fn build_desktop(
             ];
             menu_d.show_at(x as i32, y as i32, false, entries);
         });
-        wall_pic.add_controller(right_click);
+        canvas.add_controller(right_click);
     }
 
     // Rebuild all desktop widgets on canvas + registry for VSync GPU 60 FPS bubble drag physics!
@@ -244,8 +270,8 @@ pub fn build_desktop(
                 }
 
                 let items = items_b.borrow();
-                let mut picked = None;
-                for it in items.iter().rev() {
+                let mut picked: Option<(usize, f64, f64, &DesktopWidgetItem)> = None;
+                for (idx, it) in items.iter().enumerate().rev() {
                     let (px, py) = *it.pos.borrow();
                     if x >= px && x <= px + it.w && y >= py && y <= py + it.h {
                         // Don't hijack clicks on the top-right close button `×`
@@ -258,16 +284,18 @@ pub fn build_desktop(
                             g.set_state(gtk4::EventSequenceState::Denied);
                             return;
                         }
-                        picked = Some((px, py, it));
+                        picked = Some((idx, px, py, it));
                         break;
                     }
                 }
 
-                if let Some((px, py, it)) = picked {
+                if let Some((idx, px, py, it)) = picked {
                     *bs_b.borrow_mut() = Some(BubbleDragState {
+                        widget_idx: idx,
                         widget_id: it.id.clone(),
                         w: it.w,
                         h: it.h,
+                        radius: it.radius,
                         overlay: it.overlay.clone(),
                         glass: it.glass.clone(),
                         pos: it.pos.clone(),
@@ -421,12 +449,27 @@ pub fn build_desktop(
                                 .translate(&gtk4::graphene::Point::new(-hw, -hh));
                             canvas_ref.set_child_transform(&bs.overlay, Some(&xform));
 
-                            // Live Liquid Glass refraction throttled to ~55ms at 0.35x scale (<0.25 ms!)
-                            // so background refraction updates smoothly while GPU motion stays locked 60 FPS!
-                            let now = Instant::now();
-                            if now.duration_since(bs.last_glass_draw) >= Duration::from_millis(55) {
-                                bs.last_glass_draw = now;
-                                bs.glass.queue_draw();
+                            if crate::kwin_glass_bridge::is_kwin_gpu_active() {
+                                // Real-time 60/120 FPS native KWin GPU refraction (150 ns SHM write, 0% CPU!)
+                                crate::kwin_glass_bridge::update_desktop_widget_slot(
+                                    bs.widget_idx,
+                                    bs.cur_x as f32,
+                                    bs.cur_y as f32,
+                                    bs.w as f32,
+                                    bs.h as f32,
+                                    bs.radius,
+                                    bs.sx as f32,
+                                    bs.sy as f32,
+                                    bs.rot as f32,
+                                );
+                            } else {
+                                // Fallback: CPU refraction throttled to ~55ms at 0.35x scale
+                                let now = Instant::now();
+                                if now.duration_since(bs.last_glass_draw) >= Duration::from_millis(55)
+                                {
+                                    bs.last_glass_draw = now;
+                                    bs.glass.queue_draw();
+                                }
                             }
 
                             if !bs.holding {
@@ -443,6 +486,17 @@ pub fn build_desktop(
                                     bs.cur_y = bs.target_y;
                                     *bs.pos.borrow_mut() = (bs.cur_x, bs.cur_y);
                                     canvas_ref.move_(&bs.overlay, bs.cur_x, bs.cur_y);
+                                    crate::kwin_glass_bridge::update_desktop_widget_slot(
+                                        bs.widget_idx,
+                                        bs.cur_x as f32,
+                                        bs.cur_y as f32,
+                                        bs.w as f32,
+                                        bs.h as f32,
+                                        bs.radius,
+                                        1.0,
+                                        1.0,
+                                        0.0,
+                                    );
                                     bs.overlay.remove_css_class("desktop-widget-bubble");
                                     bs.dragging_flag.set(false);
                                     bs.glass.queue_draw();
@@ -511,25 +565,41 @@ pub fn build_desktop(
             items_c.borrow_mut().clear();
 
             let widgets_list = state_w.borrow().config.desktop_widgets.clone();
+            let mut shm_rects = Vec::with_capacity(widgets_list.len());
             for wcfg in widgets_list {
                 let item = build_single_desktop_widget(&wcfg, state_w.clone());
                 canvas_c.put(&item.overlay, wcfg.x, wcfg.y);
+                shm_rects.push(crate::kwin_glass_bridge::MiauGlassRect {
+                    win_id: crate::kwin_glass_bridge::WIN_WIDGETS,
+                    surface_idx: 3,
+                    x: wcfg.x as f32,
+                    y: wcfg.y as f32,
+                    w: item.w as f32,
+                    h: item.h as f32,
+                    radius: item.radius,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rot_deg: 0.0,
+                    alpha: 1.0,
+                    pad0: 0.0,
+                });
                 items_c.borrow_mut().push(item);
             }
+            crate::kwin_glass_bridge::set_desktop_widget_rects(&shm_rects);
         })
     };
 
     rebuild_widgets();
 
-    overlay.set_child(Some(&wall_pic));
-    overlay.add_overlay(&canvas);
-    win.set_child(Some(&overlay));
+    win.set_child(Some(&wall_pic));
+    widgets_win.set_child(Some(&canvas));
 
     // Register listeners
     {
         let wall_c = wall_pic.clone();
         let items_c = widget_items.clone();
         let win_c = win.clone();
+        let wwin_c = widgets_win.clone();
         let st_c = state.clone();
         let lver_c = last_wall_ver;
         let on_vis = Rc::new(move || {
@@ -538,16 +608,20 @@ pub fn build_desktop(
                 (st.config.dark, st.config.desktop_enabled, st.wallpaper_version)
             };
             win_c.set_visible(enabled);
+            wwin_c.set_visible(enabled);
             if !enabled {
                 wall_c.set_paintable(gtk4::gdk::Paintable::NONE);
                 lver_c.set(0);
+                crate::kwin_glass_bridge::set_desktop_widget_rects(&[]);
                 trim_heap();
                 return;
             }
             if dark {
                 win_c.remove_css_class("light-glass-text");
+                wwin_c.remove_css_class("light-glass-text");
             } else {
                 win_c.add_css_class("light-glass-text");
+                wwin_c.add_css_class("light-glass-text");
             }
             if lver_c.get() != wver {
                 let tex = st_c.borrow().backdrop.sharp.to_texture();
@@ -555,6 +629,9 @@ pub fn build_desktop(
                 lver_c.set(wver);
             }
             for it in items_c.borrow().iter() {
+                if crate::kwin_glass_bridge::is_kwin_gpu_active() {
+                    it.glass.clear_cache();
+                }
                 it.glass.queue_draw();
             }
         });
@@ -564,17 +641,25 @@ pub fn build_desktop(
         st.on_widgets_change.push(rebuild_widgets);
 
         let win_m = win.clone();
+        let wwin_m = widgets_win.clone();
         let st_m = state.clone();
         st.on_monitor_change.push(Rc::new(move |mon| {
             if gtk4_layer_shell::is_supported() {
                 let enabled = st_m.borrow().config.desktop_enabled;
                 win_m.set_visible(false);
+                wwin_m.set_visible(false);
                 win_m.set_monitor(Some(mon));
+                wwin_m.set_monitor(Some(mon));
                 if enabled {
                     win_m.present();
+                    wwin_m.present();
                 }
             }
         }));
+    }
+
+    if state.borrow().config.desktop_enabled {
+        widgets_win.present();
     }
 
     win
@@ -789,22 +874,33 @@ fn build_single_desktop_widget(
         } else {
             (cfg.w.min(cfg.h) as f32 * 0.32).clamp(32.0, 46.0)
         };
-        let key_of = |ver: u64, px: f64, py: f64, is_drag: bool| -> u64 {
+        let key_of = |ver: u64, px: f64, py: f64, is_drag: bool, kwin_gpu: bool| -> u64 {
             let mut h = ver.wrapping_mul(0x9e3779b97f4a7c15);
             h ^= (px.round() as i32 as u64).wrapping_mul(0xbf58476d1ce4e5b9);
             h = h.rotate_left(17) ^ (py.round() as i32 as u64).wrapping_mul(0x94d049bb133111eb);
-            h ^ if is_drag { 1 } else { 0 }
+            h ^ (if is_drag { 1 } else { 0 }) ^ (if kwin_gpu { 2 } else { 0 })
         };
         glass.set_renderer(
             move || {
                 let (px, py) = *pos_v.borrow();
-                key_of(st_v.borrow().visual_version, px, py, drag_v.get())
+                key_of(
+                    st_v.borrow().visual_version,
+                    px,
+                    py,
+                    drag_v.get(),
+                    crate::kwin_glass_bridge::is_kwin_gpu_active(),
+                )
             },
             move |width, height| {
                 let (px, py) = *pos_d.borrow();
                 let is_drag = drag_d.get();
+                let kwin_gpu = crate::kwin_glass_bridge::is_kwin_gpu_active();
                 let ver = st_d.borrow().visual_version;
-                let k = key_of(ver, px, py, is_drag);
+                let k = key_of(ver, px, py, is_drag, kwin_gpu);
+                if kwin_gpu {
+                    // KWin's GPU shader refracts the full-res wallpaper behind this widget at 60/120 FPS!
+                    return (k, None);
+                }
                 let tex = render_widget_glass(&st_d, px, py, width, height, radius, is_drag);
                 (k, Some(tex))
             },
@@ -1133,10 +1229,16 @@ fn build_single_desktop_widget(
     overlay.set_child(Some(&glass));
     overlay.add_overlay(&content);
 
+    let widget_radius = if matches!(cfg.kind, DesktopWidgetKind::AppShortcut { .. }) {
+        (cfg.w.min(cfg.h) as f32 * 0.36).clamp(28.0, 40.0)
+    } else {
+        (cfg.w.min(cfg.h) as f32 * 0.32).clamp(32.0, 46.0)
+    };
     DesktopWidgetItem {
         id: cfg.id.clone(),
         w: cfg.w as f64,
         h: cfg.h as f64,
+        radius: widget_radius,
         is_note: matches!(cfg.kind, DesktopWidgetKind::Note { .. }),
         overlay,
         glass,

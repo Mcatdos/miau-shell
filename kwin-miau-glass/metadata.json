@@ -1,0 +1,16 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "miau@local",
+                "Name": "MiauShell"
+            }
+        ],
+        "Category": "Appearance",
+        "Description": "Real-time 60/120 FPS GPU Liquid Glass refraction for MiauShell (MiauLiquidGlass & Liquid Glass de yoshuke123)",
+        "EnabledByDefault": true,
+        "Id": "miau_liquid_glass",
+        "License": "GPL-2.0-or-later",
+        "Name": "MiauShell Liquid Glass GPU"
+    }
+}

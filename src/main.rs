@@ -7,6 +7,7 @@ mod glass_panel;
 mod hotkey;
 mod icons;
 mod kwin_capture;
+mod kwin_glass_bridge;
 mod launcher;
 mod liquid_glass;
 mod notifications;
@@ -1448,6 +1449,30 @@ fn main() {
             context_menu::GlassContextMenu::new(app, shared.clone(), primary_mon.as_ref());
         let notif_center =
             notifications::NotificationCenter::new(app, shared.clone(), primary_mon.as_ref());
+
+        // Initialize KWin 6 real-time GPU Liquid Glass shared-memory bridge & version watcher!
+        kwin_glass_bridge::sync_config(&shared.borrow().config);
+        match kwin_glass_bridge::check_kwin_plugin_status() {
+            kwin_glass_bridge::KwinPluginStatus::InstalledInactive(_) => {
+                kwin_glass_bridge::try_load_kwin_effect();
+            }
+            kwin_glass_bridge::KwinPluginStatus::NeedsUpdate {
+                kwin_ver,
+                plugin_ver,
+            } => {
+                let _ = std::process::Command::new("notify-send")
+                    .args([
+                        "-a",
+                        "MiauShell",
+                        "KWin se actualizó — Liquid Glass GPU",
+                        &format!(
+                            "KWin ahora es {kwin_ver} (el plugin era {plugin_ver}). Abre Ajustes → Cristal para recompilarlo en 3s."
+                        ),
+                    ])
+                    .spawn();
+            }
+            _ => {}
+        }
         let quick_panel = quick_panel::QuickPanel::new(
             app,
             shared.clone(),
@@ -1810,6 +1835,18 @@ fn main() {
             state::trim_heap();
             glib::ControlFlow::Continue
         });
+
+        // Watch KWin GPU plugin live state (e.g. instant hot-switch after install or KWin upgrade!)
+        {
+            let st_kwin = shared.clone();
+            glib::timeout_add_seconds_local(5, move || {
+                if kwin_glass_bridge::refresh_kwin_plugin_active() {
+                    kwin_glass_bridge::sync_config(&st_kwin.borrow().config);
+                    state::notify_visual_change(&st_kwin);
+                }
+                glib::ControlFlow::Continue
+            });
+        }
 
         // Global Windows / Meta key tap + `Win + V` clipboard history listener
         let meta_listener = hotkey::MetaKeyListener::start();

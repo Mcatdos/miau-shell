@@ -1,0 +1,507 @@
+#include "miau_liquid_glass.h"
+#include "miau_shaders_gen.h"
+
+#include <kwin/core/rendertarget.h>
+#include <kwin/core/renderviewport.h>
+#include <kwin/opengl/glshadermanager.h>
+#include <kwin/opengl/glvertexbuffer.h>
+
+#include <QDebug>
+#include <QMatrix4x4>
+#include <QVector2D>
+#include <epoxy/gl.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+using namespace KWin;
+
+static constexpr float kPi = 3.14159265358979323846f;
+
+MiauLiquidGlassEffect::MiauLiquidGlassEffect()
+{
+    ensureShmMapped();
+}
+
+MiauLiquidGlassEffect::~MiauLiquidGlassEffect()
+{
+    if (m_shm && m_shm != MAP_FAILED) {
+        munmap(const_cast<MiauGlassShm *>(m_shm), sizeof(MiauGlassShm));
+        m_shm = nullptr;
+    }
+    if (m_shmFd >= 0) {
+        close(m_shmFd);
+        m_shmFd = -1;
+    }
+}
+
+bool MiauLiquidGlassEffect::supported()
+{
+    return effects && effects->isOpenGLCompositing();
+}
+
+bool MiauLiquidGlassEffect::ensureShmMapped()
+{
+    if (m_shm && m_shm != MAP_FAILED) {
+        return true;
+    }
+    int fd = shm_open(MIAU_GLASS_SHM_NAME, O_RDONLY, 0);
+    if (fd < 0) {
+        return false;
+    }
+    void *ptr = mmap(nullptr, sizeof(MiauGlassShm), PROT_READ, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+    m_shmFd = fd;
+    m_shm = reinterpret_cast<const volatile MiauGlassShm *>(ptr);
+    return true;
+}
+
+bool MiauLiquidGlassEffect::readSnapshot(MiauGlassShm &out) const
+{
+    if (!m_shm || m_shm == MAP_FAILED) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        uint32_t s1 = __atomic_load_n(&m_shm->seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) {
+            continue;
+        }
+        std::memcpy(&out, const_cast<const MiauGlassShm *>(m_shm), sizeof(MiauGlassShm));
+        uint32_t s2 = __atomic_load_n(&m_shm->seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2 && out.magic == MIAU_GLASS_MAGIC && out.version == MIAU_GLASS_VERSION) {
+            return out.enabled != 0 && out.owner_pid > 0 && out.rect_count > 0;
+        }
+    }
+    return false;
+}
+
+uint32_t MiauLiquidGlassEffect::identifyWindow(EffectWindow *w, const MiauGlassShm &snap) const
+{
+    if (!w || w->pid() != snap.owner_pid || w->isDeleted() || !w->isVisible()) {
+        return MIAU_WIN_NONE;
+    }
+    if (w->isDesktop()) {
+        return MIAU_WIN_NONE; // Wallpaper layer sits underneath miau-widgets
+    }
+    if (w->isDock()) {
+        return MIAU_WIN_DOCK;
+    }
+    const QString tag = (w->windowClass() + QLatin1Char(' ') + w->windowRole() + QLatin1Char(' ') + w->caption()).toLower();
+    if (tag.contains(QLatin1String("miau-launcher")) || tag.contains(QLatin1String("miaushell apps"))) {
+        return MIAU_WIN_LAUNCHER;
+    }
+    if (tag.contains(QLatin1String("miau-quick-panel")) || tag.contains(QLatin1String("quick panel"))) {
+        return MIAU_WIN_QUICK_PANEL;
+    }
+    if (tag.contains(QLatin1String("miau-clipboard")) || tag.contains(QLatin1String("portapapeles"))) {
+        return MIAU_WIN_CLIPBOARD;
+    }
+    if (tag.contains(QLatin1String("miau-overflow")) || tag.contains(QLatin1String("overflow"))) {
+        return MIAU_WIN_OVERFLOW;
+    }
+    if (tag.contains(QLatin1String("miau-shell-menu")) || tag.contains(QLatin1String("miaushell menu"))) {
+        return MIAU_WIN_CONTEXT_MENU;
+    }
+    if (tag.contains(QLatin1String("miau-window-preview")) || tag.contains(QLatin1String("window preview"))) {
+        return MIAU_WIN_PREVIEW;
+    }
+    if (tag.contains(QLatin1String("miau-notification")) || tag.contains(QLatin1String("notification"))) {
+        return MIAU_WIN_NOTIFICATION;
+    }
+    if (tag.contains(QLatin1String("miau-widgets")) || tag.contains(QLatin1String("miaushell widgets"))) {
+        return MIAU_WIN_WIDGETS;
+    }
+    return MIAU_WIN_NONE;
+}
+
+bool MiauLiquidGlassEffect::isActive() const
+{
+    return true;
+}
+
+void MiauLiquidGlassEffect::prePaintScreen(ScreenPrePaintData &data)
+{
+    ensureShmMapped();
+    m_frameSnapValid = readSnapshot(m_frameSnap);
+    if (m_frameSnapValid) {
+        // Expand screen repaint slightly around active glass rects that intersect damaged areas
+        // so live moving videos/scrolling behind glass always refract fresh background pixels!
+        const auto windows = effects->stackingOrder();
+        const uint32_t count = std::min<uint32_t>(m_frameSnap.rect_count, MIAU_MAX_RECTS);
+        for (EffectWindow *w : windows) {
+            const uint32_t wid = identifyWindow(w, m_frameSnap);
+            if (wid == MIAU_WIN_NONE) {
+                continue;
+            }
+            const RectF fg = w->frameGeometry();
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto &gr = m_frameSnap.rects[i];
+                if (gr.win_id != wid || gr.alpha <= 0.01f) {
+                    continue;
+                }
+                const double rw = gr.w > 0.5f ? gr.w : fg.width();
+                const double rh = gr.h > 0.5f ? gr.h : fg.height();
+                const double rx = gr.w > 0.5f ? (fg.x() + gr.x) : fg.x();
+                const double ry = gr.h > 0.5f ? (fg.y() + gr.y) : fg.y();
+                const Rect expanded(int(std::floor(rx - 32.0)),
+                                    int(std::floor(ry - 32.0)),
+                                    int(std::ceil(rw + 64.0)),
+                                    int(std::ceil(rh + 64.0)));
+                if (data.paint.intersects(expanded)) {
+                    data.paint |= expanded;
+                }
+            }
+        }
+    }
+    effects->prePaintScreen(data);
+}
+
+void MiauLiquidGlassEffect::prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data)
+{
+    if (m_frameSnapValid && identifyWindow(w, m_frameSnap) != MIAU_WIN_NONE) {
+        data.setTranslucent();
+    }
+    effects->prePaintWindow(view, w, data);
+}
+
+bool MiauLiquidGlassEffect::ensureShaders()
+{
+    if (m_glassShader && m_downShader && m_upShader) {
+        return true;
+    }
+    if (m_shadersFailed) {
+        return false;
+    }
+    const QByteArray hdr = epoxy_is_desktop_gl()
+        ? QByteArrayLiteral("#version 140\n")
+        : QByteArrayLiteral("#version 300 es\nprecision highp float;\n");
+
+    const QByteArray vert = hdr + QByteArray::fromRawData(kQuadVertSrc, std::strlen(kQuadVertSrc));
+    m_downShader = ShaderManager::instance()->loadShaderFromCode(
+        vert, hdr + QByteArray::fromRawData(kKawaseDownFragSrc, std::strlen(kKawaseDownFragSrc)));
+    m_upShader = ShaderManager::instance()->loadShaderFromCode(
+        vert, hdr + QByteArray::fromRawData(kKawaseUpFragSrc, std::strlen(kKawaseUpFragSrc)));
+    m_glassShader = ShaderManager::instance()->loadShaderFromCode(
+        vert, hdr + QByteArray::fromRawData(kLiquidGlassFragSrc, std::strlen(kLiquidGlassFragSrc)));
+
+    if (!m_downShader || !m_upShader || !m_glassShader) {
+        qWarning() << "[MiauLiquidGlass] Failed to compile one or more GLSL shaders!";
+        m_shadersFailed = true;
+        return false;
+    }
+    return true;
+}
+
+bool MiauLiquidGlassEffect::ensureBuffers(int w, int h)
+{
+    w = std::clamp(w, 8, 4096);
+    h = std::clamp(h, 8, 4096);
+    if (m_sharpTex && m_bufW >= w && m_bufH >= h && m_bufW <= w + 512 && m_bufH <= h + 512) {
+        return true;
+    }
+    const int allocW = (w + 63) & ~63;
+    const int allocH = (h + 63) & ~63;
+    const int hw = std::max(4, allocW / 2);
+    const int hh = std::max(4, allocH / 2);
+    const int qw = std::max(2, allocW / 4);
+    const int qh = std::max(2, allocH / 4);
+
+    auto makePair = [](int tw, int th, std::unique_ptr<GLTexture> &tex, std::unique_ptr<GLFramebuffer> &fbo) -> bool {
+        fbo.reset();
+        tex = GLTexture::allocate(GL_RGBA8, QSize(tw, th));
+        if (!tex) {
+            return false;
+        }
+        tex->setFilter(GL_LINEAR);
+        tex->setWrapMode(GL_CLAMP_TO_EDGE);
+        fbo = std::make_unique<GLFramebuffer>(tex.get());
+        return fbo && fbo->valid();
+    };
+
+    if (!makePair(allocW, allocH, m_sharpTex, m_sharpFbo) ||
+        !makePair(hw, hh, m_down1Tex, m_down1Fbo) ||
+        !makePair(qw, qh, m_down2Tex, m_down2Fbo) ||
+        !makePair(hw, hh, m_up1Tex, m_up1Fbo)) {
+        m_bufW = m_bufH = 0;
+        return false;
+    }
+    m_bufW = allocW;
+    m_bufH = allocH;
+    return true;
+}
+
+void MiauLiquidGlassEffect::renderPassQuad(GLFramebuffer *dstFbo, GLShader *shader, GLTexture *srcTex, float offset)
+{
+    GLFramebuffer::pushFramebuffer(dstFbo);
+    const QSize dstSz = dstFbo->size();
+    glViewport(0, 0, dstSz.width(), dstSz.height());
+
+    QMatrix4x4 mvp;
+    mvp.ortho(0.0f, float(dstSz.width()), float(dstSz.height()), 0.0f, -1.0f, 1.0f);
+
+    ShaderBinder binder(shader);
+    shader->setUniform("modelViewProjectionMatrix", mvp);
+    shader->setUniform("tex", 0);
+    shader->setUniform("halfpixel", QVector2D(0.5f / float(srcTex->width()), 0.5f / float(srcTex->height())));
+    shader->setUniform("offset", offset);
+
+    glActiveTexture(GL_TEXTURE0);
+    srcTex->bind();
+
+    const float w = float(dstSz.width());
+    const float h = float(dstSz.height());
+    const std::array<GLVertex2D, 6> verts = {{
+        {{0.0f, 0.0f}, {0.0f, 1.0f}},
+        {{w,    0.0f}, {1.0f, 1.0f}},
+        {{0.0f, h   }, {0.0f, 0.0f}},
+        {{w,    0.0f}, {1.0f, 1.0f}},
+        {{w,    h   }, {1.0f, 0.0f}},
+        {{0.0f, h   }, {0.0f, 0.0f}},
+    }};
+
+    GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
+    vbo->reset();
+    vbo->setVertices(verts);
+    vbo->render(GL_TRIANGLES);
+
+    srcTex->unbind();
+    GLFramebuffer::popFramebuffer();
+}
+
+void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
+                                            const RenderViewport &viewport,
+                                            EffectWindow *w,
+                                            const MiauGlassShm &snap,
+                                            const MiauGlassRect &gr)
+{
+    if (!ensureShaders()) {
+        return;
+    }
+
+    const RectF fg = w->frameGeometry();
+    const float rw = gr.w > 0.5f ? gr.w : float(fg.width());
+    const float rh = gr.h > 0.5f ? gr.h : float(fg.height());
+    if (rw < 4.0f || rh < 4.0f) {
+        return;
+    }
+    const float rx = gr.w > 0.5f ? (float(fg.x()) + gr.x) : float(fg.x());
+    const float ry = gr.h > 0.5f ? (float(fg.y()) + gr.y) : float(fg.y());
+    const float sx = std::clamp(gr.scale_x > 0.05f ? gr.scale_x : 1.0f, 0.5f, 1.5f);
+    const float sy = std::clamp(gr.scale_y > 0.05f ? gr.scale_y : 1.0f, 0.5f, 1.5f);
+    const float rotRad = gr.rot_deg * (kPi / 180.0f);
+
+    const float cx = rx + rw * 0.5f;
+    const float cy = ry + rh * 0.5f;
+    const float ca = std::abs(std::cos(rotRad));
+    const float sa = std::abs(std::sin(rotRad));
+    const float bw = (rw * 0.5f * sx) * ca + (rh * 0.5f * sy) * sa;
+    const float bh = (rw * 0.5f * sx) * sa + (rh * 0.5f * sy) * ca;
+
+    const float pad = 34.0f;
+    const Rect outLogical = viewport.renderRect().toAlignedRect();
+    const Rect rawCap(int(std::floor(cx - bw - pad)),
+                      int(std::floor(cy - bh - pad)),
+                      int(std::ceil(2.0f * (bw + pad))),
+                      int(std::ceil(2.0f * (bh + pad))));
+    const Rect capLogical = rawCap.intersected(outLogical);
+    if (capLogical.width() < 4 || capLogical.height() < 4) {
+        return;
+    }
+
+    const double dpr = viewport.scale();
+    const int capDevW = std::max(4, int(std::round(capLogical.width() * dpr)));
+    const int capDevH = std::max(4, int(std::round(capLogical.height() * dpr)));
+    if (!ensureBuffers(capDevW, capDevH)) {
+        return;
+    }
+
+    // Save GL state we touch
+    GLboolean prevBlend = glIsEnabled(GL_BLEND);
+    GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLint prevViewport[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+
+    // 1. Capture live VRAM background behind this glass panel (ZERO CPU copies!)
+    if (!m_sharpFbo->blitFromRenderTarget(renderTarget, viewport, capLogical, Rect(0, 0, capDevW, capDevH))) {
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        if (prevScissor) glEnable(GL_SCISSOR_TEST);
+        if (prevBlend) glEnable(GL_BLEND);
+        return;
+    }
+
+    // 2. Determine blur strength for active engine
+    const uint32_t sidx = std::min<uint32_t>(gr.surface_idx, 4);
+    const MiauSurfaceParams &sp = snap.surfaces[sidx];
+    float blurPx = 0.0f;
+    if (snap.engine == 1 && sp.use_liquid != 0) {
+        blurPx = std::clamp(snap.yoshuke.blur_radius, 0.0f, 32.0f);
+    } else if (sp.use_liquid != 0) {
+        blurPx = sp.frost < 0.04f ? 0.0f : std::clamp((2.0f + sp.frost * 26.0f) * (0.75f + 0.25f * snap.intensity), 0.0f, 32.0f);
+    } else {
+        blurPx = 14.0f;
+    }
+
+    GLTexture *blurOutTex = m_sharpTex.get();
+    if (blurPx >= 1.0f) {
+        const float off1 = std::clamp(blurPx * 0.14f, 0.5f, 3.2f);
+        const float off2 = std::clamp(blurPx * 0.22f, 0.7f, 4.5f);
+        // Scale down into half & quarter buffers (using only the active sub-region if buffer is larger)
+        renderPassQuad(m_down1Fbo.get(), m_downShader.get(), m_sharpTex.get(), off1);
+        renderPassQuad(m_down2Fbo.get(), m_downShader.get(), m_down1Tex.get(), off2);
+        renderPassQuad(m_up1Fbo.get(), m_upShader.get(), m_down2Tex.get(), off2);
+        blurOutTex = m_up1Tex.get();
+    }
+
+    // 3. Draw real-time GPU Liquid Glass directly onto KWin's renderTarget!
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    const float uMax = float(capDevW) / float(m_bufW);
+    const float vMax = float(capDevH) / float(m_bufH);
+    const float radius = (gr.radius < 0.0f) ? (rh * 0.5f) : std::clamp(gr.radius, 0.0f, std::min(rw, rh) * 0.5f);
+
+    ShaderBinder binder(m_glassShader.get());
+    GLShader *sh = m_glassShader.get();
+    sh->setUniform("modelViewProjectionMatrix", viewport.projectionMatrix());
+    sh->setUniform("u_sharp", 0);
+    sh->setUniform("u_blur", 1);
+
+    // Note: capture was blitted into [0..capDevW, 0..capDevH] inside m_bufW x m_bufH!
+    // Pass logical cap size and map UVs across the valid [0..uMax, 1-vMax..1] region cleanly
+    sh->setUniform("u_cap_size", QVector2D(float(capLogical.width()) / uMax, float(capLogical.height()) / vMax));
+    sh->setUniform("u_center", QVector2D(cx - float(capLogical.x()), cy - float(capLogical.y())));
+    sh->setUniform("u_half_size", QVector2D(rw * 0.5f, rh * 0.5f));
+    sh->setUniform("u_radius", radius);
+    sh->setUniform("u_scale", QVector2D(sx, sy));
+    sh->setUniform("u_rot_rad", rotRad);
+    sh->setUniform("u_alpha", std::clamp(gr.alpha, 0.0f, 1.0f));
+
+    sh->setUniform("u_engine", int(snap.engine));
+    sh->setUniform("u_use_liquid", int(sp.use_liquid));
+    sh->setUniform("u_dark", int(snap.dark));
+    sh->setUniform("u_passthrough", snap.passthrough_alpha);
+
+    // MiauLiquidGlass uniforms
+    sh->setUniform("u_bevel", sp.bevel);
+    sh->setUniform("u_profile", sp.profile);
+    sh->setUniform("u_thickness", sp.thickness);
+    sh->setUniform("u_rim", sp.rim);
+    sh->setUniform("u_refraction", sp.refraction);
+    sh->setUniform("u_frost", blurPx < 1.0f ? 0.0f : sp.frost);
+    sh->setUniform("u_rim_clear", sp.rim_clear);
+    sh->setUniform("u_chroma", sp.chroma);
+    sh->setUniform("u_specular", sp.specular);
+    sh->setUniform("u_shade", sp.shade);
+    sh->setUniform("u_saturation", sp.saturation);
+    sh->setUniform("u_tint", sp.tint);
+    sh->setUniform("u_ior", sp.ior);
+
+    // Liquid Glass de yoshuke123 uniforms
+    const MiauYoshukeParams &yp = snap.yoshuke;
+    sh->setUniform("u_y_max_z", yp.max_z);
+    sh->setUniform("u_y_disp_scale", yp.displacement_scale);
+    sh->setUniform("u_y_profile_n", yp.profile_shape_n);
+    sh->setUniform("u_y_ior", yp.ior);
+    sh->setUniform("u_y_chroma", yp.chroma_strength);
+    sh->setUniform("u_y_corner_smooth", yp.corner_smoothing);
+    sh->setUniform("u_y_rim_width", yp.rim_width);
+    sh->setUniform("u_y_rim_intensity", yp.rim_intensity);
+    sh->setUniform("u_y_rim_dir_pow", yp.rim_directional_power);
+    sh->setUniform("u_y_rim_pow", yp.rim_power);
+    sh->setUniform("u_y_specular", yp.specular_intensity);
+    sh->setUniform("u_y_shininess", yp.shininess);
+    sh->setUniform("u_y_sheen", yp.sheen_intensity);
+    sh->setUniform("u_y_light_deg", yp.light_angle_deg);
+    sh->setUniform("u_y_ao_intensity", yp.ao_intensity);
+    sh->setUniform("u_y_ao_radius", yp.ao_radius);
+    sh->setUniform("u_y_tint_strength", yp.tint_strength);
+    sh->setUniform("u_y_blur_mix", blurPx < 1.0f ? 0.0f : std::clamp(blurPx / 6.0f, 0.25f, 1.0f));
+    sh->setUniform("u_y_oklab_hl", int(yp.highlight_backdrop_color));
+    sh->setUniform("u_y_lens_flip", int(yp.lens_flip));
+
+    glActiveTexture(GL_TEXTURE0);
+    m_sharpTex->bind();
+    glActiveTexture(GL_TEXTURE1);
+    blurOutTex->bind();
+
+    const RectF dst = viewport.mapToRenderTarget(RectF(capLogical));
+    const float x0 = float(dst.left());
+    const float y0 = float(dst.top());
+    const float x1 = float(dst.right());
+    const float y1 = float(dst.bottom());
+
+    // blitFromRenderTarget writes capLogical into destination Rect(0, 0, capDevW, capDevH)
+    // where GL texcoord (0, 1) is top-left of m_bufW x m_bufH -> valid region is u in [0..uMax], v in [1-vMax..1]
+    const std::array<GLVertex2D, 6> verts = {{
+        {{x0, y0}, {0.0f, 1.0f}},
+        {{x1, y0}, {uMax, 1.0f}},
+        {{x0, y1}, {0.0f, 1.0f - vMax}},
+        {{x1, y0}, {uMax, 1.0f}},
+        {{x1, y1}, {uMax, 1.0f - vMax}},
+        {{x0, y1}, {0.0f, 1.0f - vMax}},
+    }};
+
+    GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
+    vbo->reset();
+    vbo->setVertices(verts);
+    vbo->render(GL_TRIANGLES);
+
+    glActiveTexture(GL_TEXTURE1);
+    blurOutTex->unbind();
+    glActiveTexture(GL_TEXTURE0);
+    m_sharpTex->unbind();
+
+    if (prevScissor) glEnable(GL_SCISSOR_TEST);
+    if (!prevBlend) glDisable(GL_BLEND);
+}
+
+bool MiauLiquidGlassEffect::drawWindow(const RenderTarget &renderTarget,
+                                       const RenderViewport &viewport,
+                                       EffectWindow *w,
+                                       int mask,
+                                       const Region &deviceRegion,
+                                       WindowPaintData &data)
+{
+    if (m_frameSnapValid) {
+        const uint32_t wid = identifyWindow(w, m_frameSnap);
+        if (wid != MIAU_WIN_NONE) {
+            const uint32_t count = std::min<uint32_t>(m_frameSnap.rect_count, MIAU_MAX_RECTS);
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto &gr = m_frameSnap.rects[i];
+                if (gr.win_id == wid && gr.alpha > 0.01f) {
+                    renderGlassRect(renderTarget, viewport, w, m_frameSnap, gr);
+                }
+            }
+        }
+    }
+    return effects->drawWindow(renderTarget, viewport, w, mask, deviceRegion, data);
+}
+
+class MiauLiquidGlassFactory : public KWin::EffectPluginFactory
+{
+    Q_OBJECT
+    Q_PLUGIN_METADATA(IID EffectPluginFactory_iid FILE "metadata.json")
+    Q_INTERFACES(KPluginFactory)
+
+public:
+    explicit MiauLiquidGlassFactory() = default;
+    ~MiauLiquidGlassFactory() override = default;
+
+    bool isSupported() const override { return MiauLiquidGlassEffect::supported(); }
+    bool enabledByDefault() const override { return true; }
+    KWin::Effect *createEffect() const override { return new MiauLiquidGlassEffect(); }
+};
+
+#include "miau_liquid_glass.moc"

@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Upgrade
+Operation = Install
+Type = Package
+Target = kwin
+
+[Action]
+Description = Recompilando plugin GPU Liquid Glass de MiauShell para la nueva versión de KWin...
+When = PostTransaction
+Exec = /home/miau/Documentos/geminerto/miau-shell/kwin-miau-glass/build-and-install.sh

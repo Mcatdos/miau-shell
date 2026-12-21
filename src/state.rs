@@ -416,6 +416,7 @@ pub fn schedule_config_save(state: &SharedState) {
 }
 
 pub fn notify_visual_change(state: &SharedState) {
+    crate::kwin_glass_bridge::sync_config(&state.borrow().config);
     state.borrow_mut().visual_version += 1;
     let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_change.clone();
     for cb in callbacks {

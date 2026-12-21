@@ -71,13 +71,16 @@ struct BubbleMotionState {
 /// Reusable VSync 60/120 FPS pure-GPU soap-bubble drag & pop-in controller for any
 /// Liquid Glass panel inside a fullscreen `gtk4::Fixed` container!
 /// Uses `Fixed::set_child_transform` -> ZERO CSS invalidation, ZERO layout reflow, 0% CPU when settled!
+/// Callback receiving live frame geometry `(x, y, w, h, scale_x, scale_y, rot_deg)`.
+pub type BubbleFrameCallback = Rc<dyn Fn(f64, f64, f64, f64, f64, f64, f64)>;
+
 #[derive(Clone)]
 pub struct BubbleDragHandle {
     fixed: gtk4::Fixed,
     panel: gtk4::Widget,
     pos: Rc<Cell<(f64, f64)>>,
     motion: Rc<RefCell<BubbleMotionState>>,
-    on_frame_pos: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
+    on_frame_pos: Rc<RefCell<Option<BubbleFrameCallback>>>,
     on_settle: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
 }
 
@@ -94,7 +97,7 @@ impl BubbleDragHandle {
         bounds_fn: impl Fn() -> (f64, f64) + 'static,
         hit_handle: impl Fn(f64, f64, f64, f64, f64, f64) -> bool + 'static,
         on_drag_start: Option<Rc<dyn Fn()>>,
-        on_frame_pos: Option<Rc<dyn Fn(f64, f64)>>,
+        on_frame_pos: Option<BubbleFrameCallback>,
         on_settle: Option<Rc<dyn Fn(f64, f64)>>,
     ) -> Self {
         let panel_w: gtk4::Widget = panel.clone().upcast();
@@ -370,7 +373,12 @@ impl BubbleDragHandle {
             !st.anim_running
         };
         self.pos.set((x, y));
-        self.apply_transform(x, y + 14.0, w.max(80.0), h.max(60.0), 0.92, 0.88, 0.0);
+        let w_s = w.max(80.0);
+        let h_s = h.max(60.0);
+        self.apply_transform(x, y + 14.0, w_s, h_s, 0.92, 0.88, 0.0);
+        if let Some(cb) = self.on_frame_pos.borrow().as_ref().cloned() {
+            cb(x, y + 14.0, w_s, h_s, 0.92, 0.88, 0.0);
+        }
         if start_loop {
             self.ensure_tick_loop();
         }
@@ -411,8 +419,8 @@ impl BubbleDragHandle {
         self.fixed.add_tick_callback(move |fixed_ref, clock| {
             enum FrameAction {
                 Stop,
-                Transform(gsk::Transform, f64, f64, bool),
-                Settled(f64, f64, bool),
+                Transform(gsk::Transform, f64, f64, f64, f64, f64, f64, f64),
+                Settled(f64, f64, f64, f64, bool),
             }
 
             let action = {
@@ -502,7 +510,7 @@ impl BubbleDragHandle {
                         pos_l.set((st.cur_x, st.cur_y));
                         let was_drag = st.engaged;
                         st.engaged = false;
-                        FrameAction::Settled(st.cur_x, st.cur_y, was_drag)
+                        FrameAction::Settled(st.cur_x, st.cur_y, st.w, st.h, was_drag)
                     } else {
                         let hw = (st.w * 0.5) as f32;
                         let hh = (st.h * 0.5) as f32;
@@ -517,24 +525,27 @@ impl BubbleDragHandle {
                         xform = xform
                             .scale(st.sx as f32, st.sy as f32)
                             .translate(&graphene::Point::new(-hw, -hh));
-                        FrameAction::Transform(xform, st.cur_x, st.cur_y, st.engaged)
+                        FrameAction::Transform(
+                            xform, st.cur_x, st.cur_y, st.w, st.h, st.sx, st.sy, st.rot,
+                        )
                     }
                 }
             };
 
             match action {
                 FrameAction::Stop => glib::ControlFlow::Break,
-                FrameAction::Transform(xform, cx, cy, engaged) => {
+                FrameAction::Transform(xform, cx, cy, w, h, sx, sy, rot) => {
                     fixed_ref.set_child_transform(&panel_l, Some(&xform));
-                    if engaged {
-                        if let Some(cb) = frame_l.borrow().as_ref().cloned() {
-                            cb(cx, cy);
-                        }
+                    if let Some(cb) = frame_l.borrow().as_ref().cloned() {
+                        cb(cx, cy, w, h, sx, sy, rot);
                     }
                     glib::ControlFlow::Continue
                 }
-                FrameAction::Settled(nx, ny, was_drag) => {
+                FrameAction::Settled(nx, ny, w, h, was_drag) => {
                     fixed_ref.move_(&panel_l, nx, ny);
+                    if let Some(cb) = frame_l.borrow().as_ref().cloned() {
+                        cb(nx, ny, w, h, 1.0, 1.0, 0.0);
+                    }
                     if was_drag {
                         if let Some(cb) = settle_l.borrow().as_ref().cloned() {
                             cb(nx, ny);
