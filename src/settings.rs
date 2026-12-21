@@ -1,6 +1,6 @@
 use crate::liquid_glass::{
-    blit_over, render_liquid_panel, DispMapCache, DockSectionsConfig, GlassMaterial, LgType,
-    SectionMode, Surface, CLASSIC_ID,
+    blit_over, render_liquid_panel, render_yoshuke_panel_scaled, DispMapCache, DockSectionsConfig,
+    GlassEngine, GlassMaterial, LgType, SectionMode, Surface, YoshukeGlassConfig, CLASSIC_ID,
 };
 use crate::plasma_import::{
     is_natsuki_pet_running, read_plasma_pinned_apps, trigger_natsuki_pirouette,
@@ -196,7 +196,7 @@ pub fn build_settings_window(
             pv.ensure_shapes(width as f32, height as f32);
             let pyramid = pv.ensure_backdrop(w, h, &st_c).clone();
 
-            let (lg_type, veil) = {
+            let (enabled, dark, engine, yosh_cfg, lg_type, veil) = {
                 let st = st_c.borrow();
                 let id = ed_c.borrow().clone();
                 let t = if st.config.enabled {
@@ -204,7 +204,14 @@ pub fn build_settings_window(
                 } else {
                     None
                 };
-                (t, st.config.veil_rgba(GlassMaterial::Thin))
+                (
+                    st.config.enabled,
+                    st.config.dark,
+                    st.config.glass_engine,
+                    st.config.yoshuke.clone(),
+                    t,
+                    st.config.veil_rgba(GlassMaterial::Thin),
+                )
             };
 
             let mut frame = pyramid.sharp.to_rgb_buf();
@@ -212,17 +219,34 @@ pub fn build_settings_window(
             for s in &shapes {
                 let l = s.cx - (s.w as f32) * 0.5;
                 let t = s.cy - (s.h as f32) * 0.5;
-                let panel = render_liquid_panel(
-                    &pyramid,
-                    l,
-                    t,
-                    s.w,
-                    s.h,
-                    s.r,
-                    lg_type.as_ref(),
-                    veil,
-                    &mut pv.disp_cache,
-                );
+                let panel = if enabled && engine == GlassEngine::Yoshuke123 {
+                    render_yoshuke_panel_scaled(
+                        &pyramid,
+                        l,
+                        t,
+                        s.w,
+                        s.h,
+                        s.r,
+                        &yosh_cfg,
+                        veil,
+                        dark,
+                        1.0,
+                        1.0,
+                        &mut pv.disp_cache,
+                    )
+                } else {
+                    render_liquid_panel(
+                        &pyramid,
+                        l,
+                        t,
+                        s.w,
+                        s.h,
+                        s.r,
+                        lg_type.as_ref(),
+                        veil,
+                        &mut pv.disp_cache,
+                    )
+                };
                 blit_over(&mut frame, &panel, l.round() as i32, t.round() as i32);
             }
             drop(pv);
@@ -394,6 +418,51 @@ pub fn build_settings_window(
             });
             col_c.append(&sw_row);
 
+            // 1b. Selector de motor de Liquid Glass: MiauLiquidGlass vs Liquid Glass de yoshuke123
+            let (cur_engine, yosh_snap) = {
+                let st = state_c.borrow();
+                (st.config.glass_engine, st.config.yoshuke.clone())
+            };
+            col_c.append(&make_section_label("Motor de Cristal Líquido"));
+            let engine_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            engine_row.set_margin_bottom(2);
+            for eng in GlassEngine::ALL {
+                let b = gtk4::Button::with_label(eng.label());
+                b.add_css_class("chip-btn");
+                b.set_hexpand(true);
+                if eng == cur_engine {
+                    b.add_css_class("chip-selected");
+                }
+                let st = state_c.clone();
+                let area = area_c.clone();
+                let reb = trigger_rebuild.clone();
+                b.connect_clicked(move |_| {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.config.glass_engine = eng;
+                        s.config.save();
+                    }
+                    notify_visual_change(&st);
+                    area.queue_draw();
+                    reb();
+                });
+                engine_row.append(&b);
+            }
+            col_c.append(&engine_row);
+            let eng_hint = gtk4::Label::new(Some(match cur_engine {
+                GlassEngine::MiauLiquidGlass => {
+                    "MiauLiquidGlass: motor óptico propio con perfiles, biseles y tipos por superficie."
+                }
+                GlassEngine::Yoshuke123 => {
+                    "Liquid Glass de yoshuke123 (ryohsuke1231/liquid-glass): esquinas squircle, domo superelíptico, borde Fresnel direccional, AO interior y reflejos Oklab."
+                }
+            }));
+            eng_hint.add_css_class("settings-hint");
+            eng_hint.set_halign(gtk4::Align::Start);
+            eng_hint.set_wrap(true);
+            eng_hint.set_margin_bottom(6);
+            col_c.append(&eng_hint);
+
             // 2. Dark / Light veil switch
             let dark_row = make_switch_row("Modo oscuro (velo del cristal)", dark, {
                 let st = state_c.clone();
@@ -556,8 +625,267 @@ pub fn build_settings_window(
             }
             col_c.append(&bg_chips);
 
-            // 5. Section: Tipo a editar
-            col_c.append(&make_section_label("Tipo a editar"));
+            if cur_engine == GlassEngine::Yoshuke123 {
+                // =========================================================================
+                // Liquid Glass de yoshuke123 (port fiel de ryohsuke1231/liquid-glass)
+                // =========================================================================
+                col_c.append(&make_section_label("Ajustes de Liquid Glass de yoshuke123"));
+
+                let reset_y_btn = gtk4::Button::with_label("Restaurar valores de yoshuke123");
+                reset_y_btn.add_css_class("chip-btn");
+                reset_y_btn.set_halign(gtk4::Align::Start);
+                reset_y_btn.set_margin_bottom(6);
+                {
+                    let st = state_c.clone();
+                    let pv = pv_c.clone();
+                    let area = area_c.clone();
+                    let reb = trigger_rebuild.clone();
+                    reset_y_btn.connect_clicked(move |_| {
+                        {
+                            let mut s = st.borrow_mut();
+                            s.config.yoshuke = YoshukeGlassConfig::default();
+                            s.config.save();
+                        }
+                        pv.borrow_mut().disp_cache.clear();
+                        notify_visual_change(&st);
+                        area.queue_draw();
+                        reb();
+                    });
+                }
+                col_c.append(&reset_y_btn);
+
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Desenfoque de fondo (blur_radius)",
+                    yosh_snap.blur_radius,
+                    0.0,
+                    32.0,
+                    0.5,
+                    " px",
+                    false,
+                    |y, v| y.blur_radius = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Tinte / opacidad interior (tint_strength)",
+                    yosh_snap.tint_strength,
+                    0.0,
+                    0.75,
+                    0.01,
+                    "",
+                    true,
+                    |y, v| y.tint_strength = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Grosor del domo (max_z)",
+                    yosh_snap.max_z,
+                    10.0,
+                    180.0,
+                    1.0,
+                    "",
+                    false,
+                    |y, v| y.max_z = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Escala de refracción (displacement_scale)",
+                    yosh_snap.displacement_scale,
+                    0.0,
+                    40.0,
+                    0.5,
+                    " px",
+                    false,
+                    |y, v| y.displacement_scale = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Perfil superelíptico N (profile_shape_n)",
+                    yosh_snap.profile_shape_n,
+                    1.2,
+                    8.0,
+                    0.1,
+                    "",
+                    false,
+                    |y, v| y.profile_shape_n = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Índice de refracción (IOR)",
+                    yosh_snap.ior,
+                    1.05,
+                    3.20,
+                    0.02,
+                    "",
+                    false,
+                    |y, v| y.ior = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Suavizado de esquinas squircle",
+                    yosh_snap.corner_smoothing,
+                    0.0,
+                    1.0,
+                    0.02,
+                    "",
+                    true,
+                    |y, v| y.corner_smoothing = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Intensidad del borde luminoso (rim_intensity)",
+                    yosh_snap.rim_intensity,
+                    0.0,
+                    2.0,
+                    0.02,
+                    "",
+                    true,
+                    |y, v| y.rim_intensity = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Ancho del borde luminoso (rim_width)",
+                    yosh_snap.rim_width,
+                    0.0,
+                    8.0,
+                    0.1,
+                    " px",
+                    false,
+                    |y, v| y.rim_width = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Ángulo de luz (light_angle_deg)",
+                    yosh_snap.light_angle_deg,
+                    0.0,
+                    360.0,
+                    2.0,
+                    "°",
+                    false,
+                    |y, v| y.light_angle_deg = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Sombra interior opuesta (ao_intensity)",
+                    yosh_snap.ao_intensity,
+                    0.0,
+                    1.0,
+                    0.02,
+                    "",
+                    true,
+                    |y, v| y.ao_intensity = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Radio de sombra interior (ao_radius)",
+                    yosh_snap.ao_radius,
+                    0.5,
+                    18.0,
+                    0.5,
+                    " px",
+                    false,
+                    |y, v| y.ao_radius = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Dispersión cromática (chroma_strength)",
+                    yosh_snap.chroma_strength,
+                    0.0,
+                    1.0,
+                    0.02,
+                    "",
+                    true,
+                    |y, v| y.chroma_strength = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Brillo especular (specular_intensity)",
+                    yosh_snap.specular_intensity,
+                    0.0,
+                    1.5,
+                    0.02,
+                    "",
+                    true,
+                    |y, v| y.specular_intensity = v,
+                );
+                add_yoshuke_slider(
+                    &col_c,
+                    &state_c,
+                    &area_c,
+                    "Resplandor de superficie (sheen_intensity)",
+                    yosh_snap.sheen_intensity,
+                    0.0,
+                    0.8,
+                    0.01,
+                    "",
+                    true,
+                    |y, v| y.sheen_intensity = v,
+                );
+                col_c.append(&make_switch_row(
+                    "Reflejos con el color del fondo (Oklab)",
+                    yosh_snap.highlight_backdrop_color,
+                    {
+                        let st = state_c.clone();
+                        let area = area_c.clone();
+                        move |on| {
+                            {
+                                let mut s = st.borrow_mut();
+                                s.config.yoshuke.highlight_backdrop_color = on;
+                                s.config.save();
+                            }
+                            notify_visual_change(&st);
+                            area.queue_draw();
+                        }
+                    },
+                ));
+                col_c.append(&make_switch_row(
+                    "Invertir lente (cóncavo hacia dentro)",
+                    yosh_snap.lens_flip,
+                    {
+                        let st = state_c.clone();
+                        let area = area_c.clone();
+                        move |on| {
+                            {
+                                let mut s = st.borrow_mut();
+                                s.config.yoshuke.lens_flip = on;
+                                s.config.save();
+                            }
+                            notify_visual_change(&st);
+                            area.queue_draw();
+                        }
+                    },
+                ));
+            } else {
+            // 5. Section: Tipo a editar (MiauLiquidGlass)
+            col_c.append(&make_section_label("MiauLiquidGlass — Tipo a editar"));
             let type_chips = gtk4::FlowBox::new();
             type_chips.set_selection_mode(gtk4::SelectionMode::None);
             type_chips.set_row_spacing(6);
@@ -903,6 +1231,7 @@ pub fn build_settings_window(
                 row.append(&dd);
                 col_c.append(&row);
             }
+            } // end MiauLiquidGlass vs Liquid Glass de yoshuke123
 
             // 8. Taskbar sizing, Desktop & KDE Icons section
             let (dock_icon, dock_pad, dock_w, dock_mb, show_titles, desktop_on, screen_w, kde_theme) = {
@@ -1905,6 +2234,70 @@ fn add_int_slider<F>(
         }
         schedule_config_save(&st_c);
         notify_layout_change(&st_c);
+    });
+    col.append(&scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_yoshuke_slider<F>(
+    col: &gtk4::Box,
+    state: &SharedState,
+    preview_area: &gtk4::DrawingArea,
+    label: &str,
+    cur: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    unit: &str,
+    pct: bool,
+    setter: F,
+) where
+    F: Fn(&mut YoshukeGlassConfig, f32) + 'static,
+{
+    let unit_s = unit.to_string();
+    let fmt = move |v: f32| -> String {
+        if pct {
+            format!("{} %", (v * 100.0).round() as i32)
+        } else if step >= 1.0 {
+            format!("{}{}", v.round() as i32, unit_s)
+        } else {
+            format!("{:.2}{}", v, unit_s)
+        }
+    };
+
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    header.set_margin_top(6);
+    let name_lbl = gtk4::Label::new(Some(label));
+    name_lbl.set_halign(gtk4::Align::Start);
+    name_lbl.set_hexpand(true);
+    name_lbl.set_wrap(true);
+    let val_lbl = gtk4::Label::new(Some(&fmt(cur)));
+    val_lbl.add_css_class("settings-value");
+    header.append(&name_lbl);
+    header.append(&val_lbl);
+    col.append(&header);
+
+    let scale = gtk4::Scale::with_range(
+        gtk4::Orientation::Horizontal,
+        min as f64,
+        max as f64,
+        step as f64,
+    );
+    scale.set_draw_value(false);
+    scale.set_value(cur as f64);
+
+    let st_c = state.clone();
+    let area_c = preview_area.clone();
+    scale.connect_value_changed(move |s| {
+        let v = s.value() as f32;
+        val_lbl.set_text(&fmt(v));
+        {
+            let mut st = st_c.borrow_mut();
+            setter(&mut st.config.yoshuke, v);
+        }
+        schedule_config_save(&st_c);
+        notify_visual_change(&st_c);
+        area_c.queue_draw();
     });
     col.append(&scale);
 }

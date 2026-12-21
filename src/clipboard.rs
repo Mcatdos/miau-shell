@@ -727,6 +727,8 @@ impl ClipboardPopup {
         let bubble = {
             let st_b = state.clone();
             let anc_s = anchor.clone();
+            let glass_d = glass.clone();
+            let glass_f = glass.clone();
             let glass_s = glass.clone();
             let st_s = state.clone();
             BubbleDragHandle::attach(
@@ -744,9 +746,15 @@ impl ClipboardPopup {
                 |x, y, cx, cy, pw, _ph| {
                     x >= cx && x <= cx + (pw - 86.0).max(160.0) && y >= cy && y <= cy + 56.0
                 },
-                None,
+                Some(Rc::new(move || {
+                    glass_d.set_dragging(true);
+                })),
+                Some(Rc::new(move |cx, cy| {
+                    glass_f.update_drag_pos(cx, cy);
+                })),
                 Some(Rc::new(move |nx, ny| {
                     anc_s.set((nx.round() as i32, ny.round() as i32));
+                    glass_s.set_dragging(false);
                     if !st_s.borrow().use_live_gpu_blur() {
                         glass_s.clear_cache();
                         glass_s.queue_draw();
@@ -865,6 +873,7 @@ impl ClipboardPopup {
                 while let Some(c) = lb_h.first_child() {
                     lb_h.remove(&c);
                 }
+                g_h.set_dragging(false);
                 g_h.clear_cache();
                 trim_heap();
             });

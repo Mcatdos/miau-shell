@@ -199,6 +199,120 @@ fn default_desktop_widgets() -> Vec<DesktopWidgetConfig> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassEngine {
+    MiauLiquidGlass,
+    Yoshuke123,
+}
+
+impl Default for GlassEngine {
+    fn default() -> Self {
+        Self::MiauLiquidGlass
+    }
+}
+
+impl GlassEngine {
+    pub const ALL: [GlassEngine; 2] = [GlassEngine::MiauLiquidGlass, GlassEngine::Yoshuke123];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            GlassEngine::MiauLiquidGlass => "MiauLiquidGlass",
+            GlassEngine::Yoshuke123 => "Liquid Glass de yoshuke123",
+        }
+    }
+}
+
+/// Faithful parameters from `ryohsuke1231/liquid-glass` (`shaders/glass.frag` + `gschema.xml`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct YoshukeGlassConfig {
+    #[serde(default = "yosh_max_z")]
+    pub max_z: f32,
+    #[serde(default = "yosh_disp_scale")]
+    pub displacement_scale: f32,
+    #[serde(default = "yosh_profile_n")]
+    pub profile_shape_n: f32,
+    #[serde(default = "yosh_ior")]
+    pub ior: f32,
+    #[serde(default = "yosh_chroma")]
+    pub chroma_strength: f32,
+    #[serde(default = "yosh_corner_smooth")]
+    pub corner_smoothing: f32,
+    #[serde(default = "yosh_rim_width")]
+    pub rim_width: f32,
+    #[serde(default = "yosh_rim_intensity")]
+    pub rim_intensity: f32,
+    #[serde(default = "yosh_rim_dir_pow")]
+    pub rim_directional_power: f32,
+    #[serde(default = "yosh_rim_pow")]
+    pub rim_power: f32,
+    #[serde(default = "yosh_spec")]
+    pub specular_intensity: f32,
+    #[serde(default = "yosh_shininess")]
+    pub shininess: f32,
+    #[serde(default = "yosh_sheen")]
+    pub sheen_intensity: f32,
+    #[serde(default = "yosh_light_angle")]
+    pub light_angle_deg: f32,
+    #[serde(default = "yosh_ao_intensity")]
+    pub ao_intensity: f32,
+    #[serde(default = "yosh_ao_radius")]
+    pub ao_radius: f32,
+    #[serde(default = "yosh_tint_strength")]
+    pub tint_strength: f32,
+    #[serde(default = "yosh_blur_radius")]
+    pub blur_radius: f32,
+    #[serde(default = "default_true")]
+    pub highlight_backdrop_color: bool,
+    #[serde(default)]
+    pub lens_flip: bool,
+}
+
+fn yosh_max_z() -> f32 { 88.0 }
+fn yosh_disp_scale() -> f32 { 10.5 }
+fn yosh_profile_n() -> f32 { 3.6 }
+fn yosh_ior() -> f32 { 2.40 }
+fn yosh_chroma() -> f32 { 0.08 }
+fn yosh_corner_smooth() -> f32 { 0.60 }
+fn yosh_rim_width() -> f32 { 2.3 }
+fn yosh_rim_intensity() -> f32 { 0.50 }
+fn yosh_rim_dir_pow() -> f32 { 1.9 }
+fn yosh_rim_pow() -> f32 { 3.0 }
+fn yosh_spec() -> f32 { 0.14 }
+fn yosh_shininess() -> f32 { 42.0 }
+fn yosh_sheen() -> f32 { 0.06 }
+fn yosh_light_angle() -> f32 { 230.0 }
+fn yosh_ao_intensity() -> f32 { 0.65 }
+fn yosh_ao_radius() -> f32 { 3.5 }
+fn yosh_tint_strength() -> f32 { 0.12 }
+fn yosh_blur_radius() -> f32 { 12.0 }
+
+impl Default for YoshukeGlassConfig {
+    fn default() -> Self {
+        Self {
+            max_z: yosh_max_z(),
+            displacement_scale: yosh_disp_scale(),
+            profile_shape_n: yosh_profile_n(),
+            ior: yosh_ior(),
+            chroma_strength: yosh_chroma(),
+            corner_smoothing: yosh_corner_smooth(),
+            rim_width: yosh_rim_width(),
+            rim_intensity: yosh_rim_intensity(),
+            rim_directional_power: yosh_rim_dir_pow(),
+            rim_power: yosh_rim_pow(),
+            specular_intensity: yosh_spec(),
+            shininess: yosh_shininess(),
+            sheen_intensity: yosh_sheen(),
+            light_angle_deg: yosh_light_angle(),
+            ao_intensity: yosh_ao_intensity(),
+            ao_radius: yosh_ao_radius(),
+            tint_strength: yosh_tint_strength(),
+            blur_radius: yosh_blur_radius(),
+            highlight_backdrop_color: true,
+            lens_flip: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LauncherSort {
     NameAsc,
     NameDesc,
@@ -406,6 +520,10 @@ pub struct ShellConfig {
     pub desktop_enabled: bool,
     #[serde(default = "default_desktop_widgets")]
     pub desktop_widgets: Vec<DesktopWidgetConfig>,
+    #[serde(default)]
+    pub glass_engine: GlassEngine,
+    #[serde(default)]
+    pub yoshuke: YoshukeGlassConfig,
     #[serde(default = "default_true")]
     pub live_backdrop_enabled: bool,
     #[serde(default = "default_live_passthrough")]
@@ -448,6 +566,8 @@ impl Default for ShellConfig {
             show_window_titles: false,
             desktop_enabled: true,
             desktop_widgets: default_desktop_widgets(),
+            glass_engine: GlassEngine::MiauLiquidGlass,
+            yoshuke: YoshukeGlassConfig::default(),
             live_backdrop_enabled: true,
             live_passthrough_alpha: default_live_passthrough(),
             launcher_x: None,
@@ -799,12 +919,328 @@ impl DispMap {
     }
 }
 
-/// Bounded FIFO-evicting cache of precomputed displacement maps (max 12 entries -> avoids
-/// cache thrashing across taskbar + launcher + quick panel + overflow + desktop widgets!).
+/// Compact 8-byte optical cell for `ryohsuke1231/liquid-glass` (`shaders/glass.frag` port).
+#[derive(Clone, Copy)]
+struct YoshukeCell {
+    /// Pixel displacement along X, quantized in 1/32 px units (`-1024..1024` px).
+    dx_q: i16,
+    /// Pixel displacement along Y, quantized in 1/32 px units.
+    dy_q: i16,
+    /// Combined rim + specular + idleRim + sheen light intensity (`0..255` -> `0.0..1.5`).
+    light_q: u8,
+    /// Opposite-side inner AO darkening factor (`0..255` -> `0.0..1.0`).
+    ao_q: u8,
+    /// Edge bevel curvature factor (`0..255` -> `0.0..1.0`).
+    edge_q: u8,
+    /// Continuous squircle coverage alpha (`0..255`).
+    aa_q: u8,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct YoshukeKey {
+    w: u32,
+    h: u32,
+    radius_q: i32,
+    max_z_q: i32,
+    disp_q: i32,
+    n_q: i32,
+    ior_q: i32,
+    cs_q: i32,
+    rw_q: i32,
+    ri_q: i32,
+    rdp_q: i32,
+    rp_q: i32,
+    sp_q: i32,
+    sh_q: i32,
+    sheen_q: i32,
+    ang_q: i32,
+    aoi_q: i32,
+    aor_q: i32,
+    flip: bool,
+}
+
+pub struct YoshukeMap {
+    cells: Vec<YoshukeCell>,
+}
+
+const YOSH_EDGE_LENS_BAND: f32 = 22.0;
+const YOSH_EDGE_LENS_FALLOFF: f32 = 2.4;
+const YOSH_EDGE_LENS_REACH: f32 = 96.0;
+
+#[inline(always)]
+fn smoothstep_f(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1.0e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Continuous squircle rounded-rectangle SDF (Figma/macOS Tahoe superellipse corners,
+/// faithful to `ryohsuke1231/liquid-glass` `sdRoundRect` + `cornerShape`).
+#[inline(always)]
+fn sd_yoshuke_round_rect(px: f32, py: f32, bx: f32, by: f32, r: f32, corner_exp: f32) -> f32 {
+    let qx = px.abs() - bx + r;
+    let qy = py.abs() - by + r;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let corner_dist = if (corner_exp - 2.0).abs() < 0.05 {
+        (ox * ox + oy * oy).sqrt()
+    } else if ox == 0.0 && oy == 0.0 {
+        0.0
+    } else {
+        (ox.powf(corner_exp) + oy.powf(corner_exp)).powf(1.0 / corner_exp)
+    };
+    corner_dist + qx.max(qy).min(0.0) - r
+}
+
+/// Closed-form unit outward gradient of `sd_yoshuke_round_rect` (`sdRoundRectDir` in `glass.frag`).
+#[inline(always)]
+fn sd_yoshuke_dir(px: f32, py: f32, bx: f32, by: f32, r: f32, corner_exp: f32) -> (f32, f32) {
+    let qx = px.abs() - bx + r;
+    let qy = py.abs() - by + r;
+    if qx.max(qy) < 0.0 {
+        return if qx > qy {
+            (if px >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+        } else {
+            (0.0, if py >= 0.0 { 1.0 } else { -1.0 })
+        };
+    }
+    let m = qx.max(qy).max(1.0e-6);
+    let ux = qx.max(0.0) / m;
+    let uy = qy.max(0.0) / m;
+    let p_exp = (corner_exp - 1.0).max(1.0);
+    let gx = ux.powf(p_exp) + 1.0e-6;
+    let gy = uy.powf(p_exp) + 1.0e-6;
+    let inv_len = 1.0 / (gx * gx + gy * gy).sqrt();
+    let sx = if px >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if py >= 0.0 { 1.0 } else { -1.0 };
+    (sx * gx * inv_len, sy * gy * inv_len)
+}
+
+impl YoshukeMap {
+    fn key_for(w: u32, h: u32, radius: f32, scale: f32, y: &YoshukeGlassConfig) -> YoshukeKey {
+        YoshukeKey {
+            w,
+            h,
+            radius_q: radius.round() as i32,
+            max_z_q: (y.max_z * scale * 10.0).round() as i32,
+            disp_q: (y.displacement_scale * scale * 20.0).round() as i32,
+            n_q: (y.profile_shape_n * 100.0).round() as i32,
+            ior_q: (y.ior * 100.0).round() as i32,
+            cs_q: (y.corner_smoothing * 100.0).round() as i32,
+            rw_q: (y.rim_width * scale * 50.0).round() as i32,
+            ri_q: (y.rim_intensity * 100.0).round() as i32,
+            rdp_q: (y.rim_directional_power * 50.0).round() as i32,
+            rp_q: (y.rim_power * 50.0).round() as i32,
+            sp_q: (y.specular_intensity * 100.0).round() as i32,
+            sh_q: y.shininess.round() as i32,
+            sheen_q: (y.sheen_intensity * 100.0).round() as i32,
+            ang_q: y.light_angle_deg.round() as i32,
+            aoi_q: (y.ao_intensity * 100.0).round() as i32,
+            aor_q: (y.ao_radius * scale * 20.0).round() as i32,
+            flip: y.lens_flip,
+        }
+    }
+
+    fn build(w: u32, h: u32, radius_in: f32, scale: f32, cfg: &YoshukeGlassConfig) -> Self {
+        let w = w.max(2);
+        let h = h.max(2);
+        let hx = w as f32 * 0.5;
+        let hy = h as f32 * 0.5;
+        let half_min = hx.min(hy);
+        let r = if radius_in < 0.0 {
+            hy
+        } else {
+            radius_in.clamp(0.0, half_min)
+        };
+        // Continuous squircle corner exponent (0.0 -> 2.0 circle, 0.6 -> 3.4 Apple squircle)
+        let cs = cfg.corner_smoothing.clamp(0.0, 1.0);
+        let corner_exp = 2.0 + cs * 2.4;
+
+        let lens_band = (YOSH_EDGE_LENS_BAND * scale).min(half_min).max(1.0);
+        let lens_scale = lens_band / (YOSH_EDGE_LENS_BAND * scale).max(1.0);
+        let z_scale = cfg.max_z.clamp(5.0, 220.0) * 0.14 * scale * lens_scale;
+        let n_shape = cfg.profile_shape_n.clamp(1.05, 10.0);
+        let eta = 1.0 / cfg.ior.clamp(1.05, 3.5);
+        let disp_scale = cfg.displacement_scale.clamp(0.0, 60.0) * scale;
+        let max_disp = (0.30 * (w.min(h) as f32)).min(YOSH_EDGE_LENS_REACH * scale);
+
+        let light_rad = cfg.light_angle_deg.to_radians();
+        let ldx = light_rad.cos();
+        let ldy = light_rad.sin();
+        let ldz = 0.38f32;
+        let l_inv = 1.0 / (ldx * ldx + ldy * ldy + ldz * ldz).sqrt();
+        let light_dir = (ldx * l_inv, ldy * l_inv, ldz * l_inv);
+
+        let safe_rim_w = (cfg.rim_width * scale).max(0.5);
+        let rim_on = if cfg.rim_width > 0.0005 { 1.0 } else { 0.0 };
+        let rim_pow = cfg.rim_power.clamp(0.5, 8.0);
+        let rim_dir_pow = cfg.rim_directional_power.clamp(1.0, 6.0);
+        let rim_int = cfg.rim_intensity.clamp(0.0, 2.5);
+        let spec_int = cfg.specular_intensity.clamp(0.0, 2.0);
+        let shininess = cfg.shininess.clamp(2.0, 128.0);
+        let sheen_int = cfg.sheen_intensity.clamp(0.0, 1.5);
+        let ao_int = cfg.ao_intensity.clamp(0.0, 1.0);
+        let ao_rad = (cfg.ao_radius * scale).max(0.5);
+        let smooth_zone = (1.0 * scale).max(0.8);
+        let grad_e = (w.min(h) as f32 / 560.0).clamp(0.45, 1.20);
+
+        let profile_h = |d_val: f32| -> f32 {
+            if d_val > smooth_zone {
+                return 0.0;
+            }
+            let t = ((-d_val).max(0.0) / lens_band).clamp(0.0, 1.0);
+            let inv_t = (1.0 - t).clamp(0.0, 1.0);
+            let inner = (1.0 - inv_t.powf(n_shape)).max(0.0);
+            let h_val = inner.powf(1.0 / n_shape) * z_scale;
+            let fade = 1.0 - smoothstep_f(-smooth_zone, smooth_zone, d_val);
+            h_val * fade
+        };
+
+        let flat_sheen = (light_dir.2.max(0.0).powf(1.65) * sheen_int).clamp(0.0, 1.5);
+        let flat_light_q = ((flat_sheen / 1.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let reach = lens_band.max(ao_rad).max(safe_rim_w * 2.5) + 4.0;
+
+        let mut cells = vec![
+            YoshukeCell {
+                dx_q: 0,
+                dy_q: 0,
+                light_q: flat_light_q,
+                ao_q: 0,
+                edge_q: 0,
+                aa_q: 255,
+            };
+            (w * h) as usize
+        ];
+
+        for y in 0..h {
+            let py = y as f32 + 0.5 - hy;
+            let qy = py.abs() - (hy - r);
+            let row_off = (y * w) as usize;
+            let in_middle = qy < -reach;
+            let x_ranges = if in_middle {
+                let edge = (reach as u32 + 2).min(w);
+                [(0, edge), (w.saturating_sub(edge), w)]
+            } else {
+                [(0, w), (w, w)]
+            };
+
+            for &(x_start, x_end) in &x_ranges {
+                for x in x_start..x_end {
+                    let px = x as f32 + 0.5 - hx;
+                    let d = sd_yoshuke_round_rect(px, py, hx, hy, r, corner_exp);
+                    let aa = (0.5 - d).clamp(0.0, 1.0);
+                    if aa <= 0.001 {
+                        cells[row_off + x as usize] = YoshukeCell {
+                            dx_q: 0,
+                            dy_q: 0,
+                            light_q: 0,
+                            ao_q: 0,
+                            edge_q: 0,
+                            aa_q: 0,
+                        };
+                        continue;
+                    }
+
+                    let depth = (-d).max(0.0);
+                    let (dir_x, dir_y) = sd_yoshuke_dir(px, py, hx, hy, r, corner_exp);
+                    let h_out = profile_h(d + grad_e);
+                    let h_in = profile_h(d - grad_e);
+                    let slope = (h_out - h_in) / (2.0 * grad_e);
+                    let lens_gx = dir_x * slope;
+                    let lens_gy = dir_y * slope;
+                    let (gx, gy) = if cfg.lens_flip {
+                        (-lens_gx, -lens_gy)
+                    } else {
+                        (lens_gx, lens_gy)
+                    };
+
+                    // Surface normals (light uses unflipped lens normal, refraction uses flipped if set)
+                    let ln_inv = 1.0 / (lens_gx * lens_gx + lens_gy * lens_gy + 1.0).sqrt();
+                    let lnx = -lens_gx * ln_inv;
+                    let lny = -lens_gy * ln_inv;
+                    let lnz = ln_inv;
+
+                    let n_inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
+                    let nx = -gx * n_inv;
+                    let ny = -gy * n_inv;
+                    let nz = n_inv;
+
+                    // Snell's law refraction for incoming ray I = (0, 0, -1)
+                    let cos_i = nz; // -dot(I, N) = nz
+                    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+                    let (dx_px, dy_px) = if k > 0.0 && d <= 0.0 {
+                        let coef = eta * cos_i - k.sqrt();
+                        let rx = coef * nx;
+                        let ry = coef * ny;
+                        let rz = -eta + coef * nz;
+                        let safe_z = (-rz).max(0.15);
+                        let edge_t = (1.0 - depth / lens_band).clamp(0.0, 1.0);
+                        let lens_shape = edge_t.powf(YOSH_EDGE_LENS_FALLOFF);
+                        let mut dpx = (rx / safe_z) * disp_scale * lens_shape * lens_scale;
+                        let mut dpy = (ry / safe_z) * disp_scale * lens_shape * lens_scale;
+                        let dlen = (dpx * dpx + dpy * dpy).sqrt();
+                        if dlen > max_disp && dlen > 1.0e-5 {
+                            let s = max_disp / dlen;
+                            dpx *= s;
+                            dpy *= s;
+                        }
+                        (dpx, dpy)
+                    } else {
+                        (0.0, 0.0)
+                    };
+
+                    // Exact ryohsuke1231 lighting equations (`glass.frag` lines 1462..1531)
+                    let edge_band = (1.0 - smoothstep_f(0.0, safe_rim_w, d.abs())) * rim_on;
+                    let rim_dot = (1.0 - lnz.max(0.0)).max(0.0);
+                    let rim_fresnel = rim_dot.powf(rim_pow);
+                    let n_dot_l = lnx * light_dir.0 + lny * light_dir.1 + lnz * light_dir.2;
+                    let light_mask = n_dot_l.abs().powf(rim_dir_pow);
+
+                    // Opposite-side inner AO (macOS Tahoe signature dark underside opposite the rim light!)
+                    let ao_mask = 1.0 - smoothstep_f(0.0, ao_rad, depth);
+                    let ao_val = (ao_mask * ao_int * (1.0 - light_mask)).clamp(0.0, 1.0);
+
+                    let rim_shape =
+                        (edge_band.powf(0.85) * 0.45 + rim_fresnel * 0.55) * edge_band;
+                    let final_rim = rim_shape * light_mask * rim_int;
+
+                    // Specular reflection of lightDir across lightNormal toward viewDir=(0,0,1)
+                    let refl_z = 2.0 * n_dot_l * lnz - light_dir.2;
+                    let spec_dot = refl_z.max(0.0);
+                    let spec_mask = (0.25 + 0.75 * aa) * (edge_band + aa * 0.65).clamp(0.0, 1.0);
+                    let specular_light = spec_dot.powf(shininess) * spec_int * spec_mask;
+
+                    let idle_rim = edge_band * 0.012;
+                    let sheen_facing = n_dot_l.max(0.0);
+                    let surface_sheen =
+                        sheen_facing.powf(1.65) * (1.0 - 0.45 * edge_band) * sheen_int;
+
+                    let added_light =
+                        (specular_light + final_rim + idle_rim + surface_sheen).clamp(0.0, 1.5);
+                    let edge_curv = ((1.0 - depth / lens_band).clamp(0.0, 1.0)).powf(2.0);
+
+                    cells[row_off + x as usize] = YoshukeCell {
+                        dx_q: (dx_px * 32.0).round().clamp(-32760.0, 32760.0) as i16,
+                        dy_q: (dy_px * 32.0).round().clamp(-32760.0, 32760.0) as i16,
+                        light_q: ((added_light / 1.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+                        ao_q: (ao_val * 255.0).round().clamp(0.0, 255.0) as u8,
+                        edge_q: (edge_curv * 255.0).round().clamp(0.0, 255.0) as u8,
+                        aa_q: (aa * 255.0).round().clamp(0.0, 255.0) as u8,
+                    };
+                }
+            }
+        }
+
+        Self { cells }
+    }
+}
+
+/// Bounded FIFO-evicting cache of precomputed displacement maps (max 6 entries per engine).
 #[derive(Default)]
 pub struct DispMapCache {
     maps: HashMap<DispKey, DispMap>,
     order: std::collections::VecDeque<DispKey>,
+    yoshuke_maps: HashMap<YoshukeKey, YoshukeMap>,
+    yoshuke_order: std::collections::VecDeque<YoshukeKey>,
 }
 
 impl DispMapCache {
@@ -839,11 +1275,45 @@ impl DispMapCache {
         &self.maps[&key]
     }
 
+    pub fn get_or_build_yoshuke(
+        &mut self,
+        w: u32,
+        h: u32,
+        radius: f32,
+        scale: f32,
+        cfg: &YoshukeGlassConfig,
+    ) -> &YoshukeMap {
+        let r = if radius < 0.0 {
+            (h as f32) * 0.5
+        } else {
+            radius.clamp(0.0, (w.min(h) as f32) * 0.5)
+        };
+        let key = YoshukeMap::key_for(w, h, r, scale, cfg);
+        if !self.yoshuke_maps.contains_key(&key) {
+            while self.yoshuke_maps.len() >= 6 {
+                if let Some(old_k) = self.yoshuke_order.pop_front() {
+                    self.yoshuke_maps.remove(&old_k);
+                } else {
+                    self.yoshuke_maps.clear();
+                    break;
+                }
+            }
+            let built = YoshukeMap::build(w, h, r, scale, cfg);
+            self.yoshuke_maps.insert(key, built);
+            self.yoshuke_order.push_back(key);
+        }
+        &self.yoshuke_maps[&key]
+    }
+
     pub fn clear(&mut self) {
         self.maps.clear();
         self.maps.shrink_to_fit();
         self.order.clear();
         self.order.shrink_to_fit();
+        self.yoshuke_maps.clear();
+        self.yoshuke_maps.shrink_to_fit();
+        self.yoshuke_order.clear();
+        self.yoshuke_order.shrink_to_fit();
     }
 }
 
@@ -1335,6 +1805,358 @@ pub fn render_optical_glass_overlay(
                 row_out[idx + 2] = (col[2] * 255.0).round() as u8;
                 row_out[idx + 3] = (aa * a * 255.0).round() as u8;
             }
+        }
+    }
+
+    out
+}
+
+/// Oklab color-space conversion & `backdropHighlight` faithfully ported from
+/// `ryohsuke1231/liquid-glass/shaders/glass.frag` (lines 809..864): keeps highlights tinted
+/// with the real hue behind the glass (`HIGHLIGHT_CHROMA_GAIN = 1.25`) instead of washing to grey!
+#[inline(always)]
+fn to_oklab(c: [f32; 3]) -> [f32; 3] {
+    let lr = c[0].max(0.0).powf(2.2);
+    let lg = c[1].max(0.0).powf(2.2);
+    let lb = c[2].max(0.0).powf(2.2);
+    let l = (0.41222147 * lr + 0.53633254 * lg + 0.05144599 * lb).max(0.0).cbrt();
+    let m = (0.21190350 * lr + 0.68069955 * lg + 0.10739696 * lb).max(0.0).cbrt();
+    let s = (0.08830246 * lr + 0.28171884 * lg + 0.62997870 * lb).max(0.0).cbrt();
+    [
+        0.21045426 * l + 0.79361779 * m - 0.00407205 * s,
+        1.97799850 * l - 2.42859221 * m + 0.45059371 * s,
+        0.02590404 * l + 0.78277177 * m - 0.80867577 * s,
+    ]
+}
+
+#[inline(always)]
+fn oklab_to_linear(lab: [f32; 3]) -> [f32; 3] {
+    let l = lab[0] + 0.39633778 * lab[1] + 0.21580376 * lab[2];
+    let m = lab[0] - 0.10556135 * lab[1] - 0.06385417 * lab[2];
+    let s = lab[0] - 0.08948418 * lab[1] - 1.29148555 * lab[2];
+    let l3 = l * l * l;
+    let m3 = m * m * m;
+    let s3 = s * s * s;
+    [
+        4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3,
+        -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
+        -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3,
+    ]
+}
+
+#[inline(always)]
+fn gamut_room(from: f32, delta: f32) -> f32 {
+    if delta > 1.0e-6 {
+        (1.0 - from) / delta
+    } else if delta < -1.0e-6 {
+        -from / delta
+    } else {
+        1.0
+    }
+}
+
+#[inline(always)]
+fn yoshuke_backdrop_highlight(base: [f32; 3], lit: [f32; 3], light: f32) -> [f32; 3] {
+    let mut lit_lab = to_oklab(lit);
+    let base_lab = to_oklab(base);
+    let mix_t = (light * 4.0).clamp(0.0, 1.0);
+    lit_lab[1] = lit_lab[1] + (base_lab[1] * 1.25 - lit_lab[1]) * mix_t;
+    lit_lab[2] = lit_lab[2] + (base_lab[2] * 1.25 - lit_lab[2]) * mix_t;
+
+    let from = [
+        lit[0].max(0.0).powf(2.2),
+        lit[1].max(0.0).powf(2.2),
+        lit[2].max(0.0).powf(2.2),
+    ];
+    let target = oklab_to_linear(lit_lab);
+    let delta = [target[0] - from[0], target[1] - from[1], target[2] - from[2]];
+    let t = gamut_room(from[0], delta[0])
+        .min(gamut_room(from[1], delta[1]))
+        .min(gamut_room(from[2], delta[2]))
+        .min(1.0)
+        .max(0.0);
+    let inv_g = 1.0 / 2.2;
+    [
+        (from[0] + delta[0] * t).clamp(0.0, 1.0).powf(inv_g),
+        (from[1] + delta[1] * t).clamp(0.0, 1.0).powf(inv_g),
+        (from[2] + delta[2] * t).clamp(0.0, 1.0).powf(inv_g),
+    ]
+}
+
+/// Full optical refraction renderer for **`Liquid Glass de yoshuke123`** (`ryohsuke1231/liquid-glass`):
+/// continuous squircle corners, fixed-band superellipse dome, Snell's-law refraction with `EDGE_LENS_FALLOFF`,
+/// dispersion, opposite-side inner AO, directional Fresnel rim, specular/sheen screen blend, and Oklab
+/// backdrop-colored highlights. Used for Settings preview, Desktop widgets, static wallpaper mode, and
+/// 0.35x ultra-fast 60 FPS drag glass!
+#[allow(clippy::too_many_arguments)]
+pub fn render_yoshuke_panel_scaled(
+    backdrop: &BackdropPyramid,
+    panel_x: f32,
+    panel_y: f32,
+    w: u32,
+    h: u32,
+    radius: f32,
+    cfg: &YoshukeGlassConfig,
+    veil_rgba: [f32; 4],
+    dark: bool,
+    interior_alpha: f32,
+    scale: f32,
+    cache: &mut DispMapCache,
+) -> ImageBuf {
+    let sc = scale.clamp(0.25, 1.0);
+    let rw = ((w as f32 * sc).round() as u32).max(2);
+    let rh = ((h as f32 * sc).round() as u32).max(2);
+    let inv_sc = 1.0 / sc;
+    let mut out = ImageBuf::new(rw, rh);
+    let interior_a = interior_alpha.clamp(0.05, 1.0);
+
+    let soft_sx = backdrop.soft.w as f32 / backdrop.sharp.w.max(1) as f32;
+    let soft_sy = backdrop.soft.h as f32 / backdrop.sharp.h.max(1) as f32;
+    let blur_sx = backdrop.blur.w as f32 / backdrop.sharp.w.max(1) as f32;
+    let blur_sy = backdrop.blur.h as f32 / backdrop.sharp.h.max(1) as f32;
+
+    let scaled_r = if radius < 0.0 { -1.0 } else { radius * sc };
+    let map = cache.get_or_build_yoshuke(rw, rh, scaled_r, sc, cfg);
+
+    let frost_amt = (cfg.blur_radius / 26.0).clamp(0.0, 1.0);
+    let chroma = cfg.chroma_strength.clamp(0.0, 1.0);
+    let tint_rgb = if dark {
+        [
+            veil_rgba[0] * 0.45 + 0.04,
+            veil_rgba[1] * 0.45 + 0.05,
+            veil_rgba[2] * 0.45 + 0.08,
+        ]
+    } else {
+        [
+            (veil_rgba[0] * 0.65 + 0.35).min(1.0),
+            (veil_rgba[1] * 0.65 + 0.35).min(1.0),
+            (veil_rgba[2] * 0.65 + 0.35).min(1.0),
+        ]
+    };
+    let tint_str = cfg.tint_strength.clamp(0.0, 0.85);
+    let hl_oklab = cfg.highlight_backdrop_color;
+    let interior_a_u8 = (interior_a * 255.0).round() as u8;
+
+    for y in 0..rh {
+        let sy = panel_y + (y as f32 + 0.5) * inv_sc;
+        let row = (y * rw) as usize;
+        let row_cells = &map.cells[row..row + rw as usize];
+        let row_out = &mut out.data[row * 4..(row + rw as usize) * 4];
+        for x in 0..rw as usize {
+            let cell = row_cells[x];
+            if cell.aa_q == 0 {
+                continue;
+            }
+            let sx = panel_x + (x as f32 + 0.5) * inv_sc;
+            let idx = x * 4;
+
+            // Fast interior path
+            if cell.dx_q == 0 && cell.dy_q == 0 && cell.ao_q == 0 && cell.light_q <= 2 {
+                let bg = sample_frosted(
+                    backdrop, sx, sy, soft_sx, soft_sy, blur_sx, blur_sy, frost_amt,
+                );
+                let col = mix3(bg, tint_rgb, tint_str);
+                row_out[idx] = (col[0].min(1.0) * 255.0) as u8;
+                row_out[idx + 1] = (col[1].min(1.0) * 255.0) as u8;
+                row_out[idx + 2] = (col[2].min(1.0) * 255.0) as u8;
+                row_out[idx + 3] = if cell.aa_q == 255 {
+                    interior_a_u8
+                } else {
+                    ((cell.aa_q as f32 * (1.0 / 255.0) * interior_a) * 255.0).round() as u8
+                };
+                continue;
+            }
+
+            let aa = cell.aa_q as f32 * (1.0 / 255.0);
+            let off_x = (cell.dx_q as f32 * (1.0 / 32.0)) * inv_sc;
+            let off_y = (cell.dy_q as f32 * (1.0 / 32.0)) * inv_sc;
+            let added_light = cell.light_q as f32 * (1.5 / 255.0);
+            let ao = cell.ao_q as f32 * (1.0 / 255.0);
+
+            let refracted = if chroma > 0.005 && (off_x * off_x + off_y * off_y) > 0.25 {
+                let cx = off_x * chroma;
+                let cy = off_y * chroma;
+                let cr = sample_frosted(
+                    backdrop,
+                    sx + off_x - cx,
+                    sy + off_y - cy,
+                    soft_sx,
+                    soft_sy,
+                    blur_sx,
+                    blur_sy,
+                    frost_amt,
+                )[0];
+                let cg = sample_frosted(
+                    backdrop,
+                    sx + off_x,
+                    sy + off_y,
+                    soft_sx,
+                    soft_sy,
+                    blur_sx,
+                    blur_sy,
+                    frost_amt,
+                )[1];
+                let cb = sample_frosted(
+                    backdrop,
+                    sx + off_x + cx,
+                    sy + off_y + cy,
+                    soft_sx,
+                    soft_sy,
+                    blur_sx,
+                    blur_sy,
+                    frost_amt,
+                )[2];
+                [cr, cg, cb]
+            } else {
+                sample_frosted(
+                    backdrop,
+                    sx + off_x,
+                    sy + off_y,
+                    soft_sx,
+                    soft_sy,
+                    blur_sx,
+                    blur_sy,
+                    frost_amt,
+                )
+            };
+
+            let mut base = mix3(refracted, tint_rgb, tint_str);
+            // Opposite-side inner AO
+            let ao_mul = (1.0 - ao).max(0.0);
+            base = [base[0] * ao_mul, base[1] * ao_mul, base[2] * ao_mul];
+
+            // Screen blend (never blows out white backgrounds)
+            let mut lit = [
+                base[0] + added_light - base[0] * added_light,
+                base[1] + added_light - base[1] * added_light,
+                base[2] + added_light - base[2] * added_light,
+            ];
+            let max_c = lit[0].max(lit[1]).max(lit[2]);
+            if max_c > 1.0 {
+                let inv_m = 1.0 / max_c;
+                lit = [lit[0] * inv_m, lit[1] * inv_m, lit[2] * inv_m];
+            }
+            if hl_oklab && added_light > 0.01 {
+                lit = yoshuke_backdrop_highlight(base, lit, added_light);
+            }
+
+            let edge_boost = (added_light * 0.90 + ao * 0.45).clamp(0.0, 1.0);
+            let final_a = aa * (interior_a + (1.0 - interior_a) * edge_boost);
+            row_out[idx] = (lit[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_out[idx + 1] = (lit[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_out[idx + 2] = (lit[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_out[idx + 3] = (final_a * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+/// Live KWin 6 GPU-composited optical overlay for **`Liquid Glass de yoshuke123`** (`ryohsuke1231/liquid-glass`):
+/// renders continuous squircle geometry, ultra-crisp 2.3px directional Fresnel rim at `light_angle_deg`,
+/// opposite-side inner AO shadow, subtle edge refraction prism, and clean Tahoe translucent tint directly
+/// over KWin 6's real-time 60 FPS GPU blur!
+#[allow(clippy::too_many_arguments)]
+pub fn render_yoshuke_glass_overlay(
+    w: u32,
+    h: u32,
+    radius: f32,
+    cfg: &YoshukeGlassConfig,
+    veil_rgba: [f32; 4],
+    dark: bool,
+    interior_alpha: f32,
+    cache: &mut DispMapCache,
+) -> ImageBuf {
+    let w = w.max(2);
+    let h = h.max(2);
+    let mut out = ImageBuf::new(w, h);
+    let map = cache.get_or_build_yoshuke(w, h, radius, 1.0, cfg);
+
+    let tint_rgb = if dark {
+        [
+            veil_rgba[0] * 0.40 + 0.035,
+            veil_rgba[1] * 0.40 + 0.045,
+            veil_rgba[2] * 0.40 + 0.068,
+        ]
+    } else {
+        [
+            (veil_rgba[0] * 0.60 + 0.38).min(1.0),
+            (veil_rgba[1] * 0.60 + 0.39).min(1.0),
+            (veil_rgba[2] * 0.60 + 0.40).min(1.0),
+        ]
+    };
+
+    // Clean crystal-clear Tahoe interior governed by `tint_strength` and `interior_alpha`
+    let tint_s = cfg.tint_strength.clamp(0.0, 0.85);
+    let base_a = (interior_alpha * (0.28 + 1.15 * tint_s)).clamp(0.02, 0.72);
+    let chroma = cfg.chroma_strength.clamp(0.0, 1.0);
+    let flat_r = (tint_rgb[0] * 255.0).round() as u8;
+    let flat_g = (tint_rgb[1] * 255.0).round() as u8;
+    let flat_b = (tint_rgb[2] * 255.0).round() as u8;
+    let flat_a_u8 = (base_a * 255.0).round() as u8;
+
+    for y in 0..h {
+        let row = (y * w) as usize;
+        let row_cells = &map.cells[row..row + w as usize];
+        let row_out = &mut out.data[row * 4..(row + w as usize) * 4];
+        for x in 0..w as usize {
+            let cell = row_cells[x];
+            if cell.aa_q == 0 {
+                continue;
+            }
+            let idx = x * 4;
+            if cell.light_q <= 2 && cell.ao_q == 0 && cell.edge_q == 0 {
+                row_out[idx] = flat_r;
+                row_out[idx + 1] = flat_g;
+                row_out[idx + 2] = flat_b;
+                row_out[idx + 3] = if cell.aa_q == 255 {
+                    flat_a_u8
+                } else {
+                    ((cell.aa_q as f32 * (1.0 / 255.0) * base_a) * 255.0).round() as u8
+                };
+                continue;
+            }
+
+            let aa = cell.aa_q as f32 * (1.0 / 255.0);
+            let light = cell.light_q as f32 * (1.5 / 255.0);
+            let ao = cell.ao_q as f32 * (1.0 / 255.0);
+            let edge_c = cell.edge_q as f32 * (1.0 / 255.0);
+
+            let mut r = tint_rgb[0];
+            let mut g = tint_rgb[1];
+            let mut b = tint_rgb[2];
+
+            // Subtle chromatic edge shimmer when chroma_strength > 0
+            if chroma > 0.005 && edge_c > 0.04 {
+                let dx = cell.dx_q as f32;
+                let dy = cell.dy_q as f32;
+                let mag = (dx * dx + dy * dy).sqrt().max(1.0);
+                let axis = ((dx * 0.7071 + dy * 0.7071) / mag).clamp(-1.0, 1.0);
+                let warm = (-axis).max(0.0) * edge_c * chroma * 0.45;
+                let cool = axis.max(0.0) * edge_c * chroma * 0.45;
+                r = (r + warm * 0.35 + cool * 0.12).clamp(0.0, 1.0);
+                g = (g + warm * 0.22 + cool * 0.26).clamp(0.0, 1.0);
+                b = (b + warm * 0.12 + cool * 0.40).clamp(0.0, 1.0);
+            }
+
+            // Opposite-side inner AO shadow (darkens underside cleanly!)
+            let ao_mul = (1.0 - ao * 0.78).max(0.0);
+            r *= ao_mul;
+            g *= ao_mul;
+            b *= ao_mul;
+
+            // Screen-blend directional Fresnel rim + specular + sheen
+            r = (r + light - r * light).clamp(0.0, 1.0);
+            g = (g + light - g * light).clamp(0.0, 1.0);
+            b = (b + light - b * light).clamp(0.0, 1.0);
+
+            // Crisp rim highlight & subtle inner AO lift alpha cleanly without clouding interior
+            let rim_alpha = (light * 0.92 + ao * 0.40 + edge_c * 0.04).clamp(0.0, 0.96);
+            let final_a = aa * (base_a + (1.0 - base_a) * rim_alpha);
+
+            row_out[idx] = (r * 255.0).round() as u8;
+            row_out[idx + 1] = (g * 255.0).round() as u8;
+            row_out[idx + 2] = (b * 255.0).round() as u8;
+            row_out[idx + 3] = (final_a * 255.0).round() as u8;
         }
     }
 

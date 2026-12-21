@@ -131,6 +131,8 @@ impl GlassContextMenu {
         let bubble = {
             let st_b = state.clone();
             let pos_s = pos.clone();
+            let glass_d = glass.clone();
+            let glass_f = glass.clone();
             let glass_s = glass.clone();
             let st_s = state.clone();
             BubbleDragHandle::attach(
@@ -146,9 +148,15 @@ impl GlassContextMenu {
                     )
                 },
                 |x, y, cx, cy, pw, ph| x >= cx && x <= cx + pw && y >= cy && y <= cy + ph,
-                None,
+                Some(Rc::new(move || {
+                    glass_d.set_dragging(true);
+                })),
+                Some(Rc::new(move |cx, cy| {
+                    glass_f.update_drag_pos(cx, cy);
+                })),
                 Some(Rc::new(move |nx, ny| {
                     pos_s.set((nx.round() as i32, ny.round() as i32));
+                    glass_s.set_dragging(false);
                     if !st_s.borrow().use_live_gpu_blur() {
                         glass_s.clear_cache();
                         glass_s.queue_draw();
@@ -183,7 +191,10 @@ impl GlassContextMenu {
         {
             let box_h = content_box.clone();
             let glass_h = glass.clone();
+            let bub_h = bubble.clone();
             win.connect_hide(move |_| {
+                bub_h.cancel_anim();
+                glass_h.set_dragging(false);
                 while let Some(c) = box_h.first_child() {
                     box_h.remove(&c);
                 }

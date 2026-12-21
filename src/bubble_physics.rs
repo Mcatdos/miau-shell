@@ -5,39 +5,40 @@ use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// Configuration tuning how strongly a floating Liquid Glass panel squashes, stretches,
-/// and glides like a soap bubble when dragged or popped in.
-///
-/// NOTE: Deliberately keeps transforms axis-aligned 2D affine (`translate + scale`, NO `rotate`)
-/// because GTK 4.24's Wayland `ext_background_effect_v1` clears `set_blur_region(nil)` whenever
-/// a rotated transform is active, whereas `translate + scale` tracks KWin's live frosted glass
-/// blur region with rounded corners at a locked 60/120 FPS!
+/// Configuration tuning how strongly a floating Liquid Glass panel squashes, tilts,
+/// and glides like a soap bubble when dragged or popped in (matching desktop widgets!).
 #[derive(Clone, Copy)]
 pub struct BubblePhysicsTuning {
     pub lift_scale: f64,
     pub stretch_gain: f64,
     pub max_stretch: f64,
+    pub tilt_gain: f64,
+    pub max_tilt_deg: f64,
     pub release_inertia: f64,
 }
 
 impl BubblePhysicsTuning {
-    /// Tuned for large floating cards like the App Launcher (crisp, responsive, organic jelly).
+    /// Tuned for large floating cards like the App Launcher (same juicy tilt + wobble as desktop widgets!).
     pub fn launcher() -> Self {
         Self {
-            lift_scale: 1.024,
-            stretch_gain: 0.0042,
-            max_stretch: 0.072,
-            release_inertia: 2.0,
+            lift_scale: 1.042,
+            stretch_gain: 0.0054,
+            max_stretch: 0.12,
+            tilt_gain: 0.24,
+            max_tilt_deg: 6.0,
+            release_inertia: 2.3,
         }
     }
 
     /// Tuned for medium floating popups (Quick Panel, Clipboard History, Overflow Drawer, Context Menu).
     pub fn popup() -> Self {
         Self {
-            lift_scale: 1.032,
-            stretch_gain: 0.0052,
-            max_stretch: 0.095,
-            release_inertia: 2.2,
+            lift_scale: 1.045,
+            stretch_gain: 0.0058,
+            max_stretch: 0.13,
+            tilt_gain: 0.26,
+            max_tilt_deg: 6.5,
+            release_inertia: 2.4,
         }
     }
 }
@@ -51,8 +52,10 @@ struct BubbleMotionState {
     vel_y: f64,
     sx: f64,
     sy: f64,
+    rot: f64,
     vsx: f64,
     vsy: f64,
+    vrot: f64,
     w: f64,
     h: f64,
     start_x: f64,
@@ -67,21 +70,21 @@ struct BubbleMotionState {
 
 /// Reusable VSync 60/120 FPS pure-GPU soap-bubble drag & pop-in controller for any
 /// Liquid Glass panel inside a fullscreen `gtk4::Fixed` container!
-/// Uses axis-aligned `Fixed::set_child_transform` (`translate + scale`) ->
-/// ZERO CSS invalidation, ZERO layout reflow, 100% continuous live KWin frosted blur, 0% idle CPU!
+/// Uses `Fixed::set_child_transform` -> ZERO CSS invalidation, ZERO layout reflow, 0% CPU when settled!
 #[derive(Clone)]
 pub struct BubbleDragHandle {
     fixed: gtk4::Fixed,
     panel: gtk4::Widget,
     pos: Rc<Cell<(f64, f64)>>,
     motion: Rc<RefCell<BubbleMotionState>>,
+    on_frame_pos: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
     on_settle: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
 }
 
 impl BubbleDragHandle {
     /// Attaches stationary-parent `GestureDrag` (Capture phase) onto `fixed` so dragging
-    /// the handle region of `panel` gives soap-bubble squash/stretch/inertia physics while
-    /// keeping KWin's live `ext_background_effect_v1` frosted glass intact on every frame!
+    /// the handle region of `panel` gives exact desktop-widget soap-bubble physics (lift,
+    /// directional tilt, squash & stretch, release glide inertia, and jelly landing bounce)!
     #[allow(clippy::too_many_arguments)]
     pub fn attach(
         fixed: &gtk4::Fixed,
@@ -91,6 +94,7 @@ impl BubbleDragHandle {
         bounds_fn: impl Fn() -> (f64, f64) + 'static,
         hit_handle: impl Fn(f64, f64, f64, f64, f64, f64) -> bool + 'static,
         on_drag_start: Option<Rc<dyn Fn()>>,
+        on_frame_pos: Option<Rc<dyn Fn(f64, f64)>>,
         on_settle: Option<Rc<dyn Fn(f64, f64)>>,
     ) -> Self {
         let panel_w: gtk4::Widget = panel.clone().upcast();
@@ -104,8 +108,10 @@ impl BubbleDragHandle {
             vel_y: 0.0,
             sx: 1.0,
             sy: 1.0,
+            rot: 0.0,
             vsx: 0.0,
             vsy: 0.0,
+            vrot: 0.0,
             w: 360.0,
             h: 260.0,
             start_x: initial_pos.0,
@@ -117,6 +123,7 @@ impl BubbleDragHandle {
             moved_by_user: false,
             tuning,
         }));
+        let on_frame_slot = Rc::new(RefCell::new(on_frame_pos));
         let on_settle_slot = Rc::new(RefCell::new(on_settle));
 
         let handle = Self {
@@ -124,7 +131,8 @@ impl BubbleDragHandle {
             panel: panel_w.clone(),
             pos: pos.clone(),
             motion: motion.clone(),
-            on_settle: on_settle_slot.clone(),
+            on_frame_pos: on_frame_slot,
+            on_settle: on_settle_slot,
         };
 
         let bounds_rc: Rc<dyn Fn() -> (f64, f64)> = Rc::new(bounds_fn);
@@ -190,9 +198,9 @@ impl BubbleDragHandle {
                         }
                         st.engaged = true;
                         st.moved_by_user = true;
-                        // Gentle soap-bubble lift pop!
-                        st.vsx += 0.026;
-                        st.vsy += 0.026;
+                        // Identical desktop-widget soap-bubble lift pop!
+                        st.vsx += 0.032;
+                        st.vsy += 0.032;
                         should_claim = true;
                         trigger_start_cb = true;
                     } else {
@@ -245,9 +253,9 @@ impl BubbleDragHandle {
                 let inertia = st.tuning.release_inertia;
                 st.target_x = (st.cur_x + st.vel_x * inertia).clamp(8.0, max_x);
                 st.target_y = (st.cur_y + st.vel_y * inertia).clamp(8.0, max_y);
-                // Landing squash impulse for organic jelly settle
-                st.vsx -= 0.018;
-                st.vsy += 0.018;
+                // Landing squash impulse for satisfying soap-bubble settle
+                st.vsx -= 0.022;
+                st.vsy += 0.022;
             });
         }
 
@@ -263,11 +271,36 @@ impl BubbleDragHandle {
         self.motion.borrow().moved_by_user
     }
 
+    /// Stops any active drag/animation cleanly (call on window `hide`).
+    pub fn cancel_anim(&self) {
+        let pos_now = {
+            let Ok(mut st) = self.motion.try_borrow_mut() else {
+                return;
+            };
+            st.anim_running = false;
+            st.holding = false;
+            st.engaged = false;
+            st.cur_x = st.target_x;
+            st.cur_y = st.target_y;
+            st.sx = 1.0;
+            st.sy = 1.0;
+            st.rot = 0.0;
+            st.vsx = 0.0;
+            st.vsy = 0.0;
+            st.vrot = 0.0;
+            (st.cur_x, st.cur_y)
+        };
+        self.pos.set(pos_now);
+        self.fixed.move_(&self.panel, pos_now.0, pos_now.1);
+    }
+
     /// Immediately places the panel at `(x, y)` without animation (e.g. before hidden reset).
     #[allow(dead_code)]
     pub fn snap_to(&self, x: f64, y: f64) {
         {
-            let mut st = self.motion.borrow_mut();
+            let Ok(mut st) = self.motion.try_borrow_mut() else {
+                return;
+            };
             st.cur_x = x;
             st.cur_y = y;
             st.target_x = x;
@@ -276,10 +309,13 @@ impl BubbleDragHandle {
             st.vel_y = 0.0;
             st.sx = 1.0;
             st.sy = 1.0;
+            st.rot = 0.0;
             st.vsx = 0.0;
             st.vsy = 0.0;
+            st.vrot = 0.0;
             st.holding = false;
             st.engaged = false;
+            st.anim_running = false;
             st.moved_by_user = false;
         }
         self.pos.set((x, y));
@@ -289,7 +325,9 @@ impl BubbleDragHandle {
     /// Smoothly glides the panel to `(nx, ny)` with soap-bubble physics (e.g. "Centrar" button!).
     pub fn glide_to(&self, nx: f64, ny: f64, w: f64, h: f64) {
         let start_loop = {
-            let mut st = self.motion.borrow_mut();
+            let Ok(mut st) = self.motion.try_borrow_mut() else {
+                return;
+            };
             st.w = w.max(80.0);
             st.h = h.max(60.0);
             st.target_x = nx;
@@ -306,9 +344,12 @@ impl BubbleDragHandle {
     }
 
     /// Plays a silky VSync soap-bubble pop-in entrance ending cleanly at `(x, y)`!
+    /// Uses axis-aligned `translate + scale` (`rot = 0`) so KWin's live blur stays active on frame 1!
     pub fn pop_in_at(&self, x: f64, y: f64, w: f64, h: f64) {
         let start_loop = {
-            let mut st = self.motion.borrow_mut();
+            let Ok(mut st) = self.motion.try_borrow_mut() else {
+                return;
+            };
             st.w = w.max(80.0);
             st.h = h.max(60.0);
             st.cur_x = x;
@@ -319,27 +360,31 @@ impl BubbleDragHandle {
             st.vel_y = 0.0;
             st.sx = 0.92;
             st.sy = 0.88;
+            st.rot = 0.0;
             st.vsx = 0.024;
             st.vsy = 0.032;
+            st.vrot = 0.0;
             st.holding = false;
             st.engaged = false;
             st.moved_by_user = false;
             !st.anim_running
         };
         self.pos.set((x, y));
-        self.apply_transform(x, y + 14.0, w.max(80.0), h.max(60.0), 0.92, 0.88);
+        self.apply_transform(x, y + 14.0, w.max(80.0), h.max(60.0), 0.92, 0.88, 0.0);
         if start_loop {
             self.ensure_tick_loop();
         }
     }
 
-    fn apply_transform(&self, tx: f64, ty: f64, w: f64, h: f64, sx: f64, sy: f64) {
+    fn apply_transform(&self, tx: f64, ty: f64, w: f64, h: f64, sx: f64, sy: f64, rot: f64) {
         let hw = (w * 0.5) as f32;
         let hh = (h * 0.5) as f32;
-        // Strictly axis-aligned 2D affine (translate + scale, NO rotate) so KWin's
-        // live `ext_background_effect_v1` frosted glass blur region tracks every frame!
-        let xform = gsk::Transform::new()
-            .translate(&graphene::Point::new(tx as f32 + hw, ty as f32 + hh))
+        let mut xform =
+            gsk::Transform::new().translate(&graphene::Point::new(tx as f32 + hw, ty as f32 + hh));
+        if rot.abs() > 0.01 {
+            xform = xform.rotate(rot as f32);
+        }
+        xform = xform
             .scale(sx as f32, sy as f32)
             .translate(&graphene::Point::new(-hw, -hh));
         self.fixed.set_child_transform(&self.panel, Some(&xform));
@@ -347,7 +392,9 @@ impl BubbleDragHandle {
 
     fn ensure_tick_loop(&self) {
         {
-            let mut st = self.motion.borrow_mut();
+            let Ok(mut st) = self.motion.try_borrow_mut() else {
+                return;
+            };
             if st.anim_running {
                 return;
             }
@@ -358,12 +405,13 @@ impl BubbleDragHandle {
         let motion_l = self.motion.clone();
         let pos_l = self.pos.clone();
         let panel_l = self.panel.clone();
+        let frame_l = self.on_frame_pos.clone();
         let settle_l = self.on_settle.clone();
 
         self.fixed.add_tick_callback(move |fixed_ref, clock| {
             enum FrameAction {
                 Stop,
-                Transform(gsk::Transform),
+                Transform(gsk::Transform, f64, f64, bool),
                 Settled(f64, f64, bool),
             }
 
@@ -390,8 +438,8 @@ impl BubbleDragHandle {
                     };
                     st.last_frame_us = now_us;
 
-                    // Smooth bubble follow + frame-rate-independent velocity
-                    let base_follow: f64 = if st.holding { 0.45 } else { 0.28 };
+                    // Smooth bubble follow + frame-rate-independent velocity (exact desktop-widget feel!)
+                    let base_follow: f64 = if st.holding { 0.44 } else { 0.25 };
                     let follow = 1.0 - (1.0 - base_follow).powf(dt_scale);
                     let next_x = st.cur_x + (st.target_x - st.cur_x) * follow;
                     let next_y = st.cur_y + (st.target_y - st.cur_y) * follow;
@@ -402,28 +450,31 @@ impl BubbleDragHandle {
                     st.cur_x = next_x;
                     st.cur_y = next_y;
 
-                    // Volume-preserving soap-bubble squash & stretch (axis-aligned -> live KWin blur!)
+                    // Volume-preserving soap-bubble squash & stretch + directional tilt (identical to desktop widgets!)
                     let t = st.tuning;
-                    let (goal_sx, goal_sy) = if st.holding {
+                    let (goal_sx, goal_sy, goal_rot) = if st.holding {
                         let vx = st.vel_x.abs();
                         let vy = st.vel_y.abs();
                         let stretch_x = (vx * t.stretch_gain - vy * t.stretch_gain * 0.62)
                             .clamp(-t.max_stretch * 0.8, t.max_stretch);
                         let stretch_y = (vy * t.stretch_gain - vx * t.stretch_gain * 0.62)
                             .clamp(-t.max_stretch * 0.8, t.max_stretch);
-                        (t.lift_scale + stretch_x, t.lift_scale + stretch_y)
+                        let tilt = (st.vel_x * t.tilt_gain).clamp(-t.max_tilt_deg, t.max_tilt_deg);
+                        (t.lift_scale + stretch_x, t.lift_scale + stretch_y, tilt)
                     } else {
-                        (1.0, 1.0)
+                        (1.0, 1.0, 0.0)
                     };
 
-                    // Under-damped spring-damper for organic soap-bubble elasticity
-                    let stiffness = if st.holding { 0.28 } else { 0.25 };
-                    let base_damp: f64 = if st.holding { 0.68 } else { 0.70 };
+                    // Under-damped spring-damper for organic jelly bubble wobble!
+                    let stiffness = if st.holding { 0.28 } else { 0.23 };
+                    let base_damp: f64 = if st.holding { 0.68 } else { 0.72 };
                     let damping = base_damp.powf(dt_scale);
                     st.vsx = (st.vsx + (goal_sx - st.sx) * stiffness * dt_scale) * damping;
                     st.vsy = (st.vsy + (goal_sy - st.sy) * stiffness * dt_scale) * damping;
-                    st.sx = (st.sx + st.vsx * dt_scale).clamp(0.84, 1.16);
-                    st.sy = (st.sy + st.vsy * dt_scale).clamp(0.84, 1.16);
+                    st.vrot = (st.vrot + (goal_rot - st.rot) * stiffness * dt_scale) * damping;
+                    st.sx = (st.sx + st.vsx * dt_scale).clamp(0.86, 1.20);
+                    st.sy = (st.sy + st.vsy * dt_scale).clamp(0.86, 1.20);
+                    st.rot = (st.rot + st.vrot * dt_scale).clamp(-9.0, 9.0);
 
                     pos_l.set((st.cur_x, st.cur_y));
 
@@ -434,15 +485,19 @@ impl BubbleDragHandle {
                         && (st.sx - 1.0).abs() < 0.0025
                         && (st.sy - 1.0).abs() < 0.0025
                         && st.vsx.abs() < 0.002
-                        && st.vsy.abs() < 0.002;
+                        && st.vsy.abs() < 0.002
+                        && st.rot.abs() < 0.08
+                        && st.vrot.abs() < 0.08;
 
                     if pos_settled && scale_settled {
                         st.cur_x = st.target_x;
                         st.cur_y = st.target_y;
                         st.sx = 1.0;
                         st.sy = 1.0;
+                        st.rot = 0.0;
                         st.vsx = 0.0;
                         st.vsy = 0.0;
+                        st.vrot = 0.0;
                         st.anim_running = false;
                         pos_l.set((st.cur_x, st.cur_y));
                         let was_drag = st.engaged;
@@ -451,22 +506,31 @@ impl BubbleDragHandle {
                     } else {
                         let hw = (st.w * 0.5) as f32;
                         let hh = (st.h * 0.5) as f32;
-                        let xform = gsk::Transform::new()
-                            .translate(&graphene::Point::new(
-                                st.cur_x as f32 + hw,
-                                st.cur_y as f32 + hh,
-                            ))
+                        let mut xform = gsk::Transform::new().translate(&graphene::Point::new(
+                            st.cur_x as f32 + hw,
+                            st.cur_y as f32 + hh,
+                        ));
+                        // Omit rotate when ~0 (pop-in / vertical glide) so axis-aligned KWin blur stays on!
+                        if st.rot.abs() > 0.01 {
+                            xform = xform.rotate(st.rot as f32);
+                        }
+                        xform = xform
                             .scale(st.sx as f32, st.sy as f32)
                             .translate(&graphene::Point::new(-hw, -hh));
-                        FrameAction::Transform(xform)
+                        FrameAction::Transform(xform, st.cur_x, st.cur_y, st.engaged)
                     }
                 }
             };
 
             match action {
                 FrameAction::Stop => glib::ControlFlow::Break,
-                FrameAction::Transform(xform) => {
+                FrameAction::Transform(xform, cx, cy, engaged) => {
                     fixed_ref.set_child_transform(&panel_l, Some(&xform));
+                    if engaged {
+                        if let Some(cb) = frame_l.borrow().as_ref().cloned() {
+                            cb(cx, cy);
+                        }
+                    }
                     glib::ControlFlow::Continue
                 }
                 FrameAction::Settled(nx, ny, was_drag) => {

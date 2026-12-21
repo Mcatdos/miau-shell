@@ -1,8 +1,8 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::GlassSurface;
 use crate::liquid_glass::{
-    render_liquid_panel, render_liquid_panel_scaled, DesktopWidgetConfig, DesktopWidgetKind,
-    GlassMaterial, Surface,
+    render_liquid_panel, render_liquid_panel_scaled, render_yoshuke_panel_scaled,
+    DesktopWidgetConfig, DesktopWidgetKind, GlassEngine, GlassMaterial, Surface,
 };
 use crate::state::{
     image_buf_to_texture, make_app_icon, notify_layout_change, notify_visual_change,
@@ -1155,10 +1155,29 @@ fn render_widget_glass(
     is_drag: bool,
 ) -> gtk4::gdk::MemoryTexture {
     let mut st = st_d.borrow_mut();
+    let engine = st.config.glass_engine;
+    let enabled = st.config.enabled;
+    let dark = st.config.dark;
+    let yosh = st.config.yoshuke.clone();
     let lg_type = st.config.type_for(Surface::Widgets).cloned();
     let veil = st.config.veil_rgba(GlassMaterial::Thin);
     let backdrop = st.backdrop.clone();
-    let rendered = if is_drag {
+    let rendered = if enabled && engine == GlassEngine::Yoshuke123 {
+        render_yoshuke_panel_scaled(
+            &backdrop,
+            px as f32,
+            py as f32,
+            width as u32,
+            height as u32,
+            radius,
+            &yosh,
+            veil,
+            dark,
+            1.0,
+            if is_drag { 0.35 } else { 1.0 },
+            &mut st.disp_cache,
+        )
+    } else if is_drag {
         render_liquid_panel_scaled(
             &backdrop,
             px as f32,
