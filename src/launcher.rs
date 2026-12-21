@@ -1,4 +1,5 @@
 use crate::apps::{AppCategory, DesktopApp};
+use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::launch_anim::LaunchAnimator;
@@ -14,7 +15,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const LAUNCHER_W: i32 = 700;
 const LAUNCHER_H: i32 = 500;
@@ -30,11 +31,20 @@ pub fn build_launcher(
     animator: LaunchAnimator,
     on_open_settings: Rc<dyn Fn()>,
 ) -> gtk4::Window {
+    let (init_sw, init_sh, init_dock) = {
+        let st = state.borrow();
+        (
+            st.screen_w as i32,
+            st.screen_h as i32,
+            st.dock_reserved_bottom.max(56),
+        )
+    };
     let win = gtk4::Window::builder()
         .application(app)
         .title("MiauShell Apps")
         .decorated(false)
-        .resizable(false)
+        .default_width(init_sw)
+        .default_height((init_sh - init_dock).max(200))
         .build();
     win.set_hide_on_close(true);
     win.add_css_class("transparent-window");
@@ -146,99 +156,49 @@ pub fn build_launcher(
         });
     }
 
-    // 2. Stationary-parent GestureDrag on `fixed` -> 60 FPS drag + live throttled Liquid Glass bending!
-    {
-        let drag = gtk4::GestureDrag::new();
-        drag.set_button(1);
-        drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let dragging_active = Rc::new(Cell::new(false));
-        let drag_start_pos = Rc::new(Cell::new((0.0f64, 0.0f64)));
-        let last_glass_draw = Rc::new(Cell::new(Instant::now()));
-
-        let pos_b = card_pos.clone();
-        let active_b = dragging_active.clone();
-        let start_b = drag_start_pos.clone();
+    // 2. VSync 60/120 FPS GPU Soap-Bubble Drag Physics (exact same feel as desktop widgets!)
+    let bubble: BubbleDragHandle = {
+        let st_b = state.clone();
         let menu_b = ctx_menu.clone();
-        drag.connect_drag_begin(move |g, x, y| {
-            let (cx, cy) = pos_b.get();
-            let in_handle = x >= cx
-                && x <= cx + (LAUNCHER_W as f64 - 190.0)
-                && y >= cy
-                && y <= cy + 48.0;
-            active_b.set(in_handle);
-            if in_handle {
-                g.set_state(gtk4::EventSequenceState::Claimed);
-                menu_b.hide();
-                start_b.set((cx, cy));
-            } else {
-                // Immediately deny so outside clicks and app tile clicks are NEVER blocked!
-                g.set_state(gtk4::EventSequenceState::Denied);
-            }
-        });
-
-        let pos_u = card_pos.clone();
-        let active_u = dragging_active.clone();
-        let start_u = drag_start_pos.clone();
-        let fixed_u = fixed.clone();
-        let ov_u = overlay.clone();
-        let glass_u = glass.clone();
-        let last_u = last_glass_draw.clone();
-        let st_u = state.clone();
-        drag.connect_drag_update(move |_, ox, oy| {
-            if !active_u.get() {
-                return;
-            }
-            let (sx, sy) = start_u.get();
-            let (sw, usable_h, live_gpu) = {
-                let st = st_u.borrow();
+        let st_s = state.clone();
+        let pos_s = card_pos.clone();
+        let glass_s = glass.clone();
+        BubbleDragHandle::attach(
+            &fixed,
+            &overlay,
+            initial_pos,
+            BubblePhysicsTuning::launcher(),
+            move || {
+                let st = st_b.borrow();
                 (
                     st.screen_w as f64,
                     (st.screen_h as f64 - st.dock_reserved_bottom as f64)
                         .max(LAUNCHER_H as f64 + 16.0),
-                    st.use_live_gpu_blur(),
                 )
-            };
-            let nx = (sx + ox).clamp(8.0, (sw - LAUNCHER_W as f64 - 8.0).max(8.0));
-            let ny = (sy + oy).clamp(8.0, (usable_h - LAUNCHER_H as f64 - 8.0).max(8.0));
-            pos_u.set((nx, ny));
-            fixed_u.move_(&ov_u, nx, ny);
-            // In live KWin GPU blur mode, dragging needs ZERO CPU pixel recomputation -> locked 60 FPS!
-            // Only refresh static wallpaper refraction fallback when live blur is disabled.
-            if !live_gpu {
-                let now = Instant::now();
-                if now.duration_since(last_u.get()) >= Duration::from_millis(32) {
-                    last_u.set(now);
-                    glass_u.clear_cache();
-                    glass_u.queue_draw();
+            },
+            |x, y, cx, cy, pw, _ph| {
+                // Grab from the top title handle bar (excluding Centrar / Cristal / Close buttons)
+                x >= cx && x <= cx + (pw - 205.0).max(160.0) && y >= cy && y <= cy + 48.0
+            },
+            Some(Rc::new(move || {
+                menu_b.hide();
+            })),
+            Some(Rc::new(move |nx, ny| {
+                pos_s.set((nx, ny));
+                let live_gpu = {
+                    let mut st = st_s.borrow_mut();
+                    st.config.launcher_x = Some(nx);
+                    st.config.launcher_y = Some(ny);
+                    st.config.save();
+                    st.use_live_gpu_blur()
+                };
+                if !live_gpu {
+                    glass_s.clear_cache();
+                    glass_s.queue_draw();
                 }
-            }
-        });
-
-        let pos_e = card_pos.clone();
-        let active_e = dragging_active.clone();
-        let glass_e = glass.clone();
-        let st_e = state.clone();
-        drag.connect_drag_end(move |_, _, _| {
-            if !active_e.get() {
-                return;
-            }
-            active_e.set(false);
-            let (nx, ny) = pos_e.get();
-            let live_gpu = {
-                let mut st = st_e.borrow_mut();
-                st.config.launcher_x = Some(nx);
-                st.config.launcher_y = Some(ny);
-                st.config.save();
-                st.use_live_gpu_blur()
-            };
-            if !live_gpu {
-                glass_e.clear_cache();
-                glass_e.queue_draw();
-            }
-        });
-
-        fixed.add_controller(drag);
-    }
+            })),
+        )
+    };
 
     // Foreground UI
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
@@ -267,23 +227,23 @@ pub fn build_launcher(
     {
         let st_c = state.clone();
         let pos_c = card_pos.clone();
-        let fixed_c = fixed.clone();
-        let ov_c = overlay.clone();
+        let bub_c = bubble.clone();
         let glass_c = glass.clone();
         center_btn.connect_clicked(move |_| {
             let (nx, ny, live_gpu) = {
                 let mut st = st_c.borrow_mut();
                 let sw = st.screen_w as f64;
-                let sh = st.screen_h as f64;
+                let usable_h = (st.screen_h as f64 - st.dock_reserved_bottom as f64)
+                    .max(LAUNCHER_H as f64 + 16.0);
                 let nx = ((sw - LAUNCHER_W as f64) * 0.5).max(12.0);
-                let ny = ((sh - LAUNCHER_H as f64 - 48.0) * 0.5).max(12.0);
+                let ny = ((usable_h - LAUNCHER_H as f64) * 0.5).max(12.0);
                 st.config.launcher_x = None;
                 st.config.launcher_y = None;
                 st.config.save();
                 (nx, ny, st.use_live_gpu_blur())
             };
             pos_c.set((nx, ny));
-            fixed_c.move_(&ov_c, nx, ny);
+            bub_c.glide_to(nx, ny, LAUNCHER_W as f64, LAUNCHER_H as f64);
             if !live_gpu {
                 glass_c.clear_cache();
                 glass_c.queue_draw();
@@ -479,7 +439,7 @@ pub fn build_launcher(
             tile.remove_controller(&c);
         }
 
-        // Left-click: launch app with custom animation
+        // Left-click: launch app with custom animation originating right from the clicked icon!
         {
             let lc = gtk4::GestureClick::new();
             lc.set_button(1);
@@ -488,16 +448,24 @@ pub fn build_launcher(
             let menu_l = menu_bind.clone();
             let anim_l = anim_bind.clone();
             let pos_l = pos_bind.clone();
+            let tile_w = tile.downgrade();
             lc.connect_released(move |_, _, _, _| {
-                let (cx, cy) = pos_l.get();
+                let (ox, oy) = tile_w
+                    .upgrade()
+                    .and_then(|t| t.compute_bounds(&win_l))
+                    .map(|b| {
+                        (
+                            b.x() as f64 + b.width() as f64 * 0.5,
+                            b.y() as f64 + b.height() as f64 * 0.5,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        let (cx, cy) = pos_l.get();
+                        (cx + LAUNCHER_W as f64 * 0.5, cy + LAUNCHER_H as f64 * 0.5)
+                    });
                 menu_l.hide();
                 win_l.set_visible(false);
-                anim_l.launch_app(
-                    app_l.clone(),
-                    cx + LAUNCHER_W as f64 * 0.5,
-                    cy + LAUNCHER_H as f64 * 0.5,
-                    48.0,
-                );
+                anim_l.launch_app(app_l.clone(), ox, oy, 48.0);
             });
             tile.add_controller(lc);
         }
@@ -630,6 +598,94 @@ pub fn build_launcher(
         .child(&grid_view)
         .build();
     scroll.add_css_class("launcher-scroll");
+
+    // Silky VSync 60/120 FPS smooth mouse-wheel glide + gentle scroll-wave feel in the App Launcher!
+    let target_scroll_y = Rc::new(Cell::new(0.0f64));
+    let scroll_anim_running = Rc::new(Cell::new(false));
+    let scroll_last_us = Rc::new(Cell::new(0i64));
+    let scroll_wave_gen = Rc::new(Cell::new(0u32));
+    {
+        let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let sc_w = scroll.clone();
+        let gv_w = grid_view.clone();
+        let tgt_w = target_scroll_y.clone();
+        let run_w = scroll_anim_running.clone();
+        let lus_w = scroll_last_us.clone();
+        let wgen_w = scroll_wave_gen.clone();
+
+        wheel.connect_scroll(move |_, _dx, dy| {
+            let vadj = sc_w.vadjustment();
+            let max_v = (vadj.upper() - vadj.page_size()).max(vadj.lower());
+            if max_v <= vadj.lower() + 0.5 {
+                return glib::Propagation::Proceed;
+            }
+            let base = if run_w.get() {
+                tgt_w.get()
+            } else {
+                vadj.value()
+            };
+            // Smooth impulse: discrete mouse wheel ticks (±1.0) glide ~118px; touchpad tracks smoothly too
+            let step = if dy.abs() >= 0.85 { dy * 118.0 } else { dy * 64.0 };
+            let next_target = (base + step).clamp(vadj.lower(), max_v);
+            tgt_w.set(next_target);
+
+            // Subtle tactile scroll-wave feel on the visible app tiles while gliding
+            let g = wgen_w.get().wrapping_add(1);
+            wgen_w.set(g);
+            gv_w.add_css_class("launcher-scrolling");
+            {
+                let gv_end = gv_w.downgrade();
+                let wg_end = wgen_w.clone();
+                glib::timeout_add_local_once(Duration::from_millis(160), move || {
+                    if wg_end.get() == g {
+                        if let Some(gv) = gv_end.upgrade() {
+                            gv.remove_css_class("launcher-scrolling");
+                        }
+                    }
+                });
+            }
+
+            if !run_w.get() {
+                run_w.set(true);
+                lus_w.set(0);
+                let tgt_a = tgt_w.clone();
+                let run_a = run_w.clone();
+                let lus_a = lus_w.clone();
+                sc_w.add_tick_callback(move |sc_ref, clock| {
+                    if !run_a.get() {
+                        return glib::ControlFlow::Break;
+                    }
+                    let now_us = clock.frame_time();
+                    let prev_us = lus_a.get();
+                    let dt_scale = if prev_us > 0 && now_us > prev_us {
+                        (((now_us - prev_us) as f64) / 16_666.7).clamp(0.4, 2.2)
+                    } else {
+                        1.0
+                    };
+                    lus_a.set(now_us);
+
+                    let vadj = sc_ref.vadjustment();
+                    let max_v = (vadj.upper() - vadj.page_size()).max(vadj.lower());
+                    let goal = tgt_a.get().clamp(vadj.lower(), max_v);
+                    let cur = vadj.value();
+                    let diff = goal - cur;
+                    if diff.abs() < 0.6 {
+                        vadj.set_value(goal);
+                        run_a.set(false);
+                        glib::ControlFlow::Break
+                    } else {
+                        let alpha = 1.0 - (1.0 - 0.23f64).powf(dt_scale);
+                        vadj.set_value(cur + diff * alpha);
+                        glib::ControlFlow::Continue
+                    }
+                });
+            }
+
+            glib::Propagation::Stop
+        });
+        scroll.add_controller(wheel);
+    }
     vbox.append(&scroll);
 
     let current_query = Rc::new(RefCell::new(String::new()));
@@ -650,6 +706,8 @@ pub fn build_launcher(
         let s_btns = sort_chip_btns.clone();
         let c_btns = cat_chip_btns.clone();
         let sc_c = scroll.clone();
+        let tgt_r = target_scroll_y.clone();
+        let run_r = scroll_anim_running.clone();
 
         Rc::new(move || {
             if !win_c.is_visible() {
@@ -716,6 +774,8 @@ pub fn build_launcher(
                 .map(|i| gtk4::StringObject::new(&i.to_string()))
                 .collect();
             st_store.splice(0, st_store.n_items(), &objs);
+            run_r.set(false);
+            tgt_r.set(0.0);
             sc_c.vadjustment().set_value(0.0);
         })
     };
@@ -799,14 +859,13 @@ pub fn build_launcher(
         win.add_controller(key_ctrl);
     }
 
-    // On show: resize click-catcher, position safely, populate virtual store, focus search
+    // On show: resize click-catcher, pop-in with soap-bubble physics, populate virtual store, focus search
     {
         let search_f = search.clone();
         let glass_f = glass.clone();
         let catcher_f = backdrop_catcher.clone();
         let st_s = state.clone();
-        let fixed_s = fixed.clone();
-        let ov_s = overlay.clone();
+        let bub_s = bubble.clone();
         let pos_s = card_pos.clone();
         let jo_s = just_opened.clone();
         let rm_s = refresh_model.clone();
@@ -830,7 +889,7 @@ pub fn build_launcher(
             catcher_f.set_size_request(sw, (sh - dock_res).max(200));
             let p = compute_safe_pos(&st_s);
             pos_s.set(p);
-            fixed_s.move_(&ov_s, p.0, p.1);
+            bub_s.pop_in_at(p.0, p.1, LAUNCHER_W as f64, LAUNCHER_H as f64);
             jo_s.set(true);
             let jo2 = jo_s.clone();
             glib::timeout_add_local_once(Duration::from_millis(260), move || {

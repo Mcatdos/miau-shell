@@ -1,3 +1,4 @@
+use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_themed_icon;
 use crate::notifications::NotificationCenter;
@@ -31,7 +32,9 @@ enum AudioSubTab {
 #[derive(Clone)]
 pub struct QuickPanel {
     win: gtk4::Window,
+    backdrop_catcher: gtk4::Box,
     glass: GlassPanel,
+    bubble: BubbleDragHandle,
     body_box: gtk4::Box,
     nav_buttons: Rc<RefCell<Vec<(QuickTab, gtk4::Button)>>>,
     active_tab: Rc<Cell<QuickTab>>,
@@ -50,11 +53,21 @@ impl QuickPanel {
         monitor: Option<&gdk::Monitor>,
         notifs: NotificationCenter,
     ) -> Self {
+        let (init_sw, init_sh, init_dock) = {
+            let st = state.borrow();
+            (
+                st.screen_w as i32,
+                st.screen_h as i32,
+                st.dock_reserved_bottom.max(56),
+            )
+        };
+
         let win = gtk4::Window::builder()
             .application(app)
             .title("MiauShell Quick Panel")
             .decorated(false)
-            .resizable(false)
+            .default_width(init_sw)
+            .default_height((init_sh - init_dock).max(200))
             .build();
         win.set_hide_on_close(true);
         win.add_css_class("transparent-window");
@@ -66,28 +79,49 @@ impl QuickPanel {
             }
             win.set_namespace(Some("miau-quick-panel"));
             win.set_layer(Layer::Overlay);
-            // Anchor bottom-left so changing tab height ALWAYS grows upward cleanly above the taskbar!
-            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Top, true);
             win.set_anchor(Edge::Bottom, true);
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Right, true);
+            win.set_margin(Edge::Bottom, init_dock);
+            win.set_exclusive_zone(-1);
             win.set_keyboard_mode(KeyboardMode::OnDemand);
         }
 
-        let anchor = Rc::new(Cell::new((800i32, 74i32))); // (margin_left, margin_bottom)
+        let anchor = Rc::new(Cell::new((800i32, 160i32)));
         let just_opened = Rc::new(Cell::new(false));
         let active_tab = Rc::new(Cell::new(QuickTab::Audio));
         let audio_subtab = Rc::new(Cell::new(AudioSubTab::Devices));
         let on_vis_change: Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>> = Rc::new(RefCell::new(Vec::new()));
 
+        let fixed = gtk4::Fixed::new();
+        fixed.set_hexpand(true);
+        fixed.set_vexpand(true);
+
+        // Zero-RAM CSS click-catcher behind panel -> instant click-outside dismiss!
+        let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        backdrop_catcher.add_css_class("launcher-click-catcher");
+        backdrop_catcher.set_size_request(init_sw, (init_sh - init_dock).max(200));
+        {
+            let outside = gtk4::GestureClick::new();
+            outside.set_button(0);
+            let win_o = win.clone();
+            outside.connect_pressed(move |g, _, _, _| {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+                win_o.set_visible(false);
+            });
+            backdrop_catcher.add_controller(outside);
+        }
+        fixed.put(&backdrop_catcher, 0.0, 0.0);
+
         let glass = {
             let anc_fb = anchor.clone();
-            let st_fb = state.clone();
             GlassPanel::new(
                 state.clone(),
                 GlassPanelOptions::popup(22.0),
-                Some(Rc::new(move |_w, h| {
-                    let (ml, mb) = anc_fb.get();
-                    let sh = st_fb.borrow().screen_h as i32;
-                    (ml as f32, (sh - mb - h).max(0) as f32)
+                Some(Rc::new(move |_w, _h| {
+                    let (px, py) = anc_fb.get();
+                    (px as f32, py as f32)
                 })),
             )
         };
@@ -95,6 +129,13 @@ impl QuickPanel {
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         root_box.add_css_class("qp-shell");
         root_box.set_size_request(PANEL_W, -1);
+
+        // Subtle soap-bubble drag pill indicator at top center
+        let drag_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        drag_pill.add_css_class("qp-drag-pill");
+        drag_pill.set_halign(gtk4::Align::Center);
+        drag_pill.set_tooltip_text(Some("Arrastra desde arriba para mover este panel"));
+        root_box.append(&drag_pill);
 
         // Top tab strip (Audio | Red | Energía | Bluetooth | Avisos)
         let nav_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -110,11 +151,44 @@ impl QuickPanel {
         root_box.append(&body_box);
 
         glass.set_content(&root_box);
-        win.set_child(Some(&glass.overlay));
+        fixed.put(&glass.overlay, 800.0, 160.0);
+        win.set_child(Some(&fixed));
+
+        // VSync 60/120 FPS soap-bubble drag physics (grab top pill / header bar; clicks <6px still switch tabs!)
+        let bubble = {
+            let st_b = state.clone();
+            let anc_s = anchor.clone();
+            let glass_s = glass.clone();
+            let st_s = state.clone();
+            BubbleDragHandle::attach(
+                &fixed,
+                &glass.overlay,
+                (800.0, 160.0),
+                BubblePhysicsTuning::popup(),
+                move || {
+                    let st = st_b.borrow();
+                    (
+                        st.screen_w as f64,
+                        (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(240.0),
+                    )
+                },
+                |x, y, cx, cy, pw, _ph| x >= cx && x <= cx + pw && y >= cy && y <= cy + 62.0,
+                None,
+                Some(Rc::new(move |nx, ny| {
+                    anc_s.set((nx.round() as i32, ny.round() as i32));
+                    if !st_s.borrow().use_live_gpu_blur() {
+                        glass_s.clear_cache();
+                        glass_s.queue_draw();
+                    }
+                })),
+            )
+        };
 
         let panel = Self {
             win: win.clone(),
+            backdrop_catcher,
             glass: glass.clone(),
+            bubble,
             body_box: body_box.clone(),
             nav_buttons: nav_buttons.clone(),
             active_tab: active_tab.clone(),
@@ -281,15 +355,20 @@ impl QuickPanel {
         self.show_at(tab, anchor_x, anchor_y_bottom);
     }
 
-    pub fn show_at(&self, tab: QuickTab, anchor_x: i32, anchor_y_bottom: i32) {
+    pub fn show_at(&self, tab: QuickTab, anchor_x: i32, _anchor_y_bottom: i32) {
         self.active_tab.set(tab);
         if tab == QuickTab::Notifications {
             self.notifs.mark_all_read();
         }
 
-        let (sw, sh, dark) = {
+        let (sw, sh, dock_res, dark) = {
             let st = self.state.borrow();
-            (st.screen_w as i32, st.screen_h as i32, st.config.dark)
+            (
+                st.screen_w as i32,
+                st.screen_h as i32,
+                st.dock_reserved_bottom.max(56),
+                st.config.dark,
+            )
         };
         if dark {
             self.win.remove_css_class("light-glass-text");
@@ -297,14 +376,11 @@ impl QuickPanel {
             self.win.add_css_class("light-glass-text");
         }
 
-        let x = (anchor_x - PANEL_W / 2).clamp(12, (sw - PANEL_W - 12).max(12));
-        let margin_b = (sh - anchor_y_bottom).clamp(10, (sh - 120).max(10));
-        self.anchor.set((x, margin_b));
-
+        let usable_h = (sh - dock_res).max(240);
         if gtk4_layer_shell::is_supported() {
-            self.win.set_margin(Edge::Left, x);
-            self.win.set_margin(Edge::Bottom, margin_b);
+            self.win.set_margin(Edge::Bottom, dock_res);
         }
+        self.backdrop_catcher.set_size_request(sw, usable_h);
 
         self.just_opened.set(true);
         let jo = self.just_opened.clone();
@@ -314,7 +390,16 @@ impl QuickPanel {
 
         self.update_nav_styles();
         self.render_current_tab(false);
+
+        let (_, nat) = self.glass.overlay.preferred_size();
+        let pw = nat.width().max(PANEL_W + 28) as f64;
+        let ph = (nat.height().max(260) as f64).min((usable_h - 16) as f64);
+        let x = (anchor_x as f64 - pw * 0.5).clamp(12.0, (sw as f64 - pw - 12.0).max(12.0));
+        let y = (usable_h as f64 - ph - 8.0).clamp(12.0, (usable_h as f64 - ph - 8.0).max(12.0));
+        self.anchor.set((x.round() as i32, y.round() as i32));
+
         self.glass.sync_style();
+        self.bubble.pop_in_at(x, y, pw, ph);
         self.win.present();
     }
 
@@ -326,6 +411,35 @@ impl QuickPanel {
         self.update_nav_styles();
         self.render_current_tab(false);
         self.glass.queue_draw();
+
+        // Keep panel smoothly resting above the taskbar when tab height changes (unless user dragged it!)
+        let p_c = self.clone();
+        glib::idle_add_local_once(move || {
+            if !p_c.win.is_visible() {
+                return;
+            }
+            let (sw, sh, dock_res) = {
+                let st = p_c.state.borrow();
+                (
+                    st.screen_w as f64,
+                    st.screen_h as f64,
+                    st.dock_reserved_bottom.max(56) as f64,
+                )
+            };
+            let usable_h = (sh - dock_res).max(240.0);
+            let (_, nat) = p_c.glass.overlay.preferred_size();
+            let pw = nat.width().max(PANEL_W + 28) as f64;
+            let ph = (nat.height().max(220) as f64).min((usable_h - 16.0).max(160.0));
+            let (cur_x, cur_y) = p_c.bubble.pos();
+            let nx = cur_x.clamp(12.0, (sw - pw - 12.0).max(12.0));
+            let ny = if p_c.bubble.was_moved_by_user() {
+                cur_y.clamp(12.0, (usable_h - ph - 8.0).max(12.0))
+            } else {
+                (usable_h - ph - 8.0).max(12.0)
+            };
+            p_c.anchor.set((nx.round() as i32, ny.round() as i32));
+            p_c.bubble.glide_to(nx, ny, pw, ph);
+        });
     }
 
     fn update_nav_styles(&self) {

@@ -1,4 +1,5 @@
 mod apps;
+mod bubble_physics;
 mod clipboard;
 mod context_menu;
 mod desktop;
@@ -369,12 +370,33 @@ gridview.launcher-grid > child:selected {
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 4px;
-    transition: background 80ms ease;
+    transition: background 110ms ease, transform 170ms cubic-bezier(0.22, 1.0, 0.36, 1.0), border-color 110ms ease;
 }
 
 .app-tile:hover {
     background: rgba(255, 255, 255, 0.20);
     border-color: rgba(255, 255, 255, 0.30);
+    transform: translateY(-2px) scale(1.04);
+}
+
+.launcher-scrolling .app-tile {
+    transform: scale(0.97);
+}
+
+.launcher-scrolling .app-tile:hover {
+    transform: translateY(-2px) scale(1.03);
+}
+
+.qp-drag-pill {
+    min-width: 42px;
+    min-height: 4px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.34);
+    margin-bottom: 2px;
+}
+
+.light-glass-text .qp-drag-pill {
+    background: rgba(15, 23, 42, 0.24);
 }
 
 .app-tile-pinned {

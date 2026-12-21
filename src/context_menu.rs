@@ -1,3 +1,4 @@
+use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_themed_icon;
 use crate::state::{trim_heap, SharedState};
@@ -25,12 +26,14 @@ pub enum ContextMenuEntry {
 }
 
 /// Singleton Liquid Glass context menu window (`Layer::Overlay`) styled like PlasmaShell
-/// with real-time 60 FPS KWin GPU blur + MiauLauncher optical Liquid Glass rim.
+/// with real-time 60 FPS KWin GPU blur, soap-bubble pop-in & drag physics, and instant click-outside dismiss.
 #[derive(Clone)]
 pub struct GlassContextMenu {
     win: gtk4::Window,
+    backdrop_catcher: gtk4::Box,
     content_box: gtk4::Box,
     glass: GlassPanel,
+    bubble: BubbleDragHandle,
     state: SharedState,
     pos: Rc<Cell<(i32, i32)>>,
     just_opened: Rc<Cell<bool>>,
@@ -42,11 +45,21 @@ impl GlassContextMenu {
         state: SharedState,
         monitor: Option<&gdk::Monitor>,
     ) -> Self {
+        let (init_sw, init_sh, init_dock) = {
+            let st = state.borrow();
+            (
+                st.screen_w as i32,
+                st.screen_h as i32,
+                st.dock_reserved_bottom.max(56),
+            )
+        };
+
         let win = gtk4::Window::builder()
             .application(app)
             .title("MiauShell Menu")
             .decorated(false)
-            .resizable(false)
+            .default_width(init_sw)
+            .default_height((init_sh - init_dock).max(200))
             .build();
         win.set_hide_on_close(true);
         win.add_css_class("transparent-window");
@@ -58,13 +71,37 @@ impl GlassContextMenu {
             }
             win.set_namespace(Some("miau-shell-menu"));
             win.set_layer(Layer::Overlay);
-            win.set_anchor(Edge::Left, true);
             win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Bottom, true);
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Right, true);
+            win.set_margin(Edge::Bottom, init_dock);
+            win.set_exclusive_zone(-1);
             win.set_keyboard_mode(KeyboardMode::OnDemand);
         }
 
         let pos = Rc::new(Cell::new((100i32, 100i32)));
         let just_opened = Rc::new(Cell::new(false));
+
+        let fixed = gtk4::Fixed::new();
+        fixed.set_hexpand(true);
+        fixed.set_vexpand(true);
+
+        // Zero-RAM CSS click-catcher behind the menu -> bulletproof click-outside dismiss!
+        let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        backdrop_catcher.add_css_class("launcher-click-catcher");
+        backdrop_catcher.set_size_request(init_sw, (init_sh - init_dock).max(200));
+        {
+            let outside = gtk4::GestureClick::new();
+            outside.set_button(0);
+            let win_o = win.clone();
+            outside.connect_pressed(move |g, _, _, _| {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+                win_o.set_visible(false);
+            });
+            backdrop_catcher.add_controller(outside);
+        }
+        fixed.put(&backdrop_catcher, 0.0, 0.0);
 
         let glass = {
             let pos_fb = pos.clone();
@@ -87,7 +124,38 @@ impl GlassContextMenu {
         content_box.set_size_request(248, -1);
 
         glass.set_content(&content_box);
-        win.set_child(Some(&glass.overlay));
+        fixed.put(&glass.overlay, 100.0, 100.0);
+        win.set_child(Some(&fixed));
+
+        // Soap-bubble drag physics (dragging >= 6px anywhere on the menu floats it like a desktop bubble!)
+        let bubble = {
+            let st_b = state.clone();
+            let pos_s = pos.clone();
+            let glass_s = glass.clone();
+            let st_s = state.clone();
+            BubbleDragHandle::attach(
+                &fixed,
+                &glass.overlay,
+                (100.0, 100.0),
+                BubblePhysicsTuning::popup(),
+                move || {
+                    let st = st_b.borrow();
+                    (
+                        st.screen_w as f64,
+                        (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(200.0),
+                    )
+                },
+                |x, y, cx, cy, pw, ph| x >= cx && x <= cx + pw && y >= cy && y <= cy + ph,
+                None,
+                Some(Rc::new(move |nx, ny| {
+                    pos_s.set((nx.round() as i32, ny.round() as i32));
+                    if !st_s.borrow().use_live_gpu_blur() {
+                        glass_s.clear_cache();
+                        glass_s.queue_draw();
+                    }
+                })),
+            )
+        };
 
         // Escape dismisses the menu
         let key_ctrl = gtk4::EventControllerKey::new();
@@ -152,8 +220,10 @@ impl GlassContextMenu {
 
         Self {
             win,
+            backdrop_catcher,
             content_box,
             glass,
+            bubble,
             state,
             pos,
             just_opened,
@@ -176,8 +246,6 @@ impl GlassContextMenu {
         while let Some(child) = self.content_box.first_child() {
             self.content_box.remove(&child);
         }
-
-        let mut est_h = 20i32;
 
         for entry in entries {
             match entry {
@@ -215,7 +283,6 @@ impl GlassContextMenu {
                     }
                     row.append(&col);
                     self.content_box.append(&row);
-                    est_h += 42;
                 }
                 ContextMenuEntry::Separator => {
                     let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
@@ -223,7 +290,6 @@ impl GlassContextMenu {
                     sep.set_margin_top(3);
                     sep.set_margin_bottom(3);
                     self.content_box.append(&sep);
-                    est_h += 9;
                 }
                 ContextMenuEntry::Action {
                     icon,
@@ -253,41 +319,38 @@ impl GlassContextMenu {
                         on_click();
                     });
                     self.content_box.append(&btn);
-                    est_h += 36;
                 }
             }
         }
 
-        let (sw, sh) = {
+        let (sw, sh, dock_res) = {
             let st = self.state.borrow();
-            (st.screen_w as i32, st.screen_h as i32)
+            (
+                st.screen_w as i32,
+                st.screen_h as i32,
+                st.dock_reserved_bottom.max(56),
+            )
         };
-        let est_w = 270;
-        let x = screen_x.clamp(8, (sw - est_w - 8).max(8));
-        let y = if anchor_above {
-            (screen_y - est_h).clamp(8, (sh - est_h - 8).max(8))
-        } else {
-            screen_y.clamp(8, (sh - est_h - 8).max(8))
-        };
-        self.pos.set((x, y));
-
-        self.win.set_visible(false);
+        let usable_h = (sh - dock_res).max(200);
         if gtk4_layer_shell::is_supported() {
-            if anchor_above {
-                self.win.set_anchor(Edge::Top, false);
-                self.win.set_anchor(Edge::Bottom, true);
-                let mb = (sh - screen_y).clamp(10, (sh - 64).max(10));
-                self.win.set_margin(Edge::Left, x);
-                self.win.set_margin(Edge::Bottom, mb);
-                self.win.set_margin(Edge::Top, 0);
-            } else {
-                self.win.set_anchor(Edge::Bottom, false);
-                self.win.set_anchor(Edge::Top, true);
-                self.win.set_margin(Edge::Left, x);
-                self.win.set_margin(Edge::Top, y);
-                self.win.set_margin(Edge::Bottom, 0);
-            }
+            self.win.set_margin(Edge::Bottom, dock_res);
         }
+        self.backdrop_catcher.set_size_request(sw, usable_h);
+
+        let (_, nat) = self.glass.overlay.preferred_size();
+        let pw = nat.width().max(268) as f64;
+        let ph = nat.height().max(90) as f64;
+
+        let max_x = (sw as f64 - pw - 8.0).max(8.0);
+        let max_y = (usable_h as f64 - ph - 8.0).max(8.0);
+        let x = (screen_x as f64).clamp(8.0, max_x);
+        let y = if anchor_above {
+            (screen_y as f64 - ph).clamp(8.0, max_y)
+        } else {
+            (screen_y as f64).clamp(8.0, max_y)
+        };
+
+        self.pos.set((x.round() as i32, y.round() as i32));
 
         self.just_opened.set(true);
         let jo = self.just_opened.clone();
@@ -296,6 +359,7 @@ impl GlassContextMenu {
         });
 
         self.glass.sync_style();
+        self.bubble.pop_in_at(x, y, pw, ph);
         self.win.present();
     }
 

@@ -1,0 +1,473 @@
+use gtk4::glib;
+use gtk4::graphene;
+use gtk4::gsk;
+use gtk4::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// Configuration tuning how strongly a floating Liquid Glass panel squashes, tilts,
+/// and glides like a soap bubble when dragged or popped in.
+#[derive(Clone, Copy)]
+pub struct BubblePhysicsTuning {
+    pub lift_scale: f64,
+    pub stretch_gain: f64,
+    pub max_stretch: f64,
+    pub tilt_gain: f64,
+    pub max_tilt_deg: f64,
+    pub release_inertia: f64,
+}
+
+impl BubblePhysicsTuning {
+    /// Tuned for large floating cards like the App Launcher (crisp, responsive, subtle organic wobble).
+    pub fn launcher() -> Self {
+        Self {
+            lift_scale: 1.028,
+            stretch_gain: 0.0036,
+            max_stretch: 0.075,
+            tilt_gain: 0.14,
+            max_tilt_deg: 3.6,
+            release_inertia: 2.0,
+        }
+    }
+
+    /// Tuned for medium floating popups (Quick Panel, Clipboard History, Overflow Drawer, Context Menu).
+    pub fn popup() -> Self {
+        Self {
+            lift_scale: 1.036,
+            stretch_gain: 0.0048,
+            max_stretch: 0.10,
+            tilt_gain: 0.20,
+            max_tilt_deg: 5.0,
+            release_inertia: 2.2,
+        }
+    }
+}
+
+struct BubbleMotionState {
+    cur_x: f64,
+    cur_y: f64,
+    target_x: f64,
+    target_y: f64,
+    vel_x: f64,
+    vel_y: f64,
+    sx: f64,
+    sy: f64,
+    rot: f64,
+    vsx: f64,
+    vsy: f64,
+    vrot: f64,
+    w: f64,
+    h: f64,
+    start_x: f64,
+    start_y: f64,
+    holding: bool,
+    engaged: bool,
+    anim_running: bool,
+    last_frame_us: i64,
+    moved_by_user: bool,
+    tuning: BubblePhysicsTuning,
+}
+
+/// Reusable VSync 60/120 FPS pure-GPU soap-bubble drag & pop-in controller for any
+/// Liquid Glass panel inside a fullscreen `gtk4::Fixed` container!
+/// Uses `Fixed::set_child_transform` -> ZERO CSS invalidation, ZERO layout reflow, 0% CPU when settled!
+#[derive(Clone)]
+pub struct BubbleDragHandle {
+    fixed: gtk4::Fixed,
+    panel: gtk4::Widget,
+    pos: Rc<Cell<(f64, f64)>>,
+    motion: Rc<RefCell<BubbleMotionState>>,
+    on_settle: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
+}
+
+impl BubbleDragHandle {
+    /// Attaches stationary-parent `GestureDrag` (Capture phase) onto `fixed` so dragging
+    /// the handle region of `panel` gives exact desktop-widget soap-bubble physics!
+    ///
+    /// - `bounds_fn`: returns `(usable_w, usable_h)` for clamping inside screen bounds.
+    /// - `hit_handle`: given `(click_x, click_y, panel_x, panel_y, panel_w, panel_h)`, returns `true`
+    ///   when dragging from that point should grab & move the panel.
+    /// - `on_drag_start`: optional callback (e.g. hide open sub-menus when drag engages).
+    /// - `on_settle`: optional callback invoked once the panel finishes its landing bounce `(x, y)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach(
+        fixed: &gtk4::Fixed,
+        panel: &impl IsA<gtk4::Widget>,
+        initial_pos: (f64, f64),
+        tuning: BubblePhysicsTuning,
+        bounds_fn: impl Fn() -> (f64, f64) + 'static,
+        hit_handle: impl Fn(f64, f64, f64, f64, f64, f64) -> bool + 'static,
+        on_drag_start: Option<Rc<dyn Fn()>>,
+        on_settle: Option<Rc<dyn Fn(f64, f64)>>,
+    ) -> Self {
+        let panel_w: gtk4::Widget = panel.clone().upcast();
+        let pos = Rc::new(Cell::new(initial_pos));
+        let motion = Rc::new(RefCell::new(BubbleMotionState {
+            cur_x: initial_pos.0,
+            cur_y: initial_pos.1,
+            target_x: initial_pos.0,
+            target_y: initial_pos.1,
+            vel_x: 0.0,
+            vel_y: 0.0,
+            sx: 1.0,
+            sy: 1.0,
+            rot: 0.0,
+            vsx: 0.0,
+            vsy: 0.0,
+            vrot: 0.0,
+            w: 360.0,
+            h: 260.0,
+            start_x: initial_pos.0,
+            start_y: initial_pos.1,
+            holding: false,
+            engaged: false,
+            anim_running: false,
+            last_frame_us: 0,
+            moved_by_user: false,
+            tuning,
+        }));
+        let on_settle_slot = Rc::new(RefCell::new(on_settle));
+
+        let handle = Self {
+            fixed: fixed.clone(),
+            panel: panel_w.clone(),
+            pos: pos.clone(),
+            motion: motion.clone(),
+            on_settle: on_settle_slot.clone(),
+        };
+
+        let bounds_rc: Rc<dyn Fn() -> (f64, f64)> = Rc::new(bounds_fn);
+
+        let drag = gtk4::GestureDrag::new();
+        drag.set_button(1);
+        drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
+
+        // Begin: check if pointer landed inside the panel's drag handle
+        {
+            let m_b = motion.clone();
+            let pos_b = pos.clone();
+            let panel_b = panel_w.clone();
+            drag.connect_drag_begin(move |g, x, y| {
+                let (cx, cy) = pos_b.get();
+                let pw = (panel_b.width().max(120)) as f64;
+                let ph = (panel_b.height().max(80)) as f64;
+                if hit_handle(x, y, cx, cy, pw, ph) {
+                    let mut st = m_b.borrow_mut();
+                    st.w = pw;
+                    st.h = ph;
+                    st.start_x = st.cur_x;
+                    st.start_y = st.cur_y;
+                    st.holding = true;
+                    st.engaged = false;
+                } else {
+                    let mut st = m_b.borrow_mut();
+                    st.holding = false;
+                    st.engaged = false;
+                    g.set_state(gtk4::EventSequenceState::Denied);
+                }
+            });
+        }
+
+        // Update: engage after 6px threshold -> claim gesture, apply lift pop impulse, run VSync loop!
+        {
+            let h_u = handle.clone();
+            let bounds_u = bounds_rc.clone();
+            let on_start_u = on_drag_start;
+            drag.connect_drag_update(move |g, ox, oy| {
+                let should_start_loop;
+                let trigger_start_cb;
+                {
+                    let mut st = h_u.motion.borrow_mut();
+                    if !st.holding {
+                        return;
+                    }
+                    if !st.engaged {
+                        if ox.hypot(oy) < 6.0 {
+                            return;
+                        }
+                        st.engaged = true;
+                        st.moved_by_user = true;
+                        g.set_state(gtk4::EventSequenceState::Claimed);
+                        // Gentle soap-bubble lift pop!
+                        st.vsx += 0.026;
+                        st.vsy += 0.026;
+                        trigger_start_cb = true;
+                    } else {
+                        trigger_start_cb = false;
+                    }
+
+                    let pw = (h_u.panel.width().max(120)) as f64;
+                    let ph = (h_u.panel.height().max(80)) as f64;
+                    st.w = pw;
+                    st.h = ph;
+                    let (sw, sh) = bounds_u();
+                    let max_x = (sw - pw - 8.0).max(8.0);
+                    let max_y = (sh - ph - 8.0).max(8.0);
+                    st.target_x = (st.start_x + ox).clamp(8.0, max_x);
+                    st.target_y = (st.start_y + oy).clamp(8.0, max_y);
+                    should_start_loop = !st.anim_running;
+                }
+
+                if trigger_start_cb {
+                    if let Some(ref cb) = on_start_u {
+                        cb();
+                    }
+                }
+                if should_start_loop {
+                    h_u.ensure_tick_loop();
+                }
+            });
+        }
+
+        // End: release with subtle soap-bubble glide inertia + landing squash-and-bounce!
+        {
+            let h_e = handle.clone();
+            let bounds_e = bounds_rc;
+            drag.connect_drag_end(move |_, _, _| {
+                let mut st = h_e.motion.borrow_mut();
+                if !st.engaged {
+                    st.holding = false;
+                    return;
+                }
+                st.holding = false;
+                let (sw, sh) = bounds_e();
+                let max_x = (sw - st.w - 8.0).max(8.0);
+                let max_y = (sh - st.h - 8.0).max(8.0);
+                let inertia = st.tuning.release_inertia;
+                st.target_x = (st.cur_x + st.vel_x * inertia).clamp(8.0, max_x);
+                st.target_y = (st.cur_y + st.vel_y * inertia).clamp(8.0, max_y);
+                // Landing squash impulse for organic jelly settle
+                st.vsx -= 0.018;
+                st.vsy += 0.018;
+            });
+        }
+
+        fixed.add_controller(drag);
+        handle
+    }
+
+    pub fn pos(&self) -> (f64, f64) {
+        self.pos.get()
+    }
+
+    pub fn was_moved_by_user(&self) -> bool {
+        self.motion.borrow().moved_by_user
+    }
+
+    /// Immediately places the panel at `(x, y)` without animation (e.g. before hidden reset).
+    #[allow(dead_code)]
+    pub fn snap_to(&self, x: f64, y: f64) {
+        {
+            let mut st = self.motion.borrow_mut();
+            st.cur_x = x;
+            st.cur_y = y;
+            st.target_x = x;
+            st.target_y = y;
+            st.vel_x = 0.0;
+            st.vel_y = 0.0;
+            st.sx = 1.0;
+            st.sy = 1.0;
+            st.rot = 0.0;
+            st.vsx = 0.0;
+            st.vsy = 0.0;
+            st.vrot = 0.0;
+            st.holding = false;
+            st.engaged = false;
+            st.moved_by_user = false;
+        }
+        self.pos.set((x, y));
+        self.fixed.move_(&self.panel, x, y);
+    }
+
+    /// Smoothly glides the panel to `(nx, ny)` with soap-bubble physics (e.g. "Centrar" button!).
+    pub fn glide_to(&self, nx: f64, ny: f64, w: f64, h: f64) {
+        let start_loop = {
+            let mut st = self.motion.borrow_mut();
+            st.w = w.max(80.0);
+            st.h = h.max(60.0);
+            st.target_x = nx;
+            st.target_y = ny;
+            st.holding = false;
+            st.engaged = false;
+            st.vsx += 0.016;
+            st.vsy -= 0.012;
+            !st.anim_running
+        };
+        if start_loop {
+            self.ensure_tick_loop();
+        }
+    }
+
+    /// Plays a silky VSync soap-bubble pop-in entrance ending cleanly at `(x, y)`!
+    pub fn pop_in_at(&self, x: f64, y: f64, w: f64, h: f64) {
+        let start_loop = {
+            let mut st = self.motion.borrow_mut();
+            st.w = w.max(80.0);
+            st.h = h.max(60.0);
+            st.cur_x = x;
+            st.cur_y = y + 14.0;
+            st.target_x = x;
+            st.target_y = y;
+            st.vel_x = 0.0;
+            st.vel_y = 0.0;
+            st.sx = 0.92;
+            st.sy = 0.88;
+            st.rot = 0.0;
+            st.vsx = 0.024;
+            st.vsy = 0.032;
+            st.vrot = 0.0;
+            st.holding = false;
+            st.engaged = false;
+            st.moved_by_user = false;
+            !st.anim_running
+        };
+        self.pos.set((x, y));
+        self.apply_transform(x, y + 14.0, w.max(80.0), h.max(60.0), 0.92, 0.88, 0.0);
+        if start_loop {
+            self.ensure_tick_loop();
+        }
+    }
+
+    fn apply_transform(&self, tx: f64, ty: f64, w: f64, h: f64, sx: f64, sy: f64, rot: f64) {
+        let hw = (w * 0.5) as f32;
+        let hh = (h * 0.5) as f32;
+        let xform = gsk::Transform::new()
+            .translate(&graphene::Point::new(tx as f32 + hw, ty as f32 + hh))
+            .rotate(rot as f32)
+            .scale(sx as f32, sy as f32)
+            .translate(&graphene::Point::new(-hw, -hh));
+        self.fixed.set_child_transform(&self.panel, Some(&xform));
+    }
+
+    fn ensure_tick_loop(&self) {
+        {
+            let mut st = self.motion.borrow_mut();
+            if st.anim_running {
+                return;
+            }
+            st.anim_running = true;
+            st.last_frame_us = 0;
+        }
+
+        let motion_l = self.motion.clone();
+        let pos_l = self.pos.clone();
+        let panel_l = self.panel.clone();
+        let settle_l = self.on_settle.clone();
+
+        self.fixed.add_tick_callback(move |fixed_ref, clock| {
+            let mut settled_pos: Option<(f64, f64, bool)> = None;
+            {
+                let mut st = motion_l.borrow_mut();
+                if !st.anim_running {
+                    return glib::ControlFlow::Break;
+                }
+
+                // Refresh actual size once GTK finishes layout
+                let rw = panel_l.width();
+                let rh = panel_l.height();
+                if rw > 40 && rh > 40 {
+                    st.w = rw as f64;
+                    st.h = rh as f64;
+                }
+
+                let now_us = clock.frame_time();
+                let dt_scale = if st.last_frame_us > 0 && now_us > st.last_frame_us {
+                    (((now_us - st.last_frame_us) as f64) / 16_666.7).clamp(0.4, 2.2)
+                } else {
+                    1.0
+                };
+                st.last_frame_us = now_us;
+
+                // Smooth bubble follow + frame-rate-independent velocity
+                let base_follow: f64 = if st.holding { 0.45 } else { 0.28 };
+                let follow = 1.0 - (1.0 - base_follow).powf(dt_scale);
+                let next_x = st.cur_x + (st.target_x - st.cur_x) * follow;
+                let next_y = st.cur_y + (st.target_y - st.cur_y) * follow;
+                let dx = (next_x - st.cur_x) / dt_scale;
+                let dy = (next_y - st.cur_y) / dt_scale;
+                st.vel_x = st.vel_x * 0.45 + dx * 0.55;
+                st.vel_y = st.vel_y * 0.45 + dy * 0.55;
+                st.cur_x = next_x;
+                st.cur_y = next_y;
+
+                // Volume-preserving soap-bubble squash & stretch + subtle directional tilt
+                let t = st.tuning;
+                let (goal_sx, goal_sy, goal_rot) = if st.holding {
+                    let vx = st.vel_x.abs();
+                    let vy = st.vel_y.abs();
+                    let stretch_x = (vx * t.stretch_gain - vy * t.stretch_gain * 0.62)
+                        .clamp(-t.max_stretch * 0.8, t.max_stretch);
+                    let stretch_y = (vy * t.stretch_gain - vx * t.stretch_gain * 0.62)
+                        .clamp(-t.max_stretch * 0.8, t.max_stretch);
+                    let tilt = (st.vel_x * t.tilt_gain).clamp(-t.max_tilt_deg, t.max_tilt_deg);
+                    (t.lift_scale + stretch_x, t.lift_scale + stretch_y, tilt)
+                } else {
+                    (1.0, 1.0, 0.0)
+                };
+
+                // Under-damped spring-damper for organic soap-bubble elasticity
+                let stiffness = if st.holding { 0.28 } else { 0.25 };
+                let base_damp: f64 = if st.holding { 0.68 } else { 0.70 };
+                let damping = base_damp.powf(dt_scale);
+                st.vsx = (st.vsx + (goal_sx - st.sx) * stiffness * dt_scale) * damping;
+                st.vsy = (st.vsy + (goal_sy - st.sy) * stiffness * dt_scale) * damping;
+                st.vrot = (st.vrot + (goal_rot - st.rot) * stiffness * dt_scale) * damping;
+                st.sx = (st.sx + st.vsx * dt_scale).clamp(0.84, 1.16);
+                st.sy = (st.sy + st.vsy * dt_scale).clamp(0.84, 1.16);
+                st.rot = (st.rot + st.vrot * dt_scale).clamp(-7.5, 7.5);
+
+                pos_l.set((st.cur_x, st.cur_y));
+
+                // Pure GPU matrix transform (ZERO layout, ZERO CSS cascade!)
+                let hw = (st.w * 0.5) as f32;
+                let hh = (st.h * 0.5) as f32;
+                let xform = gsk::Transform::new()
+                    .translate(&graphene::Point::new(
+                        st.cur_x as f32 + hw,
+                        st.cur_y as f32 + hh,
+                    ))
+                    .rotate(st.rot as f32)
+                    .scale(st.sx as f32, st.sy as f32)
+                    .translate(&graphene::Point::new(-hw, -hh));
+                fixed_ref.set_child_transform(&panel_l, Some(&xform));
+
+                if !st.holding {
+                    let pos_settled = (st.target_x - st.cur_x).abs() < 0.35
+                        && (st.target_y - st.cur_y).abs() < 0.35;
+                    let scale_settled = (st.sx - 1.0).abs() < 0.0025
+                        && (st.sy - 1.0).abs() < 0.0025
+                        && st.vsx.abs() < 0.002
+                        && st.vsy.abs() < 0.002
+                        && st.rot.abs() < 0.08
+                        && st.vrot.abs() < 0.08;
+                    if pos_settled && scale_settled {
+                        st.cur_x = st.target_x;
+                        st.cur_y = st.target_y;
+                        st.sx = 1.0;
+                        st.sy = 1.0;
+                        st.rot = 0.0;
+                        st.vsx = 0.0;
+                        st.vsy = 0.0;
+                        st.vrot = 0.0;
+                        st.anim_running = false;
+                        pos_l.set((st.cur_x, st.cur_y));
+                        fixed_ref.move_(&panel_l, st.cur_x, st.cur_y);
+                        let was_drag = st.engaged;
+                        st.engaged = false;
+                        settled_pos = Some((st.cur_x, st.cur_y, was_drag));
+                    }
+                }
+            }
+
+            if let Some((nx, ny, was_drag)) = settled_pos {
+                if was_drag {
+                    if let Some(cb) = settle_l.borrow().as_ref().cloned() {
+                        cb(nx, ny);
+                    }
+                }
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+}

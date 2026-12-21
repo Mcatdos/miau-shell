@@ -1,3 +1,4 @@
+use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
 use crate::context_menu::GlassContextMenu;
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::liquid_glass::SectionMode;
@@ -14,13 +15,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// Floating Liquid Glass overflow drawer opened by clicking the `▴` tab on the taskbar.
-/// Houses any sections the user chose to collapse (MiauMouse / GPU Screen Recorder tray apps,
-/// System indicators, Clipboard, Clock, Widgets, Launcher, Settings) with live 60 FPS GPU blur & 0 idle RAM!
+/// Houses any sections the user chose to collapse with soap-bubble drag physics, live 60 FPS GPU blur & 0 idle RAM!
 #[derive(Clone)]
 pub struct OverflowDrawer {
     win: gtk4::Window,
+    backdrop_catcher: gtk4::Box,
     content_box: gtk4::Box,
     glass: GlassPanel,
+    bubble: BubbleDragHandle,
     state: SharedState,
     anchor: Rc<Cell<(i32, i32)>>,
     just_opened: Rc<Cell<bool>>,
@@ -32,11 +34,21 @@ impl OverflowDrawer {
         state: SharedState,
         monitor: Option<&gdk::Monitor>,
     ) -> Self {
+        let (init_sw, init_sh, init_dock) = {
+            let st = state.borrow();
+            (
+                st.screen_w as i32,
+                st.screen_h as i32,
+                st.dock_reserved_bottom.max(56),
+            )
+        };
+
         let win = gtk4::Window::builder()
             .application(app)
             .title("MiauShell Overflow")
             .decorated(false)
-            .resizable(false)
+            .default_width(init_sw)
+            .default_height((init_sh - init_dock).max(200))
             .build();
         win.set_hide_on_close(true);
         win.add_css_class("transparent-window");
@@ -48,34 +60,94 @@ impl OverflowDrawer {
             }
             win.set_namespace(Some("miau-overflow-drawer"));
             win.set_layer(Layer::Overlay);
-            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Top, true);
             win.set_anchor(Edge::Bottom, true);
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Right, true);
+            win.set_margin(Edge::Bottom, init_dock);
+            win.set_exclusive_zone(-1);
             win.set_keyboard_mode(KeyboardMode::OnDemand);
         }
 
-        let anchor = Rc::new(Cell::new((600i32, 74i32)));
+        let anchor = Rc::new(Cell::new((600i32, 260i32)));
         let just_opened = Rc::new(Cell::new(false));
+
+        let fixed = gtk4::Fixed::new();
+        fixed.set_hexpand(true);
+        fixed.set_vexpand(true);
+
+        let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        backdrop_catcher.add_css_class("launcher-click-catcher");
+        backdrop_catcher.set_size_request(init_sw, (init_sh - init_dock).max(200));
+        {
+            let outside = gtk4::GestureClick::new();
+            outside.set_button(0);
+            let win_o = win.clone();
+            outside.connect_pressed(move |g, _, _, _| {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+                win_o.set_visible(false);
+            });
+            backdrop_catcher.add_controller(outside);
+        }
+        fixed.put(&backdrop_catcher, 0.0, 0.0);
 
         let glass = {
             let anc_fb = anchor.clone();
-            let st_fb = state.clone();
             GlassPanel::new(
                 state.clone(),
                 GlassPanelOptions::popup(20.0),
-                Some(Rc::new(move |_w, h| {
-                    let (ml, mb) = anc_fb.get();
-                    let sh = st_fb.borrow().screen_h as i32;
-                    (ml as f32, (sh - mb - h).max(0) as f32)
+                Some(Rc::new(move |_w, _h| {
+                    let (px, py) = anc_fb.get();
+                    (px as f32, py as f32)
                 })),
             )
         };
 
-        let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        content_box.add_css_class("qp-shell");
-        content_box.set_size_request(280, -1);
+        let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        wrapper.add_css_class("qp-shell");
+        wrapper.set_size_request(280, -1);
 
-        glass.set_content(&content_box);
-        win.set_child(Some(&glass.overlay));
+        let drag_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        drag_pill.add_css_class("qp-drag-pill");
+        drag_pill.set_halign(gtk4::Align::Center);
+        drag_pill.set_tooltip_text(Some("Arrastra para mover este cajón"));
+        wrapper.append(&drag_pill);
+
+        let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        wrapper.append(&content_box);
+
+        glass.set_content(&wrapper);
+        fixed.put(&glass.overlay, 600.0, 260.0);
+        win.set_child(Some(&fixed));
+
+        let bubble = {
+            let st_b = state.clone();
+            let anc_s = anchor.clone();
+            let glass_s = glass.clone();
+            let st_s = state.clone();
+            BubbleDragHandle::attach(
+                &fixed,
+                &glass.overlay,
+                (600.0, 260.0),
+                BubblePhysicsTuning::popup(),
+                move || {
+                    let st = st_b.borrow();
+                    (
+                        st.screen_w as f64,
+                        (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(200.0),
+                    )
+                },
+                |x, y, cx, cy, pw, ph| x >= cx && x <= cx + pw && y >= cy && y <= cy + ph.min(56.0),
+                None,
+                Some(Rc::new(move |nx, ny| {
+                    anc_s.set((nx.round() as i32, ny.round() as i32));
+                    if !st_s.borrow().use_live_gpu_blur() {
+                        glass_s.clear_cache();
+                        glass_s.queue_draw();
+                    }
+                })),
+            )
+        };
 
         // Escape dismisses
         let key_ctrl = gtk4::EventControllerKey::new();
@@ -155,8 +227,10 @@ impl OverflowDrawer {
 
         Self {
             win,
+            backdrop_catcher,
             content_box,
             glass,
+            bubble,
             state,
             anchor,
             just_opened,
@@ -405,15 +479,19 @@ impl OverflowDrawer {
             self.content_box.append(&q_row);
         }
 
-        let panel_w = 304;
-        let x = (anchor_x - panel_w / 2).clamp(12, (sw - panel_w - 12).max(12));
-        let margin_b = (sh - anchor_y_bottom).clamp(10, (sh - 120).max(10));
-        self.anchor.set((x, margin_b));
-
+        let dock_res = self.state.borrow().dock_reserved_bottom.max(56);
+        let usable_h = (sh - dock_res).max(200);
         if gtk4_layer_shell::is_supported() {
-            self.win.set_margin(Edge::Left, x);
-            self.win.set_margin(Edge::Bottom, margin_b);
+            self.win.set_margin(Edge::Bottom, dock_res);
         }
+        self.backdrop_catcher.set_size_request(sw, usable_h);
+
+        let (_, nat) = self.glass.overlay.preferred_size();
+        let pw = nat.width().max(304) as f64;
+        let ph = (nat.height().max(96) as f64).min((usable_h - 16) as f64);
+        let x = (anchor_x as f64 - pw * 0.5).clamp(12.0, (sw as f64 - pw - 12.0).max(12.0));
+        let y = (usable_h as f64 - ph - 8.0).clamp(12.0, (usable_h as f64 - ph - 8.0).max(12.0));
+        self.anchor.set((x.round() as i32, y.round() as i32));
 
         self.just_opened.set(true);
         let jo = self.just_opened.clone();
@@ -422,6 +500,7 @@ impl OverflowDrawer {
         });
 
         self.glass.sync_style();
+        self.bubble.pop_in_at(x, y, pw, ph);
         self.win.present();
     }
 }

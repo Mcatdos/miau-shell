@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct ActiveAnim {
     started: Instant,
@@ -101,11 +101,20 @@ impl LaunchAnimator {
             ],
         };
 
+        let (sw, sh) = {
+            let st = self.state.borrow();
+            (st.screen_w.max(640) as i32, st.screen_h.max(480) as i32)
+        };
+
+        // IMPORTANT: Do NOT set `.resizable(false)` on a fullscreen layer-shell overlay!
+        // With `resizable(false)` and an unsized DrawingArea, GTK4+KWin shrinks the layer surface
+        // to a small box in the top-left corner (0, 0) instead of spanning the full monitor!
         let win = gtk4::Window::builder()
             .application(&self.app)
             .title("MiauShell Launch Animation")
             .decorated(false)
-            .resizable(false)
+            .default_width(sw)
+            .default_height(sh)
             .build();
         win.add_css_class("transparent-window");
 
@@ -126,8 +135,8 @@ impl LaunchAnimator {
 
         let active = Rc::new(RefCell::new(Some(ActiveAnim {
             started: Instant::now(),
-            origin_x,
-            origin_y,
+            origin_x: origin_x.clamp(16.0, (sw as f64 - 16.0).max(16.0)),
+            origin_y: origin_y.clamp(16.0, (sh as f64 - 16.0).max(16.0)),
             origin_size: origin_size.max(32.0),
             color_rgb,
             icon_texture: tex,
@@ -137,8 +146,12 @@ impl LaunchAnimator {
         })));
 
         let area = gtk4::DrawingArea::new();
+        area.set_content_width(sw);
+        area.set_content_height(sh);
+        area.set_size_request(sw, sh);
         area.set_hexpand(true);
         area.set_vexpand(true);
+        area.set_can_target(false);
 
         {
             let active_d = active.clone();
@@ -281,10 +294,10 @@ impl LaunchAnimator {
         win.set_child(Some(&area));
         win.present();
 
+        // VSync-locked frame-clock loop (silky 60/120 FPS, destroys overlay cleanly on finish!)
         let active_t = active;
-        let area_t = area;
         let win_t = win;
-        glib::timeout_add_local(Duration::from_millis(16), move || {
+        area.add_tick_callback(move |area_ref, _clock| {
             let mut should_stop = false;
             let mut launch_now: Option<Box<dyn FnOnce()>> = None;
 
@@ -318,7 +331,7 @@ impl LaunchAnimator {
                 trim_heap();
                 glib::ControlFlow::Break
             } else {
-                area_t.queue_draw();
+                area_ref.queue_draw();
                 glib::ControlFlow::Continue
             }
         });
