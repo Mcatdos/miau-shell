@@ -874,11 +874,13 @@ pub fn build_taskbar(
     sys_sep.add_css_class("dock-sep");
     bar.append(&sys_sep);
 
-    // 2d. Clipboard History button (Ctrl+C text & images!)
+    // 2d. Clipboard History button (Win+V · Ctrl+C text & images!)
     let clip_btn = gtk4::Button::new();
     clip_btn.add_css_class("dock-btn");
     clip_btn.set_valign(gtk4::Align::Center);
-    clip_btn.set_tooltip_text(Some("Historial del portapapeles (Ctrl+C: textos e imágenes)"));
+    clip_btn.set_tooltip_text(Some(
+        "Historial del portapapeles (Win + V · textos e imágenes)",
+    ));
     {
         let cp = clipboard_popup.clone();
         let st_cp = state.clone();
@@ -1448,7 +1450,9 @@ pub fn build_taskbar(
             };
 
             // Compute visual fingerprint: skip tearing down & recreating 15-25 buttons when
-            // nothing visually changed! Include titles so hover preview cards always get fresh titles!
+            // nothing visually changed (e.g. browser tab title changing in icon-only mode)!
+            // Hover previews query live `state.open_windows` directly so titles are always fresh
+            // without ever interrupting an active hover or file-drag gesture!
             let mut fp = 0xcbf29ce484222325u64;
             let mut mix = |bytes: &[u8]| {
                 for &b in bytes {
@@ -1466,7 +1470,9 @@ pub fn build_taskbar(
                 mix(w.id.as_bytes());
                 mix(w.app_id.as_bytes());
                 mix(&[w.active as u8, w.minimized as u8, w.urgent as u8]);
-                mix(w.title.as_bytes());
+                if show_titles {
+                    mix(w.title.as_bytes());
+                }
             }
             if fp == fp_c.get() && strip_c.first_child().is_some() {
                 return;
@@ -1520,7 +1526,7 @@ pub fn build_taskbar(
                     btn.set_tooltip_text(Some(&desktop_app.name));
                 }
 
-                // Hover preview for running apps (shows live KWin thumbnails for ALL open windows of this app!)
+                // Hover preview + Drag-and-drop spring-load raise (like PlasmaShell!) for running apps
                 if is_running {
                     let motion = gtk4::EventControllerMotion::new();
                     let wp_e = wp_c.clone();
@@ -1528,19 +1534,27 @@ pub fn build_taskbar(
                     let win_e = win_c.clone();
                     let btn_w = btn.downgrade();
                     let gkey = format!("pin:{}", desktop_app.id);
-                    let aname = desktop_app.name.clone();
-                    let aicon = desktop_app.icon.clone();
-                    let m_list = matching.clone();
+                    let app_match = desktop_app.clone();
                     motion.connect_enter(move |_, _, _| {
                         let Some(b) = btn_w.upgrade() else {
                             return;
                         };
+                        let live_wins: Vec<OpenWindow> = st_e
+                            .borrow()
+                            .open_windows
+                            .iter()
+                            .filter(|w| window_matches_desktop_app(w, &app_match))
+                            .cloned()
+                            .collect();
+                        if live_wins.is_empty() {
+                            return;
+                        }
                         let (ax, ay) = compute_dock_anchor_center(&st_e, &win_e, &b);
                         wp_e.schedule_show(
                             gkey.clone(),
-                            aname.clone(),
-                            aicon.clone(),
-                            m_list.clone(),
+                            app_match.name.clone(),
+                            app_match.icon.clone(),
+                            live_wins,
                             ax,
                             ay,
                         );
@@ -1550,6 +1564,62 @@ pub fn build_taskbar(
                         wp_l.schedule_hide();
                     });
                     btn.add_controller(motion);
+
+                    // Dragging files from Dolphin (or any app) over this taskbar icon:
+                    // - 1 window open: raises/focuses that window after 320ms!
+                    // - multiple windows open: pops up preview cards immediately so you can hover the exact window!
+                    let dnd_motion = gtk4::DropControllerMotion::new();
+                    let dnd_gen = Rc::new(Cell::new(0u64));
+                    let dg_e = dnd_gen.clone();
+                    let st_d = state_p.clone();
+                    let win_d = win_c.clone();
+                    let wp_d = wp_c.clone();
+                    let btn_dw = btn.downgrade();
+                    let gkey_d = format!("pin:{}", desktop_app.id);
+                    let app_d = desktop_app.clone();
+                    dnd_motion.connect_enter(move |_, _, _| {
+                        let g = dg_e.get().wrapping_add(1);
+                        dg_e.set(g);
+                        let Some(b) = btn_dw.upgrade() else {
+                            return;
+                        };
+                        let live_wins: Vec<OpenWindow> = st_d
+                            .borrow()
+                            .open_windows
+                            .iter()
+                            .filter(|w| window_matches_desktop_app(w, &app_d))
+                            .cloned()
+                            .collect();
+                        if live_wins.len() == 1 {
+                            let wid = live_wins[0].id.clone();
+                            let dg2 = dg_e.clone();
+                            let st2 = st_d.clone();
+                            let wp2 = wp_d.clone();
+                            glib::timeout_add_local_once(Duration::from_millis(320), move || {
+                                if dg2.get() == g {
+                                    wp2.hide_now();
+                                    st2.borrow().window_tracker.activate(&wid);
+                                }
+                            });
+                        } else if live_wins.len() > 1 {
+                            let (ax, ay) = compute_dock_anchor_center(&st_d, &win_d, &b);
+                            wp_d.show_for_dnd(
+                                gkey_d.clone(),
+                                app_d.name.clone(),
+                                app_d.icon.clone(),
+                                live_wins,
+                                ax,
+                                ay,
+                            );
+                        }
+                    });
+                    let dg_l = dnd_gen;
+                    let wp_dl = wp_c.clone();
+                    dnd_motion.connect_leave(move |_| {
+                        dg_l.set(dg_l.get().wrapping_add(1));
+                        wp_dl.schedule_hide();
+                    });
+                    btn.add_controller(dnd_motion);
                 }
 
                 // Left click: focus/cycle/minimize if running, else launch with custom animation!
@@ -1846,7 +1916,7 @@ pub fn build_taskbar(
                     show_titles,
                 );
 
-                // Hover preview showing ALL open windows in this group!
+                // Hover preview + Drag-and-drop spring-load raise showing ALL live windows in this group!
                 {
                     let motion = gtk4::EventControllerMotion::new();
                     let wp_e = wp_c.clone();
@@ -1854,19 +1924,36 @@ pub fn build_taskbar(
                     let win_e = win_c.clone();
                     let btn_w = btn.downgrade();
                     let gkey = format!("unp:{gk}");
+                    let gk_match = gk.clone();
                     let aname = app_label.clone();
                     let aicon = icon_name.clone();
-                    let g_list = group_wins.clone();
                     motion.connect_enter(move |_, _, _| {
                         let Some(b) = btn_w.upgrade() else {
                             return;
                         };
+                        let live_wins: Vec<OpenWindow> = st_e
+                            .borrow()
+                            .open_windows
+                            .iter()
+                            .filter(|ow| {
+                                let k = if !ow.app_id.is_empty() {
+                                    ow.app_id.to_lowercase()
+                                } else {
+                                    ow.id.clone()
+                                };
+                                k == gk_match
+                            })
+                            .cloned()
+                            .collect();
+                        if live_wins.is_empty() {
+                            return;
+                        }
                         let (ax, ay) = compute_dock_anchor_center(&st_e, &win_e, &b);
                         wp_e.schedule_show(
                             gkey.clone(),
                             aname.clone(),
                             aicon.clone(),
-                            g_list.clone(),
+                            live_wins,
                             ax,
                             ay,
                         );
@@ -1876,6 +1963,69 @@ pub fn build_taskbar(
                         wp_l.schedule_hide();
                     });
                     btn.add_controller(motion);
+
+                    // Dragging files from Dolphin (or any app) over this unpinned taskbar icon
+                    let dnd_motion = gtk4::DropControllerMotion::new();
+                    let dnd_gen = Rc::new(Cell::new(0u64));
+                    let dg_e = dnd_gen.clone();
+                    let st_d = state_p.clone();
+                    let win_d = win_c.clone();
+                    let wp_d = wp_c.clone();
+                    let btn_dw = btn.downgrade();
+                    let gkey_d = format!("unp:{gk}");
+                    let gk_d = gk.clone();
+                    let aname_d = app_label.clone();
+                    let aicon_d = icon_name.clone();
+                    dnd_motion.connect_enter(move |_, _, _| {
+                        let g = dg_e.get().wrapping_add(1);
+                        dg_e.set(g);
+                        let Some(b) = btn_dw.upgrade() else {
+                            return;
+                        };
+                        let live_wins: Vec<OpenWindow> = st_d
+                            .borrow()
+                            .open_windows
+                            .iter()
+                            .filter(|ow| {
+                                let k = if !ow.app_id.is_empty() {
+                                    ow.app_id.to_lowercase()
+                                } else {
+                                    ow.id.clone()
+                                };
+                                k == gk_d
+                            })
+                            .cloned()
+                            .collect();
+                        if live_wins.len() == 1 {
+                            let wid = live_wins[0].id.clone();
+                            let dg2 = dg_e.clone();
+                            let st2 = st_d.clone();
+                            let wp2 = wp_d.clone();
+                            glib::timeout_add_local_once(Duration::from_millis(320), move || {
+                                if dg2.get() == g {
+                                    wp2.hide_now();
+                                    st2.borrow().window_tracker.activate(&wid);
+                                }
+                            });
+                        } else if live_wins.len() > 1 {
+                            let (ax, ay) = compute_dock_anchor_center(&st_d, &win_d, &b);
+                            wp_d.show_for_dnd(
+                                gkey_d.clone(),
+                                aname_d.clone(),
+                                aicon_d.clone(),
+                                live_wins,
+                                ax,
+                                ay,
+                            );
+                        }
+                    });
+                    let dg_l = dnd_gen;
+                    let wp_dl = wp_c.clone();
+                    dnd_motion.connect_leave(move |_| {
+                        dg_l.set(dg_l.get().wrapping_add(1));
+                        wp_dl.schedule_hide();
+                    });
+                    btn.add_controller(dnd_motion);
                 }
 
                 // Left click: focus / cycle / minimize
@@ -2182,7 +2332,7 @@ fn compute_dock_anchor_center(
         .map(|r| r.x() as i32 + (r.width() as i32 / 2))
         .unwrap_or(dock_w / 2);
     let sx = dock_left + btn_x;
-    let sy = sh - mb - dock_h - 10;
+    let sy = sh - mb - dock_h - 6;
     (sx, sy)
 }
 

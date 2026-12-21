@@ -1227,6 +1227,29 @@ gridview.launcher-grid > child:selected {
     background: rgba(255, 255, 255, 0.22);
 }
 
+.clip-copy-pill {
+    background: rgba(56, 189, 248, 0.24);
+    border-color: rgba(125, 211, 252, 0.52);
+    color: #E0F2FE;
+}
+
+.clip-copy-pill:hover {
+    background: rgba(56, 189, 248, 0.44);
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+
+.light-glass-text .clip-copy-pill {
+    background: rgba(14, 165, 233, 0.16);
+    border-color: rgba(2, 132, 199, 0.42);
+    color: #0369A1;
+}
+
+.light-glass-text .clip-copy-pill:hover {
+    background: rgba(14, 165, 233, 0.30);
+    color: #0C4A6E;
+}
+
 .clip-pin-active {
     background: rgba(56, 189, 248, 0.28);
     border-color: rgba(125, 211, 252, 0.65);
@@ -1539,8 +1562,8 @@ fn main() {
             ctx_menu.clone(),
             quick_panel.clone(),
             overflow_drawer.clone(),
-            win_preview,
-            clipboard_popup,
+            win_preview.clone(),
+            clipboard_popup.clone(),
             notif_center.clone(),
             animator.clone(),
             on_toggle_launcher.clone(),
@@ -1775,15 +1798,22 @@ fn main() {
             glib::ControlFlow::Continue
         });
 
-        // Global Windows / Meta key tap listener (hotplug evdev + KWin D-Bus activateLauncherMenu)
+        // Global Windows / Meta key tap + `Win + V` clipboard history listener
         let meta_listener = hotkey::MetaKeyListener::start();
         let last_meta = Rc::new(Cell::new(meta_listener.count()));
         let last_meta_fire = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
+        let last_clip_key = Rc::new(Cell::new(meta_listener.clipboard_count()));
+        let last_clip_fire = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
 
-        // Sync open windows and Windows/Meta key into GTK UI (0 child processes, 0 polling screenshots!)
+        // Sync open windows, Meta key, and Win+V into GTK UI (0 child processes, 0 polling screenshots!)
         let last_win_ver = Rc::new(Cell::new(0u64));
         let st_poll = shared.clone();
         let toggle_meta = on_toggle_launcher;
+        let clip_hk = clipboard_popup;
+        let menu_hk = ctx_menu;
+        let qp_hk = quick_panel;
+        let wp_hk = win_preview;
+        let lwin_hk = launcher_win;
         glib::timeout_add_local(Duration::from_millis(60), move || {
             let mcount = meta_listener.count();
             if mcount != last_meta.get() {
@@ -1793,6 +1823,20 @@ fn main() {
                 if now.duration_since(last_meta_fire.get()) >= Duration::from_millis(220) {
                     last_meta_fire.set(now);
                     toggle_meta();
+                }
+            }
+
+            let ccount = meta_listener.clipboard_count();
+            if ccount != last_clip_key.get() {
+                last_clip_key.set(ccount);
+                let now = Instant::now();
+                if now.duration_since(last_clip_fire.get()) >= Duration::from_millis(220) {
+                    last_clip_fire.set(now);
+                    menu_hk.hide();
+                    qp_hk.hide();
+                    wp_hk.hide_now();
+                    lwin_hk.set_visible(false);
+                    clip_hk.toggle_centered();
                 }
             }
 

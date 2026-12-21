@@ -718,12 +718,16 @@ impl ClipboardPopup {
             });
         }
 
-        // Wire Search input
+        // Wire Search input (+ Enter copies the first matching entry!)
         {
             let p_c = popup.clone();
             search_entry.connect_search_changed(move |e| {
                 *p_c.query.borrow_mut() = e.text().to_string();
                 p_c.rebuild_list();
+            });
+            let p_act = popup.clone();
+            search_entry.connect_activate(move |_| {
+                p_act.copy_first_visible();
             });
         }
 
@@ -846,6 +850,23 @@ impl ClipboardPopup {
         self.show_at(anchor_x, anchor_y_bottom);
     }
 
+    /// Toggles the clipboard history popup centered cleanly above the taskbar (triggered by `Win + V`!).
+    pub fn toggle_centered(&self) {
+        if self.win.is_visible() {
+            self.win.set_visible(false);
+            return;
+        }
+        let (sw, sh, dock_res) = {
+            let st = self.state.borrow();
+            (
+                st.screen_w as i32,
+                st.screen_h as i32,
+                st.dock_reserved_bottom.max(56),
+            )
+        };
+        self.show_at(sw / 2, sh - dock_res - 8);
+    }
+
     pub fn show_at(&self, anchor_x: i32, anchor_y_bottom: i32) {
         let (sw, sh, dark) = {
             let st = self.state.borrow();
@@ -864,11 +885,12 @@ impl ClipboardPopup {
         if gtk4_layer_shell::is_supported() {
             self.win.set_margin(Edge::Left, x);
             self.win.set_margin(Edge::Bottom, margin_b);
+            self.win.set_keyboard_mode(KeyboardMode::OnDemand);
         }
 
         self.just_opened.set(true);
         let jo = self.just_opened.clone();
-        glib::timeout_add_local_once(Duration::from_millis(300), move || {
+        glib::timeout_add_local_once(Duration::from_millis(320), move || {
             jo.set(false);
         });
 
@@ -877,6 +899,42 @@ impl ClipboardPopup {
         self.rebuild_list();
         self.glass.sync_style();
         self.win.present();
+        self.search_entry.grab_focus();
+    }
+
+    fn copy_first_visible(&self) {
+        let cur_filter = self.active_filter.get();
+        let q = self.query.borrow().trim().to_lowercase();
+        let mut filtered: Vec<ClipboardEntry> = self
+            .manager
+            .entries()
+            .into_iter()
+            .filter(|e| {
+                let pass_f = match cur_filter {
+                    ClipFilter::All => true,
+                    ClipFilter::Text => matches!(e.kind, ClipboardKind::Text(_)),
+                    ClipFilter::Images => matches!(e.kind, ClipboardKind::Image { .. }),
+                    ClipFilter::Pinned => e.pinned,
+                };
+                if !pass_f {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                match &e.kind {
+                    ClipboardKind::Text(t) => t.to_lowercase().contains(&q),
+                    ClipboardKind::Image { width, height, .. } => {
+                        format!("imagen png {width}x{height}").contains(&q)
+                    }
+                }
+            })
+            .collect();
+        filtered.sort_by_key(|e| !e.pinned);
+        if let Some(first) = filtered.first() {
+            self.manager.copy_entry(first.id);
+            self.win.set_visible(false);
+        }
     }
 
     fn rebuild_list(&self) {
@@ -1016,6 +1074,22 @@ impl ClipboardPopup {
             meta.set_halign(gtk4::Align::Start);
             meta.set_hexpand(true);
             foot.append(&meta);
+
+            // Explicit Copy button on every text & image card (in addition to clicking the card body!)
+            let copy_pill = gtk4::Button::with_label("Copiar");
+            copy_pill.add_css_class("clip-action-btn");
+            copy_pill.add_css_class("clip-copy-pill");
+            copy_pill.set_tooltip_text(Some("Copiar al portapapeles (listo para Ctrl+V)"));
+            {
+                let mgr_cp = self.manager.clone();
+                let id_cp = entry.id;
+                let win_cp = self.win.clone();
+                copy_pill.connect_clicked(move |_| {
+                    mgr_cp.copy_entry(id_cp);
+                    win_cp.set_visible(false);
+                });
+            }
+            foot.append(&copy_pill);
 
             let pin_btn = gtk4::Button::with_label(if entry.pinned { "★ Fijado" } else { "☆ Fijar" });
             pin_btn.add_css_class("clip-action-btn");

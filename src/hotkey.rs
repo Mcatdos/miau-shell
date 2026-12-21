@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const EV_KEY: u16 = 0x01;
+const KEY_V: u16 = 47;
 const KEY_LEFTMETA: u16 = 125;
 const KEY_RIGHTMETA: u16 = 126;
 
@@ -57,19 +58,23 @@ struct OpenedKbd {
 
 /// Hotplug-safe evdev + KWin D-Bus (`org.kde.PlasmaShell.activateLauncherMenu`) Meta/Windows tap listener.
 /// - Automatically recovers from suspend/resume and USB/Bluetooth keyboard reconnects (NO deleted-fd busy loop!).
-/// - Triggers ONLY on a clean Meta press+release without other keys pressed in between
+/// - Triggers Launcher ONLY on a clean Meta press+release without other keys pressed in between
 ///   (so Meta+Tab, Meta+D, Meta+L, etc. keep working untouched).
+/// - Also listens for `Meta + V` (`Win + V`) to toggle the Liquid Glass Clipboard History popup!
 pub struct MetaKeyListener {
     pub trigger_count: Arc<AtomicU64>,
+    pub clipboard_trigger_count: Arc<AtomicU64>,
     _dbus_owner: Option<gio::OwnerId>,
 }
 
 impl MetaKeyListener {
     pub fn start() -> Self {
         let trigger_count = Arc::new(AtomicU64::new(0));
+        let clipboard_trigger_count = Arc::new(AtomicU64::new(0));
 
         // 1. Hotplug-aware evdev background thread (recovers cleanly from suspend/resume & USB reconnect!)
         let tc_evdev = trigger_count.clone();
+        let cc_evdev = clipboard_trigger_count.clone();
         thread::spawn(move || {
             let mut devices: Vec<OpenedKbd> = open_keyboard_devices();
             let mut last_rescan = Instant::now();
@@ -127,6 +132,9 @@ impl MetaKeyListener {
                                     other_key_used = false;
                                 } else if meta_down {
                                     other_key_used = true;
+                                    if ev.code == KEY_V {
+                                        cc_evdev.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
                             0 => {
@@ -167,12 +175,17 @@ impl MetaKeyListener {
 
         Self {
             trigger_count,
+            clipboard_trigger_count,
             _dbus_owner: dbus_owner,
         }
     }
 
     pub fn count(&self) -> u64 {
         self.trigger_count.load(Ordering::Relaxed)
+    }
+
+    pub fn clipboard_count(&self) -> u64 {
+        self.clipboard_trigger_count.load(Ordering::Relaxed)
     }
 }
 

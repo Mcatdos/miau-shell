@@ -98,7 +98,7 @@ impl WindowPreviewPopup {
             current_group_key: current_group_key.clone(),
         };
 
-        // Keep popup open while mouse glides into the preview cards, hide smoothly when leaving!
+        // Keep popup open while mouse OR an external file drag glides into the preview cards!
         {
             let motion = gtk4::EventControllerMotion::new();
             let pi_e = pointer_inside.clone();
@@ -114,6 +114,21 @@ impl WindowPreviewPopup {
                 pop_l.schedule_hide();
             });
             win.add_controller(motion);
+
+            let dnd_motion = gtk4::DropControllerMotion::new();
+            let pi_de = pointer_inside.clone();
+            let hg_de = hover_gen.clone();
+            dnd_motion.connect_enter(move |_, _, _| {
+                pi_de.set(true);
+                hg_de.set(hg_de.get().wrapping_add(1));
+            });
+            let pi_dl = pointer_inside.clone();
+            let pop_dl = popup.clone();
+            dnd_motion.connect_leave(move |_| {
+                pi_dl.set(false);
+                pop_dl.schedule_hide();
+            });
+            win.add_controller(dnd_motion);
         }
 
         // Release ALL thumbnail textures & child widgets on hide -> 0 bytes idle RAM!
@@ -169,15 +184,15 @@ impl WindowPreviewPopup {
         self.win.set_visible(false);
     }
 
-    /// Schedules hiding the preview popup after a 260ms grace window so the user can smoothly
-    /// move the cursor from the taskbar button up onto the preview cards.
+    /// Schedules hiding the preview popup after a 360ms grace window so the user can smoothly
+    /// move the cursor (or dragged files) from the taskbar button up onto the preview cards.
     pub fn schedule_hide(&self) {
         let gen = self.hover_gen.get().wrapping_add(1);
         self.hover_gen.set(gen);
         let hg = self.hover_gen.clone();
         let pi = self.pointer_inside.clone();
         let win = self.win.clone();
-        glib::timeout_add_local_once(Duration::from_millis(260), move || {
+        glib::timeout_add_local_once(Duration::from_millis(360), move || {
             if hg.get() == gen && !pi.get() {
                 win.set_visible(false);
             }
@@ -185,7 +200,7 @@ impl WindowPreviewPopup {
     }
 
     /// Schedules showing live preview cards for `windows` anchored above `(anchor_x, anchor_y_bottom)`.
-    /// Switches immediately if already visible for a different app; otherwise debounces 190ms.
+    /// Crisp 85ms initial hover delay (instant 0ms when gliding between open apps!).
     pub fn schedule_show(
         &self,
         group_key: String,
@@ -206,10 +221,21 @@ impl WindowPreviewPopup {
             return;
         }
 
-        let delay_ms = if self.win.is_visible() { 30 } else { 190 };
+        if self.win.is_visible() {
+            self.show_now(
+                group_key,
+                app_name,
+                app_icon,
+                windows,
+                anchor_x,
+                anchor_y_bottom,
+            );
+            return;
+        }
+
         let pop = self.clone();
         let hg = self.hover_gen.clone();
-        glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+        glib::timeout_add_local_once(Duration::from_millis(85), move || {
             if hg.get() != gen {
                 return;
             }
@@ -222,6 +248,35 @@ impl WindowPreviewPopup {
                 anchor_y_bottom,
             );
         });
+    }
+
+    /// Immediately displays the preview popup when dragging files over a multi-window taskbar icon
+    /// so the user can hover the dragged file over the exact target window card to raise it!
+    pub fn show_for_dnd(
+        &self,
+        group_key: String,
+        app_name: String,
+        app_icon: String,
+        windows: Vec<OpenWindow>,
+        anchor_x: i32,
+        anchor_y_bottom: i32,
+    ) {
+        if windows.is_empty() {
+            return;
+        }
+        let gen = self.hover_gen.get().wrapping_add(1);
+        self.hover_gen.set(gen);
+        if self.win.is_visible() && *self.current_group_key.borrow() == group_key {
+            return;
+        }
+        self.show_now(
+            group_key,
+            app_name,
+            app_icon,
+            windows,
+            anchor_x,
+            anchor_y_bottom,
+        );
     }
 
     fn show_now(
@@ -377,6 +432,36 @@ impl WindowPreviewPopup {
                     pop_m.hide_now();
                 });
                 card.add_controller(mid);
+            }
+
+            // Drag-and-drop spring-load: holding dragged files over a preview card for 280ms
+            // raises that exact window to the front so you can drop the files right into it!
+            {
+                let dnd_card = gtk4::DropControllerMotion::new();
+                let dnd_gen = Rc::new(Cell::new(0u64));
+                let dg_e = dnd_gen.clone();
+                let st_d = self.state.clone();
+                let wid_d = w.id.clone();
+                let pop_d = self.clone();
+                dnd_card.connect_enter(move |_, _, _| {
+                    let g = dg_e.get().wrapping_add(1);
+                    dg_e.set(g);
+                    let dg2 = dg_e.clone();
+                    let st2 = st_d.clone();
+                    let wid2 = wid_d.clone();
+                    let pop2 = pop_d.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(280), move || {
+                        if dg2.get() == g {
+                            st2.borrow().window_tracker.activate(&wid2);
+                            pop2.hide_now();
+                        }
+                    });
+                });
+                let dg_l = dnd_gen;
+                dnd_card.connect_leave(move |_| {
+                    dg_l.set(dg_l.get().wrapping_add(1));
+                });
+                card.add_controller(dnd_card);
             }
 
             thumb_slots.push((w.id.clone(), thumb_box.downgrade()));
