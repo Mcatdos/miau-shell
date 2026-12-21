@@ -200,8 +200,8 @@ pub fn build_launcher(
                 )
             },
             |x, y, cx, cy, pw, _ph| {
-                // Grab from the top title handle bar (excluding Centrar / Cristal / Close buttons)
-                x >= cx && x <= cx + (pw - 205.0).max(160.0) && y >= cy && y <= cy + 48.0
+                // Grab from the top title handle bar (excluding Centrar / Cristal / Session / Close buttons)
+                x >= cx && x <= cx + (pw - 300.0).max(160.0) && y >= cy && y <= cy + 48.0
             },
             Some(Rc::new(move || {
                 menu_b.hide();
@@ -325,6 +325,24 @@ pub fn build_launcher(
         });
     }
     drag_bar.append(&settings_btn);
+
+    let power_btn = gtk4::Button::from_icon_name("system-shutdown-symbolic");
+    power_btn.add_css_class("launcher-pill-btn");
+    power_btn.set_tooltip_text(Some("Apagar, reiniciar o cerrar sesión"));
+    {
+        let win_p = win.clone();
+        let menu_p = ctx_menu.clone();
+        power_btn.connect_clicked(move |b| {
+            let Some(r) = b.compute_bounds(&win_p) else {
+                return;
+            };
+            // Right edge of the menu (268 px wide) under the right edge of the button
+            let x = (r.x() + r.width()) as i32 - 268;
+            let y = (r.y() + r.height()) as i32 + 6;
+            show_session_menu(&menu_p, &win_p, x, y);
+        });
+    }
+    drag_bar.append(&power_btn);
 
     let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
     close_btn.add_css_class("launcher-pill-btn");
@@ -979,6 +997,61 @@ pub fn build_launcher(
     }
 
     win
+}
+
+/// Session menu of the launcher. Every option asks for confirmation in the same place.
+fn show_session_menu(menu: &GlassContextMenu, launcher: &gtk4::Window, x: i32, y: i32) {
+    const OPTIONS: [(&str, &str, &str, &str); 3] = [
+        ("poweroff", "system-shutdown", "Apagar", "¿Apagar el equipo?"),
+        ("reboot", "system-reboot", "Reiniciar", "¿Reiniciar el equipo?"),
+        ("logout", "system-log-out", "Cerrar sesión", "¿Cerrar la sesión?"),
+    ];
+    let mut entries = vec![
+        ContextMenuEntry::Header {
+            icon: "system-shutdown".into(),
+            title: "Sesión".into(),
+            subtitle: None,
+        },
+        ContextMenuEntry::Separator,
+    ];
+    for (row, (action, icon, label, question)) in OPTIONS.into_iter().enumerate() {
+        let menu_c = menu.clone();
+        let win_c = launcher.clone();
+        entries.push(ContextMenuEntry::Submenu {
+            icon: icon.into(),
+            label: format!("{label}..."),
+            on_click: Box::new(move || {
+                let win_y = win_c.clone();
+                let confirm = vec![
+                    ContextMenuEntry::Header {
+                        icon: icon.into(),
+                        title: question.into(),
+                        subtitle: Some("Se cerrarán tus apps".into()),
+                    },
+                    ContextMenuEntry::Separator,
+                    ContextMenuEntry::Action {
+                        icon: "dialog-cancel".into(),
+                        label: "Cancelar".into(),
+                        destructive: false,
+                        on_click: Box::new(|| {}),
+                    },
+                    ContextMenuEntry::Action {
+                        icon: icon.into(),
+                        label: label.into(),
+                        destructive: true,
+                        on_click: Box::new(move || {
+                            win_y.set_visible(false);
+                            crate::sys_control::run_session_action(action);
+                        }),
+                    },
+                ];
+                // One row (41 px) lower per option: "Cancelar" ends up under the pointer, so a
+                // double click never confirms
+                menu_c.show_at(x, y + row as i32 * 41, false, confirm);
+            }),
+        });
+    }
+    menu.show_at(x, y, false, entries);
 }
 
 fn apply_icon_fast(img: &gtk4::Image, icon_name: &str) {

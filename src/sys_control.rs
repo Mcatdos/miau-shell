@@ -768,9 +768,65 @@ pub fn run_session_action(action: &str) {
     match action {
         "lock" => spawn_detached_cmd("loginctl", &["lock-session".into()]),
         "suspend" => spawn_detached_cmd("systemctl", &["suspend".into()]),
-        "reboot" => spawn_detached_cmd("systemctl", &["reboot".into()]),
-        "poweroff" => spawn_detached_cmd("systemctl", &["poweroff".into()]),
+        "logout" | "reboot" | "poweroff" => {
+            let action = action.to_string();
+            std::thread::spawn(move || {
+                if !end_session_with_plasma(&action) {
+                    end_session_directly(&action);
+                }
+            });
+        }
         _ => {}
+    }
+}
+
+fn is_desktop(name: &str) -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case(name)))
+}
+
+/// Lets Plasma end the session, so applications can ask to save (or cancel) first.
+/// Returns false if Plasma is not there to do it.
+fn end_session_with_plasma(action: &str) -> bool {
+    if !is_desktop("KDE") {
+        return false;
+    }
+    let method = match action {
+        "logout" => "logout",
+        "reboot" => "logoutAndReboot",
+        _ => "logoutAndShutdown",
+    };
+    let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return false;
+    };
+    match conn.call_sync(
+        Some("org.kde.Shutdown"),
+        "/Shutdown",
+        "org.kde.Shutdown",
+        method,
+        None,
+        None,
+        gio::DBusCallFlags::NONE,
+        15_000,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(_) => true,
+        // No answer yet: Plasma took the request and may be waiting for an application
+        Err(e) => e.matches(gio::IOErrorEnum::TimedOut) || e.matches(gio::DBusError::NoReply),
+    }
+}
+
+fn end_session_directly(action: &str) {
+    match action {
+        "logout" if is_desktop("Hyprland") => {
+            spawn_detached_cmd("hyprctl", &["dispatch".into(), "exit".into()]);
+        }
+        "logout" => {
+            // "auto" is the graphical session of this user when we run as a systemd service
+            let id = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "auto".into());
+            spawn_detached_cmd("loginctl", &["terminate-session".into(), id]);
+        }
+        _ => spawn_detached_cmd("systemctl", &[action.to_string()]),
     }
 }
 

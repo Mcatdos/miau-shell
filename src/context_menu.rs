@@ -22,6 +22,12 @@ pub enum ContextMenuEntry {
         destructive: bool,
         on_click: Box<dyn Fn()>,
     },
+    /// Like `Action`, but the menu stays open because `on_click` replaces its entries.
+    Submenu {
+        icon: String,
+        label: String,
+        on_click: Box<dyn Fn()>,
+    },
     Separator,
 }
 
@@ -323,26 +329,25 @@ impl GlassContextMenu {
                     destructive,
                     on_click,
                 } => {
-                    let btn = gtk4::Button::new();
-                    btn.add_css_class("glass-ctx-item");
-                    if destructive {
-                        btn.add_css_class("glass-ctx-destructive");
-                    }
-                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                    row.set_valign(gtk4::Align::Center);
-                    if !icon.is_empty() {
-                        row.append(&make_themed_icon(&icon, 18));
-                    }
-                    let lbl = gtk4::Label::new(Some(&label));
-                    lbl.set_halign(gtk4::Align::Start);
-                    lbl.set_hexpand(true);
-                    row.append(&lbl);
-                    btn.set_child(Some(&row));
-
+                    let btn = make_item_button(&icon, &label, destructive);
                     let win_h = self.win.clone();
                     btn.connect_clicked(move |_| {
                         win_h.set_visible(false);
                         on_click();
+                    });
+                    self.content_box.append(&btn);
+                }
+                ContextMenuEntry::Submenu {
+                    icon,
+                    label,
+                    on_click,
+                } => {
+                    let btn = make_item_button(&icon, &label, false);
+                    let on_click: Rc<dyn Fn()> = on_click.into();
+                    btn.connect_clicked(move |_| {
+                        // Once the click is over: it removes this very button
+                        let f = on_click.clone();
+                        glib::idle_add_local_once(move || f());
                     });
                     self.content_box.append(&btn);
                 }
@@ -392,4 +397,23 @@ impl GlassContextMenu {
     pub fn is_visible(&self) -> bool {
         self.win.is_visible()
     }
+}
+
+fn make_item_button(icon: &str, label: &str, destructive: bool) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("glass-ctx-item");
+    if destructive {
+        btn.add_css_class("glass-ctx-destructive");
+    }
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    row.set_valign(gtk4::Align::Center);
+    if !icon.is_empty() {
+        row.append(&make_themed_icon(icon, 18));
+    }
+    let lbl = gtk4::Label::new(Some(label));
+    lbl.set_halign(gtk4::Align::Start);
+    lbl.set_hexpand(true);
+    row.append(&lbl);
+    btn.set_child(Some(&row));
+    btn
 }
