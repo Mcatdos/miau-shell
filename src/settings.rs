@@ -454,9 +454,9 @@ pub fn build_settings_window(
                 cap_row.append(&cap_val);
                 col_c.append(&cap_row);
 
-                let cap_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.14, 0.92, 0.01);
+                let cap_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.02, 0.92, 0.01);
                 cap_scale.set_draw_value(false);
-                cap_scale.set_value(live_alpha.clamp(0.14, 0.92) as f64);
+                cap_scale.set_value(live_alpha.clamp(0.02, 0.92) as f64);
                 {
                     let st = state_c.clone();
                     let val_l = cap_val.clone();

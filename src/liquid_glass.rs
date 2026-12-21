@@ -1309,18 +1309,18 @@ pub fn render_optical_glass_overlay(
         let u_sat = t.saturation.clamp(0.5, 2.0);
         let u_rim_clear = t.rim_clear.clamp(0.0, 1.0);
 
-        // Interior opacity responds smoothly to live_passthrough_alpha, veil alpha, tint, and frost
-        // while staying genuinely translucent so KWin's live 60 FPS blur always shows cleanly!
-        let tint_factor = (0.48 + 0.42 * u_tint + 0.18 * u_frost).clamp(0.32, 1.15);
-        let base_a = (interior_alpha * tint_factor * (0.62 + 0.38 * veil_rgba[3])).clamp(0.14, 0.78);
+        // Crystal-clear translucent interior: responds cleanly to live_passthrough_alpha (2..92%),
+        // tint, and frost without ever turning milky/opaque unless the user raises them!
+        let tint_factor = (0.14 + 0.70 * u_tint + 0.34 * u_frost).clamp(0.06, 1.25);
+        let base_a = (interior_alpha * tint_factor * (0.36 + 0.64 * veil_rgba[3])).clamp(0.02, 0.76);
         let prism_strength = (u_chroma * u_refract * (0.65 + 0.35 * u_sat)).clamp(0.0, 0.85);
 
         for y in 0..h {
             let v_grad = 1.0 - (y as f32 + 0.5) * inv_hf; // 1.0 at top -> 0.0 at bottom
             let sheen = if dark {
-                (v_grad - 0.38) * 0.065
+                (v_grad - 0.38) * 0.045
             } else {
-                (v_grad - 0.35) * 0.09
+                (v_grad - 0.35) * 0.065
             };
             let flat_r = ((base_rgb[0] + sheen).clamp(0.0, 1.0) * 255.0).round() as u8;
             let flat_g = ((base_rgb[1] + sheen).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1359,11 +1359,12 @@ pub fn render_optical_glass_overlay(
                 // Optical bevel curvature strength e in 0..1
                 let d_mag = (dx * dx + dy * dy).sqrt();
                 let e = (d_mag * 1.15).clamp(0.0, 1.0);
+                let e2 = e * e;
 
                 // Dual specular: crisp upper-left highlight + softer bottom-right liquid bounce caustic
                 let bounce_dir = ((dx + dy) * 0.7071).clamp(0.0, 1.0);
                 let primary_spec = (spec_map * u_specular * 0.92).clamp(0.0, 1.0);
-                let bounce_spec = (bounce_dir * e * u_specular * 0.26).clamp(0.0, 0.45);
+                let bounce_spec = (bounce_dir * e2 * u_specular * 0.24).clamp(0.0, 0.42);
                 let spec = (primary_spec + bounce_spec).clamp(0.0, 1.0);
 
                 // Start from vertical glass body color
@@ -1371,42 +1372,41 @@ pub fn render_optical_glass_overlay(
                 let mut g = (base_rgb[1] + sheen).clamp(0.0, 1.0);
                 let mut b = (base_rgb[2] + sheen * 1.15).clamp(0.0, 1.0);
 
-                // Clear curved lens rim subtly opens/brightens glass at the bevel curve (`rim_clear`)
-                let rim_lift = e * (0.08 + 0.14 * u_rim_clear);
+                // Subtle curved lens clarity highlight concentrated tightly near the rim (never milky!)
+                let rim_lift = e2 * (0.04 + 0.07 * u_rim_clear);
                 if dark {
                     r += rim_lift * 0.90;
                     g += rim_lift * 1.00;
                     b += rim_lift * 1.18;
                 } else {
-                    r += rim_lift * 0.70;
-                    g += rim_lift * 0.72;
-                    b += rim_lift * 0.78;
+                    r += rim_lift * 0.65;
+                    g += rim_lift * 0.68;
+                    b += rim_lift * 0.74;
                 }
 
                 // Prismatic chromatic dispersion along curved glass bevel (`chroma` + `refraction`)
                 if prism_strength > 0.005 && e > 0.04 {
                     let axis = ((dx * 0.7071 + dy * 0.7071) / d_mag.max(0.001)).clamp(-1.0, 1.0);
-                    let warm = (-axis).max(0.0) * e * prism_strength; // upper-left: subtle cyan/ice + rose edge
-                    let cool = axis.max(0.0) * e * prism_strength;    // bottom-right: violet/sky bounce
-                    // Subtle optical rainbow refraction fringe
+                    let warm = (-axis).max(0.0) * e2 * prism_strength;
+                    let cool = axis.max(0.0) * e2 * prism_strength;
                     r = (r + warm * 0.26 + cool * 0.10).clamp(0.0, 1.0);
                     g = (g + warm * 0.18 + cool * 0.22).clamp(0.0, 1.0);
                     b = (b + warm * 0.10 + cool * 0.34).clamp(0.0, 1.0);
                 }
 
                 // Inner edge thickness shade (`shade`: positive deepens rim contrast, negative lifts it)
-                let shade_mul = (1.0 - u_shade * e * 0.42).clamp(0.45, 1.45);
+                let shade_mul = (1.0 - u_shade * e2 * 0.34).clamp(0.55, 1.40);
                 r = (r * shade_mul).clamp(0.0, 1.0);
                 g = (g * shade_mul).clamp(0.0, 1.0);
                 b = (b * shade_mul).clamp(0.0, 1.0);
 
-                // Screen-blend specular highlight so rim shines cleanly over any window/wallpaper
+                // Screen-blend specular highlight so rim gleams cleanly over transparent glass
                 r = (r + spec - r * spec).clamp(0.0, 1.0);
                 g = (g + spec - g * spec).clamp(0.0, 1.0);
                 b = (b + spec - b * spec).clamp(0.0, 1.0);
 
-                // Translucent interior + luminous crisp rim alpha
-                let rim_alpha_boost = (spec * 0.86 + e * 0.34).clamp(0.0, 1.0);
+                // Keep glass body genuinely transparent even with wide bevels; only specular & tight outer edge lift alpha!
+                let rim_alpha_boost = (spec * 0.90 + (e2 * e) * 0.12).clamp(0.0, 0.96);
                 let final_a = aa * (base_a + (1.0 - base_a) * rim_alpha_boost);
 
                 row_out[idx] = (r * 255.0).round() as u8;

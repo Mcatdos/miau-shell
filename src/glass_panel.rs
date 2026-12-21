@@ -154,8 +154,8 @@ impl GlassPanelOptions {
             surface: Surface::Taskbar,
             material: GlassMaterial::Thin,
             radius,
-            min_live_alpha: 0.22,
-            max_live_alpha: 0.72,
+            min_live_alpha: 0.02,
+            max_live_alpha: 0.88,
             veil_alpha_floor: 0.0,
         }
     }
@@ -165,9 +165,9 @@ impl GlassPanelOptions {
             surface: Surface::Launcher,
             material: GlassMaterial::Thin,
             radius: 26.0,
-            min_live_alpha: 0.34,
-            max_live_alpha: 0.76,
-            veil_alpha_floor: 0.28,
+            min_live_alpha: 0.04,
+            max_live_alpha: 0.88,
+            veil_alpha_floor: 0.06,
         }
     }
 
@@ -176,9 +176,9 @@ impl GlassPanelOptions {
             surface: Surface::Menus,
             material: GlassMaterial::Regular,
             radius,
-            min_live_alpha: 0.44,
-            max_live_alpha: 0.78,
-            veil_alpha_floor: 0.46,
+            min_live_alpha: 0.08,
+            max_live_alpha: 0.88,
+            veil_alpha_floor: 0.14,
         }
     }
 
@@ -187,9 +187,9 @@ impl GlassPanelOptions {
             surface: Surface::Menus,
             material: GlassMaterial::Thin,
             radius: 18.0,
-            min_live_alpha: 0.36,
-            max_live_alpha: 0.76,
-            veil_alpha_floor: 0.34,
+            min_live_alpha: 0.05,
+            max_live_alpha: 0.88,
+            veil_alpha_floor: 0.10,
         }
     }
 }
@@ -353,13 +353,17 @@ impl GlassPanel {
                     .config
                     .type_for(o.surface)
                     .map(|t| t.frost)
-                    .unwrap_or(0.45);
-                let intensity = st.config.intensity.clamp(0.4, 1.5);
-                // Smooth KWin Kawase GPU blur strength driven by frost + intensity (always crisp 14..32px)
-                let px = ((14.0 + frost * 18.0) * (0.75 + 0.25 * intensity))
-                    .round()
-                    .clamp(12.0, 34.0) as u32;
-                (true, px)
+                    .unwrap_or(0.35);
+                if frost < 0.04 {
+                    // Ultra-clear crystal glass mode when user sets Escarcha near 0!
+                    (false, 0u32)
+                } else {
+                    let intensity = st.config.intensity.clamp(0.4, 1.5);
+                    let px = ((2.0 + frost * 26.0) * (0.75 + 0.25 * intensity))
+                        .round()
+                        .clamp(2.0, 32.0) as u32;
+                    (true, px)
+                }
             }
         };
 
