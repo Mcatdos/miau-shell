@@ -486,7 +486,7 @@ impl Launcher {
                 on_click: Box::new(move || {
                     let launcher = me.clone();
                     let confirm = vec![
-                        header(icon, question, Some("Se cerrarán tus apps")),
+                        header(icon, question, Some("Guarda antes tu trabajo")),
                         ContextMenuEntry::Separator,
                         ContextMenuEntry::Action {
                             icon: "dialog-cancel-symbolic".into(),

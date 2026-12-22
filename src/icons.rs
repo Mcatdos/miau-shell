@@ -93,14 +93,10 @@ pub fn set_icon(img: &gtk4::Image, icon_name: &str, pixel_size: i32) {
     img.set_pixel_size(pixel_size);
     match resolve(icon_name) {
         Resolved::File(path) => set_file(img, &path, pixel_size),
-        Resolved::Themed(name) => {
-            // Application icons in the theme are often a single 512 or 1024 px bitmap
-            if let Some(path) = themed_bitmap(&name, pixel_size) {
-                set_file(img, &path, pixel_size);
-            } else {
-                img.set_icon_name(Some(&name));
-            }
-        }
+        Resolved::Themed(name) => match themed_texture(&name, pixel_size) {
+            Some(texture) => img.set_paintable(Some(&texture)),
+            None => img.set_icon_name(Some(&name)),
+        },
     }
 }
 
@@ -134,26 +130,27 @@ fn resolve(icon_name: &str) -> Resolved {
     Resolved::Themed(if theme.has_icon(short) { short } else { icon_name }.into())
 }
 
-fn themed_bitmap(name: &str, pixel_size: i32) -> Option<PathBuf> {
+/// Icon of the theme as a picture. Not the symbolic ones: those take the color of the text.
+fn themed_texture(name: &str, pixel_size: i32) -> Option<gdk::Texture> {
+    if name.ends_with("-symbolic") {
+        return None;
+    }
     let theme = gtk4::IconTheme::for_display(&gdk::Display::default()?);
     let found = theme.lookup_icon(
         name,
         &[],
         pixel_size,
-        1,
+        max_scale() as i32,
         gtk4::TextDirection::None,
         gtk4::IconLookupFlags::empty(),
     );
     let path = found.file()?.path()?;
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-        .then_some(path)
+    small_texture(&path, pixel_size)
 }
 
 fn set_file(img: &gtk4::Image, path: &Path, pixel_size: i32) {
     match small_texture(path, pixel_size) {
         Some(texture) => img.set_paintable(Some(&texture)),
-        // SVG (GTK renders it at the right size) or a format we do not decode
         None => img.set_from_file(Some(path)),
     }
 }
@@ -162,14 +159,34 @@ thread_local! {
     static SMALL: RefCell<HashMap<(PathBuf, i32), gdk::Texture>> = RefCell::new(HashMap::new());
 }
 
-/// Bitmap icon scaled down to the size it is shown at. GTK would keep the original in memory, which
-/// for a 1024 px icon is 4 MB per application.
+/// Icon file as a picture of the size it is shown at. GTK would keep a 1024 px bitmap whole in memory
+/// (4 MB per application), and would trace every line of an SVG again in each redraw.
 fn small_texture(path: &Path, pixel_size: i32) -> Option<gdk::Texture> {
     let key = (path.to_path_buf(), pixel_size);
     if let Some(t) = SMALL.with_borrow(|c| c.get(&key).cloned()) {
         return Some(t);
     }
     let side = pixel_size.max(1) as u32 * max_scale();
+    let is = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    let texture = if is("svg") || is("svgz") {
+        if path.to_string_lossy().contains("-symbolic.") {
+            return None;
+        }
+        render_vector(path, side)?
+    } else {
+        shrink_bitmap(path, side)?
+    };
+    SMALL.with_borrow_mut(|c| {
+        // About 10 KB each: enough for a whole launcher, and it never grows without limit
+        if c.len() >= 200 {
+            c.clear();
+        }
+        c.insert(key, texture.clone());
+    });
+    Some(texture)
+}
+
+fn shrink_bitmap(path: &Path, side: u32) -> Option<gdk::Texture> {
     let mut reader = image::ImageReader::open(path).ok()?;
     if reader.format().is_none() {
         reader = reader.with_guessed_format().ok()?;
@@ -182,23 +199,35 @@ fn small_texture(path: &Path, pixel_size: i32) -> Option<gdk::Texture> {
     }
     .into_rgba8();
     let (w, h) = small.dimensions();
-    let bytes = gtk4::glib::Bytes::from_owned(small.into_raw());
-    let texture: gdk::Texture = gdk::MemoryTexture::new(
-        w as i32,
-        h as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        w as usize * 4,
-    )
-    .upcast();
-    SMALL.with_borrow_mut(|c| {
-        // About 10 KB each: enough for a whole launcher, and it never grows without limit
-        if c.len() >= 200 {
-            c.clear();
-        }
-        c.insert(key, texture.clone());
-    });
-    Some(texture)
+    Some(texture(w, h, w as usize * 4, gdk::MemoryFormat::R8g8b8a8, small.into_raw()))
+}
+
+fn render_vector(path: &Path, side: u32) -> Option<gdk::Texture> {
+    let icon = gtk4::IconPaintable::for_file(&gtk4::gio::File::for_path(path), side as i32, 1);
+    let snapshot = gtk4::Snapshot::new();
+    icon.snapshot(&snapshot, side as f64, side as f64);
+    let node = snapshot.to_node()?;
+    let mut surface =
+        gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, side as i32, side as i32).ok()?;
+    {
+        let cr = gtk4::cairo::Context::new(&surface).ok()?;
+        node.draw(&cr);
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let pixels = surface.data().ok()?.to_vec();
+    // Cairo stores each pixel as a native 32-bit number
+    let format = if cfg!(target_endian = "little") {
+        gdk::MemoryFormat::B8g8r8a8Premultiplied
+    } else {
+        gdk::MemoryFormat::A8r8g8b8Premultiplied
+    };
+    Some(texture(side, side, stride, format, pixels))
+}
+
+fn texture(w: u32, h: u32, stride: usize, format: gdk::MemoryFormat, pixels: Vec<u8>) -> gdk::Texture {
+    let bytes = gtk4::glib::Bytes::from_owned(pixels);
+    gdk::MemoryTexture::new(w as i32, h as i32, format, &bytes, stride).upcast()
 }
 
 /// Biggest scale factor among the connected monitors.
