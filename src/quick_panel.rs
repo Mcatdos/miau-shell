@@ -1,10 +1,16 @@
+//! Panels that open from the icons of the taskbar: sound, network, energy, Bluetooth and notices.
+//! Each icon has its own; they share one window because only one is open at a time.
+
 use crate::glass_panel::GlassPanelOptions;
 use crate::icons::make_themed_icon;
 use crate::kwin_glass_bridge as kwin;
 use crate::notifications::NotificationCenter;
 use crate::popup::{Popup, PopupSpec};
 use crate::state::SharedState;
-use crate::sys_control::{self, AudioSnapshot, BluetoothSnapshot, NetworkSnapshot, PowerSnapshot};
+use crate::sys_control::{
+    self, AudioDevice, AudioSnapshot, BluetoothSnapshot, MediaInfo, NetworkSnapshot, PowerSnapshot, WifiNetwork,
+};
+use crate::ui;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -12,7 +18,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-const PANEL_W: i32 = 410;
+const WIDTH: i32 = 344;
+const LIST_HEIGHT: i32 = 380;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickTab {
@@ -23,19 +30,11 @@ pub enum QuickTab {
     Notifications,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AudioSubTab {
-    Devices,
-    Applications,
-}
-
 #[derive(Clone)]
 pub struct QuickPanel {
     popup: Popup,
-    body_box: gtk4::Box,
-    nav_buttons: Rc<RefCell<Vec<(QuickTab, gtk4::Button)>>>,
-    active_tab: Rc<Cell<QuickTab>>,
-    audio_subtab: Rc<Cell<AudioSubTab>>,
+    body: gtk4::Box,
+    showing: Rc<Cell<QuickTab>>,
     notifs: NotificationCenter,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
@@ -48,32 +47,12 @@ impl QuickPanel {
         monitor: Option<&gdk::Monitor>,
         notifs: NotificationCenter,
     ) -> Self {
-        let active_tab = Rc::new(Cell::new(QuickTab::Audio));
-        let audio_subtab = Rc::new(Cell::new(AudioSubTab::Devices));
-
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        root_box.add_css_class("qp-shell");
-        root_box.set_size_request(PANEL_W, -1);
-
-        // Subtle soap-bubble drag pill indicator at top center
-        let drag_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        drag_pill.add_css_class("qp-drag-pill");
-        drag_pill.set_halign(gtk4::Align::Center);
-        drag_pill.set_tooltip_text(Some("Arrastra desde arriba para mover este panel"));
-        root_box.append(&drag_pill);
-
-        // Top tab strip (Audio | Red | Energía | Bluetooth | Avisos)
-        let nav_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        nav_bar.add_css_class("qp-nav-bar");
-        nav_bar.set_homogeneous(true);
-        let nav_buttons: Rc<RefCell<Vec<(QuickTab, gtk4::Button)>>> =
-            Rc::new(RefCell::new(Vec::new()));
-
-        let body_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        body_box.set_hexpand(true);
-
-        root_box.append(&nav_bar);
-        root_box.append(&body_box);
+        let root = ui::vbox(0);
+        root.add_css_class("p-panel");
+        root.set_size_request(WIDTH, -1);
+        root.append(&ui::grip());
+        let body = ui::vbox(0);
+        root.append(&body);
 
         let popup = Popup::new(
             app,
@@ -85,73 +64,34 @@ impl QuickPanel {
                 slot: kwin::SLOT_QUICK_PANEL,
                 win_id: kwin::WIN_QUICK_PANEL,
                 glass: GlassPanelOptions::popup(22.0),
-                drag_zone: |_, y, _, _| y <= 62.0,
+                // The title, leaving the switches and buttons on its right free
+                drag_zone: |x, y, w, _| y <= 22.0 || (y <= 66.0 && x <= w - 120.0),
                 strict_focus: false,
+                grab_keyboard: false,
             },
-            &root_box,
+            &root,
         );
-
         let panel = Self {
             popup: popup.clone(),
-            body_box: body_box.clone(),
-            nav_buttons: nav_buttons.clone(),
-            active_tab,
-            audio_subtab,
+            body: body.clone(),
+            showing: Rc::new(Cell::new(QuickTab::Audio)),
             notifs: notifs.clone(),
             opening_at: Rc::new(Cell::new(None)),
         };
-
-        // Populate top navigation buttons
-        let tabs = [
-            (QuickTab::Audio, "audio-volume-high-symbolic", "Audio"),
-            (QuickTab::Network, "network-wireless-signal-excellent-symbolic", "Red"),
-            (QuickTab::Power, "battery-good-symbolic", "Energía"),
-            (QuickTab::Bluetooth, "bluetooth-active-symbolic", "BT"),
-            (QuickTab::Notifications, "preferences-desktop-notification-symbolic", "Avisos"),
-        ];
-        for (tab, icon, label) in tabs {
-            let btn = gtk4::Button::new();
-            btn.add_css_class("qp-nav-btn");
-            let b_in = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
-            b_in.set_halign(gtk4::Align::Center);
-            let ic = gtk4::Image::from_icon_name(icon);
-            ic.set_pixel_size(15);
-            let lb = gtk4::Label::new(Some(label));
-            lb.add_css_class("qp-nav-label");
-            b_in.append(&ic);
-            b_in.append(&lb);
-            btn.set_child(Some(&b_in));
-
-            let p_c = panel.clone();
-            btn.connect_clicked(move |_| {
-                p_c.switch_tab(tab);
-            });
-            nav_bar.append(&btn);
-            nav_buttons.borrow_mut().push((tab, btn));
-        }
-
+        popup.connect_visibility(move |open| {
+            state.borrow_mut().quick_panel_visible = open;
+            if !open {
+                ui::clear(&body);
+            }
+        });
         {
-            let body = body_box.clone();
-            popup.connect_visibility(move |open| {
-                state.borrow_mut().quick_panel_visible = open;
-                if !open {
-                    while let Some(c) = body.first_child() {
-                        body.remove(&c);
-                    }
-                }
-            });
-        }
-
-        // Refresh notifications tab live when a new notification arrives while open
-        {
-            let p_n = panel.clone();
+            let p = panel.clone();
             notifs.connect_changed(move || {
-                if p_n.is_visible() && p_n.active_tab.get() == QuickTab::Notifications {
-                    p_n.render_current_tab(false);
+                if p.is_visible() && p.showing.get() == QuickTab::Notifications {
+                    p.load();
                 }
             });
         }
-
         panel
     }
 
@@ -168,9 +108,35 @@ impl QuickPanel {
         self.popup.hide();
     }
 
+    pub fn toggle_at(&self, tab: QuickTab, x: i32) {
+        if self.wants(tab) {
+            self.hide();
+        } else {
+            self.show_at(tab, x);
+        }
+    }
+
+    pub fn show_at(&self, tab: QuickTab, x: i32) {
+        self.showing.set(tab);
+        if tab == QuickTab::Notifications {
+            self.notifs.mark_all_read();
+        }
+        self.opening_at.set(Some(x));
+        self.load();
+        // Slow answer (network, Bluetooth...): open anyway and say so
+        let me = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(200), move || {
+            if me.opening_at.get().is_some() {
+                ui::clear(&me.body);
+                me.body.append(&ui::empty("Un momento…"));
+                me.content_ready();
+            }
+        });
+    }
+
     /// Whether data that just arrived for `tab` is still worth showing.
     fn wants(&self, tab: QuickTab) -> bool {
-        self.active_tab.get() == tab && (self.is_visible() || self.opening_at.get().is_some())
+        self.showing.get() == tab && (self.is_visible() || self.opening_at.get().is_some())
     }
 
     /// The content is in place: open with its real size, or adapt if it was open.
@@ -181,1435 +147,638 @@ impl QuickPanel {
         }
     }
 
-    pub fn toggle_at(&self, tab: QuickTab, anchor_x: i32) {
-        if self.wants(tab) {
-            self.hide();
-            return;
+    /// Reads the data of the current panel and draws it. What is on screen stays until then.
+    fn load(&self) {
+        match self.showing.get() {
+            QuickTab::Audio => self.fetch(QuickTab::Audio, sys_control::fetch_audio_snapshot, Self::build_audio),
+            QuickTab::Network => self.load_network(false),
+            QuickTab::Power => self.fetch(QuickTab::Power, sys_control::fetch_power_snapshot, Self::build_power),
+            QuickTab::Bluetooth => {
+                self.fetch(QuickTab::Bluetooth, sys_control::fetch_bluetooth_snapshot, Self::build_bluetooth)
+            }
+            QuickTab::Notifications => {
+                self.fetch(QuickTab::Notifications, sys_control::fetch_mpris_info, Self::build_notifications)
+            }
         }
-        self.show_at(tab, anchor_x);
     }
 
-    pub fn show_at(&self, tab: QuickTab, anchor_x: i32) {
-        self.active_tab.set(tab);
-        if tab == QuickTab::Notifications {
-            self.notifs.mark_all_read();
-        }
-        self.update_nav_styles();
-        self.opening_at.set(Some(anchor_x));
-        self.render_current_tab(false);
-        // Slow answer (network, Bluetooth...): open anyway with the "loading" message
+    fn fetch<T: Send + 'static>(&self, tab: QuickTab, read: impl FnOnce() -> T + Send + 'static, build: fn(&Self, T)) {
         let me = self.clone();
-        glib::timeout_add_local_once(Duration::from_millis(200), move || {
-            if me.opening_at.get().is_some() {
+        ui::background(read, move |data| {
+            if me.wants(tab) {
+                ui::clear(&me.body);
+                build(&me, data);
                 me.content_ready();
             }
         });
     }
 
-    fn switch_tab(&self, tab: QuickTab) {
-        self.active_tab.set(tab);
-        if tab == QuickTab::Notifications {
-            self.notifs.mark_all_read();
-        }
-        self.update_nav_styles();
-        self.render_current_tab(false);
+    /// Refreshes a panel some time after an action, if it is still open.
+    fn reload_in(&self, tab: QuickTab, ms: u64) {
+        let me = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(ms), move || {
+            if me.is_visible() && me.showing.get() == tab {
+                me.load();
+            }
+        });
     }
 
-    fn update_nav_styles(&self) {
-        let cur = self.active_tab.get();
-        for (t, btn) in self.nav_buttons.borrow().iter() {
-            if *t == cur {
-                btn.add_css_class("qp-nav-active");
+    // ---------------------------------------------------------------- sound
+
+    fn build_audio(&self, snap: AudioSnapshot) {
+        let output = snap.sinks.iter().find(|s| s.is_default);
+        let detail = output.map_or("Sin salida de audio".into(), |s| {
+            if s.muted {
+                format!("{} · silenciado", s.description)
             } else {
-                btn.remove_css_class("qp-nav-active");
-            }
-        }
-    }
-
-    fn clear_body(&self) {
-        while let Some(c) = self.body_box.first_child() {
-            self.body_box.remove(&c);
-        }
-    }
-
-    fn render_current_tab(&self, force_rescan: bool) {
-        match self.active_tab.get() {
-            QuickTab::Audio => self.load_audio_tab(),
-            QuickTab::Network => self.load_network_tab(force_rescan),
-            QuickTab::Power => self.load_power_tab(),
-            QuickTab::Bluetooth => self.load_bluetooth_tab(),
-            QuickTab::Notifications => self.load_notifications_tab(),
-        }
-    }
-
-    /// For reloads that arrive late: the user may have switched tab or closed the panel meanwhile.
-    fn reload_if_active(&self, tab: QuickTab) {
-        if self.is_visible() && self.active_tab.get() == tab {
-            self.render_current_tab(false);
-        }
-    }
-
-    /// Only when there is nothing on screen: what is shown stays until the new content replaces it.
-    fn show_loading(&self, msg: &str) {
-        if self.is_visible() {
-            return;
-        }
-        self.clear_body();
-        let lbl = gtk4::Label::new(Some(msg));
-        lbl.add_css_class("qp-muted");
-        lbl.set_margin_top(24);
-        lbl.set_margin_bottom(24);
-        self.body_box.append(&lbl);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  TAB 1: AUDIO (Dispositivos + Aplicaciones con volumen y salida individual)
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    fn load_audio_tab(&self) {
-        self.show_loading("Cargando dispositivos y aplicaciones de audio...");
-        let panel = self.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<AudioSnapshot>();
-        std::thread::spawn(move || {
-            let _ = tx.send(sys_control::fetch_audio_snapshot());
-        });
-        glib::timeout_add_local(Duration::from_millis(25), move || {
-            match rx.try_recv() {
-                Ok(snap) => {
-                    if panel.wants(QuickTab::Audio) {
-                        panel.build_audio_ui(snap);
-                        panel.content_ready();
-                    }
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(_) => glib::ControlFlow::Break,
+                s.description.clone()
             }
         });
-    }
-
-    fn build_audio_ui(&self, snap: AudioSnapshot) {
-        self.clear_body();
-
-        // Sub-tabs header: [ Dispositivos ] [ Aplicaciones (N) ] + Refresh
-        let sub_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        seg.add_css_class("qp-seg-bar");
-        seg.set_hexpand(true);
-        seg.set_homogeneous(true);
-
-        let dev_btn = gtk4::Button::with_label("Dispositivos");
-        dev_btn.add_css_class("qp-seg-btn");
-        let apps_label = if snap.app_streams.is_empty() {
-            "Aplicaciones".to_string()
-        } else {
-            format!("Aplicaciones ({})", snap.app_streams.len())
-        };
-        let apps_btn = gtk4::Button::with_label(&apps_label);
-        apps_btn.add_css_class("qp-seg-btn");
-
-        if self.audio_subtab.get() == AudioSubTab::Devices {
-            dev_btn.add_css_class("qp-seg-active");
-        } else {
-            apps_btn.add_css_class("qp-seg-active");
+        self.body.append(&ui::header("Sonido", &detail).0);
+        if let Some(s) = output {
+            let row = sink_volume(s);
+            row.add_css_class("p-main-slider");
+            self.body.append(&row);
         }
 
-        {
-            let p = self.clone();
-            dev_btn.connect_clicked(move |_| {
-                p.audio_subtab.set(AudioSubTab::Devices);
-                p.load_audio_tab();
-            });
-        }
-        {
-            let p = self.clone();
-            apps_btn.connect_clicked(move |_| {
-                p.audio_subtab.set(AudioSubTab::Applications);
-                p.load_audio_tab();
-            });
-        }
-
-        seg.append(&dev_btn);
-        seg.append(&apps_btn);
-        sub_row.append(&seg);
-
-        let ref_btn = gtk4::Button::new();
-        ref_btn.add_css_class("qp-icon-btn");
-        ref_btn.set_icon_name("view-refresh-symbolic");
-        ref_btn.set_tooltip_text(Some("Actualizar dispositivos y apps de audio"));
-        {
-            let p = self.clone();
-            ref_btn.connect_clicked(move |_| p.load_audio_tab());
-        }
-        sub_row.append(&ref_btn);
-        self.body_box.append(&sub_row);
-
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(330)
-            .max_content_height(360)
-            .build();
-        scroll.add_css_class("qp-scroll");
-
-        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        list.set_margin_end(4);
-
-        match self.audio_subtab.get() {
-            AudioSubTab::Devices => {
-                // Output devices (Sinks)
-                let out_hdr = gtk4::Label::new(Some("SALIDA DE AUDIO (BOCINAS / AUDÍFONOS)"));
-                out_hdr.add_css_class("qp-section");
-                out_hdr.set_halign(gtk4::Align::Start);
-                list.append(&out_hdr);
-
-                if snap.sinks.is_empty() {
-                    let e = gtk4::Label::new(Some("No se detectaron salidas de audio."));
-                    e.add_css_class("qp-muted");
-                    list.append(&e);
-                }
-
-                for sink in &snap.sinks {
-                    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                    card.add_css_class("qp-card");
-                    if sink.is_default {
-                        card.add_css_class("qp-card-active");
-                    }
-
-                    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                    let radio_btn = gtk4::Button::with_label(if sink.is_default { "●" } else { "○" });
-                    radio_btn.add_css_class("qp-radio-btn");
-                    if sink.is_default {
-                        radio_btn.add_css_class("qp-radio-on");
-                    }
-                    radio_btn.set_tooltip_text(Some("Usar como salida predeterminada"));
-                    {
-                        let sname = sink.name.clone();
-                        let p = self.clone();
-                        radio_btn.connect_clicked(move |_| {
-                            sys_control::set_default_sink(&sname);
-                            let p2 = p.clone();
-                            glib::timeout_add_local_once(Duration::from_millis(140), move || {
-                                p2.reload_if_active(QuickTab::Audio);
-                            });
-                        });
-                    }
-                    top.append(&radio_btn);
-
-                    let ic = make_themed_icon(&sink.icon_name, 20);
-                    top.append(&ic);
-
-                    let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                    title_col.set_hexpand(true);
-                    let name_lbl = gtk4::Label::new(Some(&sink.description));
-                    name_lbl.add_css_class("qp-item-title");
-                    name_lbl.set_halign(gtk4::Align::Start);
-                    name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                    title_col.append(&name_lbl);
-                    if let Some(ref pd) = sink.port_desc {
-                        let sub = gtk4::Label::new(Some(pd));
-                        sub.add_css_class("qp-muted-sm");
-                        sub.set_halign(gtk4::Align::Start);
-                        sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                        title_col.append(&sub);
-                    }
-                    top.append(&title_col);
-                    card.append(&top);
-
-                    // Volume row: mute button + slider + percentage
-                    let vol_row = build_volume_slider_row(
-                        sink.volume_pct,
-                        sink.muted,
-                        false,
-                        {
-                            let sname = sink.name.clone();
-                            move |pct| sys_control::set_sink_volume(&sname, pct)
-                        },
-                        {
-                            let sname = sink.name.clone();
-                            move || sys_control::toggle_sink_mute(&sname)
-                        },
-                    );
-                    card.append(&vol_row);
-                    list.append(&card);
-                }
-
-                // Input devices (Microphones)
-                if !snap.sources.is_empty() {
-                    let in_hdr = gtk4::Label::new(Some("ENTRADA (MICRÓFONOS)"));
-                    in_hdr.add_css_class("qp-section");
-                    in_hdr.set_halign(gtk4::Align::Start);
-                    in_hdr.set_margin_top(6);
-                    list.append(&in_hdr);
-
-                    for src in &snap.sources {
-                        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                        card.add_css_class("qp-card");
-                        if src.is_default {
-                            card.add_css_class("qp-card-active");
-                        }
-
-                        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                        let radio_btn =
-                            gtk4::Button::with_label(if src.is_default { "●" } else { "○" });
-                        radio_btn.add_css_class("qp-radio-btn");
-                        if src.is_default {
-                            radio_btn.add_css_class("qp-radio-on");
-                        }
-                        radio_btn.set_tooltip_text(Some("Usar como micrófono predeterminado"));
-                        {
-                            let sname = src.name.clone();
-                            let p = self.clone();
-                            radio_btn.connect_clicked(move |_| {
-                                sys_control::set_default_source(&sname);
-                                let p2 = p.clone();
-                                glib::timeout_add_local_once(Duration::from_millis(140), move || {
-                                    p2.reload_if_active(QuickTab::Audio);
-                                });
-                            });
-                        }
-                        top.append(&radio_btn);
-
-                        let ic = make_themed_icon(&src.icon_name, 18);
-                        top.append(&ic);
-
-                        let name_lbl = gtk4::Label::new(Some(&src.description));
-                        name_lbl.add_css_class("qp-item-title");
-                        name_lbl.set_halign(gtk4::Align::Start);
-                        name_lbl.set_hexpand(true);
-                        name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                        top.append(&name_lbl);
-                        card.append(&top);
-
-                        let vol_row = build_volume_slider_row(
-                            src.volume_pct,
-                            src.muted,
-                            true,
-                            {
-                                let sname = src.name.clone();
-                                move |pct| sys_control::set_source_volume(&sname, pct)
-                            },
-                            {
-                                let sname = src.name.clone();
-                                move || sys_control::toggle_source_mute(&sname)
-                            },
-                        );
-                        card.append(&vol_row);
-                        list.append(&card);
-                    }
-                }
-            }
-            AudioSubTab::Applications => {
-                let hdr = gtk4::Label::new(Some("VOLUMEN Y SALIDA INDIVIDUAL POR APP"));
-                hdr.add_css_class("qp-section");
-                hdr.set_halign(gtk4::Align::Start);
-                list.append(&hdr);
-
-                if snap.app_streams.is_empty() {
-                    let empty_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                    empty_card.add_css_class("qp-card");
-                    let l1 = gtk4::Label::new(Some("Ninguna aplicación está reproduciendo audio ahora"));
-                    l1.add_css_class("qp-item-title");
-                    l1.set_wrap(true);
-                    let l2 = gtk4::Label::new(Some(
-                        "Reproduce audio en Discord, Brave, Spotify o un juego y aquí podrás ajustar su volumen y elegir su salida individual.",
-                    ));
-                    l2.add_css_class("qp-muted");
-                    l2.set_wrap(true);
-                    l2.set_max_width_chars(44);
-                    empty_card.append(&l1);
-                    empty_card.append(&l2);
-                    list.append(&empty_card);
-                }
-
-                // Prepare sink names & descriptions for the per-app output selector
-                let sink_labels: Vec<String> = snap
-                    .sinks
-                    .iter()
-                    .map(|s| match &s.port_desc {
-                        Some(p) if !s.description.contains(p) => format!("{} ({})", s.description, p),
-                        _ => s.description.clone(),
-                    })
-                    .collect();
-                let sink_str_refs: Vec<&str> = sink_labels.iter().map(|s| s.as_str()).collect();
-                let sink_names: Vec<String> = snap.sinks.iter().map(|s| s.name.clone()).collect();
-                let sink_indices: Vec<u32> = snap.sinks.iter().map(|s| s.index).collect();
-
-                for stream in &snap.app_streams {
-                    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                    card.add_css_class("qp-card");
-
-                    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                    let ic = make_themed_icon(&stream.icon_name, 22);
-                    top.append(&ic);
-
-                    let tcol = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                    tcol.set_hexpand(true);
-                    let app_lbl = gtk4::Label::new(Some(&stream.app_name));
-                    app_lbl.add_css_class("qp-item-title");
-                    app_lbl.set_halign(gtk4::Align::Start);
-                    app_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                    tcol.append(&app_lbl);
-
-                    if !stream.media_name.is_empty() && stream.media_name != stream.app_name {
-                        let sub = gtk4::Label::new(Some(&stream.media_name));
-                        sub.add_css_class("qp-muted-sm");
-                        sub.set_halign(gtk4::Align::Start);
-                        sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                        tcol.append(&sub);
-                    }
-                    top.append(&tcol);
-                    card.append(&top);
-
-                    // Per-app output device selector (e.g., Discord -> BIGFOOT, Brave -> Intel Headphones!)
-                    if !sink_str_refs.is_empty() {
-                        let route_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                        let out_lbl = gtk4::Label::new(Some("Salida:"));
-                        out_lbl.add_css_class("qp-muted-sm");
-                        route_row.append(&out_lbl);
-
-                        let dd = gtk4::DropDown::from_strings(&sink_str_refs);
-                        dd.add_css_class("qp-dropdown");
-                        dd.set_hexpand(true);
-                        if let Some(pos) = sink_indices.iter().position(|&idx| idx == stream.sink_index) {
-                            dd.set_selected(pos as u32);
-                        }
-                        {
-                            let idx = stream.index;
-                            let names_c = sink_names.clone();
-                            let popup = self.popup.clone();
-                            dd.connect_selected_notify(move |d| {
-                                // Keep panel alive briefly while dropdown popover closes
-                                popup.hold_open(250);
-                                let sel = d.selected() as usize;
-                                if let Some(target_sink) = names_c.get(sel) {
-                                    sys_control::move_app_to_sink(idx, target_sink);
-                                }
-                            });
-                        }
-                        route_row.append(&dd);
-                        card.append(&route_row);
-                    }
-
-                    // Individual volume slider + mute
-                    let vol_row = build_volume_slider_row(
-                        stream.volume_pct,
-                        stream.muted,
-                        false,
-                        {
-                            let idx = stream.index;
-                            move |pct| sys_control::set_app_volume(idx, pct)
-                        },
-                        {
-                            let idx = stream.index;
-                            move || sys_control::toggle_app_mute(idx)
-                        },
-                    );
-                    card.append(&vol_row);
-                    list.append(&card);
-                }
+        let list = ui::vbox(0);
+        if snap.sinks.len() > 1 {
+            list.append(&ui::section("Salida"));
+            for s in &snap.sinks {
+                self.device_row(&list, s, false);
             }
         }
-
-        scroll.set_child(Some(&list));
-        self.body_box.append(&scroll);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  TAB 2: NETWORK (Wi-Fi + Ethernet)
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    fn load_network_tab(&self, rescan: bool) {
-        self.show_loading(if rescan {
-            "Escaneando redes Wi-Fi cercanas..."
-        } else {
-            "Cargando estado de red..."
-        });
-        let panel = self.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<NetworkSnapshot>();
-        std::thread::spawn(move || {
-            let _ = tx.send(sys_control::fetch_network_snapshot(rescan));
-        });
-        glib::timeout_add_local(Duration::from_millis(30), move || {
-            match rx.try_recv() {
-                Ok(snap) => {
-                    if panel.wants(QuickTab::Network) {
-                        panel.build_network_ui(snap);
-                        panel.content_ready();
-                    }
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(_) => glib::ControlFlow::Break,
-            }
-        });
-    }
-
-    fn build_network_ui(&self, snap: NetworkSnapshot) {
-        self.clear_body();
-
-        // Status header + Wi-Fi master switch + Rescan
-        let hdr_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        hdr_card.add_css_class("qp-card");
-
-        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let tcol = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        tcol.set_hexpand(true);
-        let title = gtk4::Label::new(Some(&snap.active_summary));
-        title.add_css_class("qp-item-title");
-        title.set_halign(gtk4::Align::Start);
-        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        tcol.append(&title);
-
-        if !snap.ip_address.is_empty() {
-            let ip = gtk4::Label::new(Some(&format!("IP local: {}", snap.ip_address)));
-            ip.add_css_class("qp-muted-sm");
-            ip.set_halign(gtk4::Align::Start);
-            tcol.append(&ip);
+        list.append(&ui::section("Aplicaciones"));
+        if snap.app_streams.is_empty() {
+            list.append(&ui::empty("Aquí aparece cada app que esté sonando, con su volumen y su salida."));
         }
-        top.append(&tcol);
-
-        let wifi_lbl = gtk4::Label::new(Some("Wi-Fi"));
-        wifi_lbl.add_css_class("qp-muted-sm");
-        top.append(&wifi_lbl);
-
-        let wifi_sw = gtk4::Switch::new();
-        wifi_sw.set_active(snap.wifi_enabled);
-        wifi_sw.set_valign(gtk4::Align::Center);
-        {
-            let p = self.clone();
-            wifi_sw.connect_state_set(move |_, active| {
-                sys_control::set_wifi_enabled(active);
-                let p2 = p.clone();
-                glib::timeout_add_local_once(Duration::from_millis(600), move || {
-                    if p2.is_visible() && p2.active_tab.get() == QuickTab::Network {
-                        p2.load_network_tab(false);
+        let outputs: Vec<&str> = snap.sinks.iter().map(|s| s.description.as_str()).collect();
+        for app in &snap.app_streams {
+            let media = if app.media_name == app.app_name { "" } else { &app.media_name };
+            let row = ui::row(Some(&make_themed_icon(&app.icon_name, 24)), &app.app_name, media);
+            if outputs.len() > 1 {
+                let pick = gtk4::DropDown::from_strings(&outputs);
+                pick.add_css_class("p-dropdown");
+                pick.set_valign(gtk4::Align::Center);
+                pick.set_size_request(118, -1);
+                pick.set_tooltip_text(Some("Salida de esta app"));
+                if let Some(i) = snap.sinks.iter().position(|s| s.index == app.sink_index) {
+                    pick.set_selected(i as u32);
+                }
+                let names: Vec<String> = snap.sinks.iter().map(|s| s.name.clone()).collect();
+                let (popup, id) = (self.popup.clone(), app.index);
+                pick.connect_selected_notify(move |d| {
+                    // The focus comes back from the list of the dropdown
+                    popup.hold_open(250);
+                    if let Some(name) = names.get(d.selected() as usize) {
+                        sys_control::move_app_to_sink(id, name);
                     }
                 });
+                row.append(&pick);
+            }
+            let block = ui::vbox(2);
+            block.add_css_class("p-block");
+            block.append(&row);
+            let id = app.index;
+            block.append(&ui::volume(
+                app.volume_pct,
+                app.muted,
+                false,
+                move |v| sys_control::set_app_volume(id, v),
+                move || sys_control::toggle_app_mute(id),
+            ));
+            list.append(&block);
+        }
+        if !snap.sources.is_empty() {
+            list.append(&ui::section("Entrada"));
+            for s in &snap.sources {
+                self.device_row(&list, s, true);
+            }
+        }
+        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+    }
+
+    /// Click to use the device. The microphone in use shows its slider; the others hide it behind an arrow.
+    fn device_row(&self, list: &gtk4::Box, dev: &AudioDevice, microphone: bool) {
+        let port = dev.port_desc.as_deref().filter(|p| !dev.description.contains(p)).unwrap_or("");
+        let content = ui::row(Some(&make_themed_icon(&dev.icon_name, 18)), &dev.description, port);
+        if dev.is_default {
+            content.append(&ui::check());
+        }
+        let pick = ui::row_button(&content);
+        pick.set_hexpand(true);
+        {
+            let (me, name) = (self.clone(), dev.name.clone());
+            pick.connect_clicked(move |_| {
+                if microphone {
+                    sys_control::set_default_source(&name);
+                } else {
+                    sys_control::set_default_sink(&name);
+                }
+                me.reload_in(QuickTab::Audio, 140);
+            });
+        }
+        let line = ui::hbox(0);
+        line.append(&pick);
+        list.append(&line);
+
+        let volume = if microphone { source_volume(dev) } else { sink_volume(dev) };
+        if dev.is_default {
+            // The output in use has the big slider at the top
+            if microphone {
+                list.append(&volume);
+            }
+            return;
+        }
+        let more = ui::icon_button("pan-down-symbolic", "Volumen de este dispositivo");
+        line.append(&more);
+        volume.set_visible(false);
+        list.append(&volume);
+        let popup = self.popup.clone();
+        more.connect_clicked(move |b| {
+            let open = !volume.is_visible();
+            volume.set_visible(open);
+            b.set_icon_name(if open { "pan-up-symbolic" } else { "pan-down-symbolic" });
+            popup.refit();
+        });
+    }
+
+    // -------------------------------------------------------------- network
+
+    fn load_network(&self, rescan: bool) {
+        self.fetch(QuickTab::Network, move || sys_control::fetch_network_snapshot(rescan), Self::build_network);
+    }
+
+    fn build_network(&self, snap: NetworkSnapshot) {
+        let summary = if snap.ip_address.is_empty() {
+            snap.active_summary.clone()
+        } else {
+            format!("{} · {}", snap.active_summary, snap.ip_address)
+        };
+        let (head, status) = ui::header("Red", &summary);
+        if snap.wifi_enabled {
+            let scan = ui::icon_button("view-refresh-symbolic", "Buscar redes");
+            let (me, status) = (self.clone(), status.clone());
+            scan.connect_clicked(move |_| {
+                status.set_text("Buscando redes…");
+                status.set_visible(true);
+                me.load_network(true);
+            });
+            head.append(&scan);
+        }
+        let wifi = gtk4::Switch::new();
+        wifi.set_active(snap.wifi_enabled);
+        wifi.set_valign(gtk4::Align::Center);
+        wifi.set_tooltip_text(Some("Wi-Fi"));
+        {
+            let me = self.clone();
+            wifi.connect_state_set(move |_, on| {
+                sys_control::set_wifi_enabled(on);
+                me.reload_in(QuickTab::Network, 600);
                 glib::Propagation::Proceed
             });
         }
-        top.append(&wifi_sw);
+        head.append(&wifi);
+        self.body.append(&head);
 
-        let scan_btn = gtk4::Button::new();
-        scan_btn.add_css_class("qp-icon-btn");
-        scan_btn.set_icon_name("view-refresh-symbolic");
-        scan_btn.set_tooltip_text(Some("Escanear redes Wi-Fi"));
-        {
-            let p = self.clone();
-            scan_btn.connect_clicked(move |_| p.load_network_tab(true));
+        let list = ui::vbox(0);
+        let connected = |kind: &'static str| snap.devices.iter().filter(move |d| d.state == "connected" && d.kind == kind);
+        for dev in connected("ethernet") {
+            let row = ui::row(Some(&ui::icon("network-wired-symbolic", 18)), &dev.connection, &dev.device);
+            row.add_css_class("p-block");
+            row.append(&self.disconnect_button(&dev.device));
+            list.append(&row);
         }
-        top.append(&scan_btn);
-        hdr_card.append(&top);
 
-        // Active interfaces quick disconnect
-        for dev in &snap.devices {
-            if dev.state == "connected" {
-                let drow = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                let ic = gtk4::Image::from_icon_name(if dev.kind == "ethernet" {
-                    "network-wired-symbolic"
-                } else {
-                    "network-wireless-signal-excellent-symbolic"
-                });
-                ic.set_pixel_size(15);
-                drow.append(&ic);
-                let dl = gtk4::Label::new(Some(&format!("{} ({})", dev.connection, dev.device)));
-                dl.add_css_class("qp-body");
-                dl.set_halign(gtk4::Align::Start);
-                dl.set_hexpand(true);
-                dl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                drow.append(&dl);
-
-                let disc = gtk4::Button::with_label("Desconectar");
-                disc.add_css_class("qp-pill-btn");
-                {
-                    let dname = dev.device.clone();
-                    let p = self.clone();
-                    disc.connect_clicked(move |_| {
-                        sys_control::disconnect_device(&dname);
-                        let p2 = p.clone();
-                        glib::timeout_add_local_once(Duration::from_millis(450), move || {
-                            p2.reload_if_active(QuickTab::Network);
-                        });
-                    });
-                }
-                drow.append(&disc);
-                hdr_card.append(&drow);
-            }
-        }
-        self.body_box.append(&hdr_card);
-
-        // Feedback label (for password prompts / connection errors)
-        let status_lbl = gtk4::Label::new(None);
-        status_lbl.add_css_class("qp-muted");
-        status_lbl.set_halign(gtk4::Align::Start);
-        status_lbl.set_wrap(true);
-        status_lbl.set_visible(false);
-        self.body_box.append(&status_lbl);
-
-        // Optional inline password prompt box (hidden until needed)
-        let pw_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        pw_box.add_css_class("qp-card");
-        pw_box.set_visible(false);
-        let pw_entry = gtk4::PasswordEntry::new();
-        pw_entry.set_hexpand(true);
-        pw_entry.set_show_peek_icon(true);
-        pw_entry.set_placeholder_text(Some("Contraseña Wi-Fi..."));
-        let pw_connect_btn = gtk4::Button::with_label("Conectar");
-        pw_connect_btn.add_css_class("qp-accent-btn");
-        let target_ssid: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-        {
-            let ssid_c = target_ssid.clone();
-            let entry_w = pw_entry.downgrade();
-            let st_w = status_lbl.downgrade();
-            let pb_w = pw_box.downgrade();
-            let p = self.clone();
-            let do_connect = Rc::new(move || {
-                let s = ssid_c.borrow().clone();
-                let Some(entry_c) = entry_w.upgrade() else {
-                    return;
-                };
-                let pw = entry_c.text().to_string();
-                if s.is_empty() {
-                    return;
-                }
-                if let Some(st_l) = st_w.upgrade() {
-                    st_l.set_text(&format!("Conectando a {s}..."));
-                    st_l.set_visible(true);
-                }
-                let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-                sys_control::connect_wifi_async(s, Some(pw), move |r| {
-                    let _ = tx.send(r);
-                });
-                let st_w2 = st_w.clone();
-                let pb_w2 = pb_w.clone();
-                let p2 = p.clone();
-                glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
-                    Ok(Ok(())) => {
-                        if let Some(pb2) = pb_w2.upgrade() {
-                            pb2.set_visible(false);
-                        }
-                        if let Some(st_l2) = st_w2.upgrade() {
-                            st_l2.set_text("Conectado correctamente");
-                        }
-                        p2.reload_if_active(QuickTab::Network);
-                        glib::ControlFlow::Break
-                    }
-                    Ok(Err(e)) => {
-                        if let Some(st_l2) = st_w2.upgrade() {
-                            st_l2.set_text(&e);
-                            st_l2.set_visible(true);
-                        }
-                        glib::ControlFlow::Break
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    Err(_) => glib::ControlFlow::Break,
-                });
-            });
-            let dc1 = do_connect.clone();
-            pw_connect_btn.connect_clicked(move |_| dc1());
-            let dc2 = do_connect;
-            pw_entry.connect_activate(move |_| dc2());
-        }
-        pw_box.append(&pw_entry);
-        pw_box.append(&pw_connect_btn);
-        self.body_box.append(&pw_box);
-
-        // Available Wi-Fi networks list
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(240)
-            .max_content_height(270)
-            .build();
-        scroll.add_css_class("qp-scroll");
-
-        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-        list.set_margin_end(4);
-
+        list.append(&ui::section("Wi-Fi"));
         if !snap.wifi_enabled {
-            let off = gtk4::Label::new(Some("El Wi-Fi está desactivado."));
-            off.add_css_class("qp-muted");
-            list.append(&off);
+            list.append(&ui::empty("El Wi-Fi está apagado."));
         } else if snap.wifi_networks.is_empty() {
-            let empty = gtk4::Label::new(Some("No se encontraron redes Wi-Fi. Pulsa el botón actualizar."));
-            empty.add_css_class("qp-muted");
-            empty.set_wrap(true);
-            list.append(&empty);
-        } else {
-            for net in &snap.wifi_networks {
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("qp-row-item");
-                if net.in_use {
-                    row.add_css_class("qp-card-active");
-                }
-
-                let sig_icon = if net.signal >= 75 {
-                    "network-wireless-signal-excellent-symbolic"
-                } else if net.signal >= 50 {
-                    "network-wireless-signal-good-symbolic"
-                } else if net.signal >= 25 {
-                    "network-wireless-signal-ok-symbolic"
-                } else {
-                    "network-wireless-signal-weak-symbolic"
-                };
-                let ic = gtk4::Image::from_icon_name(sig_icon);
-                ic.set_pixel_size(18);
-                row.append(&ic);
-
-                let col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                col.set_hexpand(true);
-                let name = gtk4::Label::new(Some(&net.ssid));
-                name.add_css_class("qp-item-title");
-                name.set_halign(gtk4::Align::Start);
-                name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                col.append(&name);
-
-                let sec_txt = if net.security.is_empty() {
-                    format!("Abierta · {}%", net.signal)
-                } else {
-                    format!("{} · {}%", net.security, net.signal)
-                };
-                let sub = gtk4::Label::new(Some(&sec_txt));
-                sub.add_css_class("qp-muted-sm");
-                sub.set_halign(gtk4::Align::Start);
-                col.append(&sub);
-                row.append(&col);
-
-                if net.in_use {
-                    let tag = gtk4::Label::new(Some("Conectada"));
-                    tag.add_css_class("qp-badge-ok");
-                    row.append(&tag);
-                } else {
-                    let btn = gtk4::Button::with_label("Conectar");
-                    btn.add_css_class("qp-pill-btn");
-                    let ssid = net.ssid.clone();
-                    let secured = !net.security.is_empty();
-                    let st_l = status_lbl.clone();
-                    let pb = pw_box.clone();
-                    let pe = pw_entry.clone();
-                    let ts = target_ssid.clone();
-                    let p = self.clone();
-                    btn.connect_clicked(move |_| {
-                        st_l.set_text(&format!("Conectando a {ssid}..."));
-                        st_l.set_visible(true);
-                        let s_for_err = ssid.clone();
-                        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-                        sys_control::connect_wifi_async(ssid.clone(), None, move |r| {
-                            let _ = tx.send(r);
-                        });
-                        let st_l2 = st_l.clone();
-                        let pb2 = pb.clone();
-                        let pe2 = pe.clone();
-                        let ts2 = ts.clone();
-                        let p2 = p.clone();
-                        glib::timeout_add_local(Duration::from_millis(40), move || {
-                            match rx.try_recv() {
-                                Ok(Ok(())) => {
-                                    st_l2.set_visible(false);
-                                    p2.reload_if_active(QuickTab::Network);
-                                    glib::ControlFlow::Break
-                                }
-                                Ok(Err(e)) => {
-                                    if secured {
-                                        *ts2.borrow_mut() = s_for_err.clone();
-                                        pe2.set_text("");
-                                        pe2.set_placeholder_text(Some(&format!(
-                                            "Contraseña para {s_for_err}..."
-                                        )));
-                                        pb2.set_visible(true);
-                                        pe2.grab_focus();
-                                        st_l2.set_text("Introduce la contraseña para esta red:");
-                                    } else {
-                                        st_l2.set_text(&e);
-                                    }
-                                    st_l2.set_visible(true);
-                                    glib::ControlFlow::Break
-                                }
-                                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                    glib::ControlFlow::Continue
-                                }
-                                Err(_) => glib::ControlFlow::Break,
-                            }
-                        });
-                    });
-                    row.append(&btn);
-                }
-
-                list.append(&row);
-            }
+            list.append(&ui::empty("No hay redes a la vista."));
         }
-
-        scroll.set_child(Some(&list));
-        self.body_box.append(&scroll);
+        let password = Password::new(self, &status);
+        for net in snap.wifi_networks.iter().filter(|_| snap.wifi_enabled) {
+            let device = connected("wifi").next().filter(|_| net.in_use);
+            self.wifi_row(&list, net, device.map(|d| d.device.as_str()), &status, &password);
+        }
+        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
     }
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  TAB 3: POWER (Batería + Modos de Rendimiento + Brillo + Sesión)
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    fn load_power_tab(&self) {
-        self.show_loading("Cargando energía y modos de rendimiento...");
-        let panel = self.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<PowerSnapshot>();
-        std::thread::spawn(move || {
-            let _ = tx.send(sys_control::fetch_power_snapshot());
+    fn disconnect_button(&self, device: &str) -> gtk4::Button {
+        let b = ui::text_button("Desconectar");
+        let (me, device) = (self.clone(), device.to_string());
+        b.connect_clicked(move |_| {
+            sys_control::disconnect_device(&device);
+            me.reload_in(QuickTab::Network, 450);
         });
-        glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
-            Ok(snap) => {
-                if panel.wants(QuickTab::Power) {
-                    panel.build_power_ui(snap);
-                    panel.content_ready();
-                }
-                glib::ControlFlow::Break
+        b
+    }
+
+    /// `device` is the Wi-Fi card, when this is the network it is using.
+    fn wifi_row(
+        &self,
+        list: &gtk4::Box,
+        net: &WifiNetwork,
+        device: Option<&str>,
+        status: &gtk4::Label,
+        password: &Password,
+    ) {
+        let detail = if net.in_use { "Conectada" } else { "" };
+        let content = ui::row(Some(&ui::icon(signal_icon(net.signal), 18)), &net.ssid, detail);
+        content.set_tooltip_text(Some(&format!(
+            "{} · señal {}%",
+            if net.security.is_empty() { "Abierta" } else { &net.security },
+            net.signal
+        )));
+        if !net.security.is_empty() {
+            let lock = ui::icon("object-locked-symbolic", 13);
+            lock.add_css_class("p-faint");
+            content.append(&lock);
+        }
+        if net.in_use {
+            content.add_css_class("p-block");
+            if let Some(d) = device {
+                content.append(&self.disconnect_button(d));
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(_) => glib::ControlFlow::Break,
+            list.append(&content);
+            return;
+        }
+        let btn = ui::row_button(&content);
+        list.append(&btn);
+        let (me, net, status, password) = (self.clone(), net.clone(), status.clone(), password.clone());
+        btn.connect_clicked(move |b| {
+            let (net2, password, row) = (net.clone(), password.clone(), b.clone());
+            // Known and open networks connect right away; the others need the password
+            me.connect_wifi(&net.ssid, None, &status, move |error| {
+                if net2.security.is_empty() {
+                    Some(error)
+                } else {
+                    password.ask_below(&row, &net2.ssid);
+                    None
+                }
+            });
         });
     }
 
-    fn build_power_ui(&self, snap: PowerSnapshot) {
-        self.clear_body();
+    /// `on_error` returns the text to show, if any.
+    fn connect_wifi(&self, ssid: &str, password: Option<String>, status: &gtk4::Label, on_error: impl FnOnce(String) -> Option<String> + 'static) {
+        status.set_text(&format!("Conectando a {ssid}…"));
+        status.set_visible(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        sys_control::connect_wifi_async(ssid.to_string(), password, move |r| {
+            let _ = tx.send(r);
+        });
+        let (me, status) = (self.clone(), status.clone());
+        ui::background(
+            move || rx.recv().unwrap_or_else(|_| Err("No se pudo conectar.".into())),
+            move |r| match r {
+                Ok(()) => me.reload_in(QuickTab::Network, 0),
+                Err(e) => {
+                    status.set_text(&on_error(e).unwrap_or_else(|| "Escribe la contraseña".into()));
+                    me.popup.refit();
+                }
+            },
+        );
+    }
 
-        // 1. Battery card
-        let bat_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        bat_card.add_css_class("qp-card");
-        let btop = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        let charging = snap.battery.status.eq_ignore_ascii_case("charging")
-            || snap.battery.status.eq_ignore_ascii_case("full")
-            || snap.battery.ac_online;
-        let bic = gtk4::Image::from_icon_name(sys_control::battery_icon_name(
-            snap.battery.capacity,
-            charging,
-        ));
-        bic.set_pixel_size(28);
-        btop.append(&bic);
+    // --------------------------------------------------------------- energy
 
-        let bcol = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        bcol.set_hexpand(true);
-        let title_txt = if snap.battery.present {
-            format!("Batería · {}%", snap.battery.capacity)
-        } else {
-            "Alimentación por corriente AC".into()
-        };
-        let btitle = gtk4::Label::new(Some(&title_txt));
-        btitle.add_css_class("qp-title-sm");
-        btitle.set_halign(gtk4::Align::Start);
-        bcol.append(&btitle);
-
-        let st_es = match snap.battery.status.as_str() {
+    fn build_power(&self, snap: PowerSnapshot) {
+        let bat = &snap.battery;
+        let state = match bat.status.as_str() {
             "Charging" => "Cargando",
             "Discharging" => "Usando batería",
             "Full" => "Carga completa",
-            "Not charging" => "Conectado (sin cargar)",
+            "Not charging" => "Conectada, sin cargar",
             other => other,
         };
-        let sub_txt = match snap.battery.power_watts {
-            Some(w) if w > 0.1 => format!("{st_es} · {:.1} W", w),
-            _ => st_es.to_string(),
+        let detail = match bat.power_watts {
+            Some(w) if w > 0.1 => format!("{state} · {w:.1} W"),
+            _ => state.to_string(),
         };
-        let bsub = gtk4::Label::new(Some(&sub_txt));
-        bsub.add_css_class("qp-muted");
-        bsub.set_halign(gtk4::Align::Start);
-        bcol.append(&bsub);
-        btop.append(&bcol);
-        bat_card.append(&btop);
-
-        if snap.battery.present {
-            let pb = gtk4::ProgressBar::new();
-            pb.add_css_class("qp-bat-bar");
-            pb.set_fraction((snap.battery.capacity as f64 / 100.0).clamp(0.0, 1.0));
-            bat_card.append(&pb);
-        }
-        self.body_box.append(&bat_card);
-
-        // 2. Performance Modes (power-saver / balanced / performance)
-        let perf_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        perf_card.add_css_class("qp-card");
-        let phdr = gtk4::Label::new(Some("MODO DE RENDIMIENTO"));
-        phdr.add_css_class("qp-section");
-        phdr.set_halign(gtk4::Align::Start);
-        perf_card.append(&phdr);
-
-        let prof_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        prof_row.set_homogeneous(true);
-        let prof_defs = [
-            ("power-saver", "🍃", "Ahorro"),
-            ("balanced", "⚖️", "Equilibrado"),
-            ("performance", "🚀", "Rendimiento"),
-        ];
-        for (key, emoji, label) in prof_defs {
-            if !snap.profiles.iter().any(|p| p == key) {
-                continue;
+        if bat.present {
+            let (head, _) = ui::header("Batería", &detail);
+            let pct = gtk4::Label::new(Some(&format!("{}%", bat.capacity)));
+            pct.add_css_class("p-big");
+            head.append(&pct);
+            self.body.append(&head);
+            let bar = gtk4::ProgressBar::new();
+            bar.add_css_class("p-battery");
+            if bat.capacity <= 15 && !bat.ac_online {
+                bar.add_css_class("p-battery-low");
             }
-            let btn = gtk4::Button::new();
-            btn.add_css_class("qp-mode-btn");
-            if snap.active_profile == key {
-                btn.add_css_class("qp-mode-active");
-            }
-            let vb = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-            vb.set_halign(gtk4::Align::Center);
-            let em = gtk4::Label::new(Some(emoji));
-            em.add_css_class("qp-mode-emoji");
-            let lb = gtk4::Label::new(Some(label));
-            lb.add_css_class("qp-mode-label");
-            vb.append(&em);
-            vb.append(&lb);
-            btn.set_child(Some(&vb));
-
-            let key_s = key.to_string();
-            let p = self.clone();
-            btn.connect_clicked(move |_| {
-                sys_control::set_power_profile(&key_s);
-                let p2 = p.clone();
-                glib::timeout_add_local_once(Duration::from_millis(160), move || {
-                    p2.reload_if_active(QuickTab::Power);
-                });
-            });
-            prof_row.append(&btn);
-        }
-        perf_card.append(&prof_row);
-        self.body_box.append(&perf_card);
-
-        // 3. Display Brightness slider
-        if let Some(br) = snap.brightness_pct {
-            let br_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-            br_card.add_css_class("qp-card");
-            let bhdr = gtk4::Label::new(Some("BRILLO DE PANTALLA"));
-            bhdr.add_css_class("qp-section");
-            bhdr.set_halign(gtk4::Align::Start);
-            br_card.append(&bhdr);
-
-            let brow = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            let bic = gtk4::Image::from_icon_name("display-brightness-symbolic");
-            bic.set_pixel_size(18);
-            brow.append(&bic);
-
-            let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 5.0, 100.0, 1.0);
-            scale.add_css_class("qp-slider");
-            scale.set_hexpand(true);
-            scale.set_draw_value(false);
-            scale.set_value(br as f64);
-
-            let pct_lbl = gtk4::Label::new(Some(&format!("{br}%")));
-            pct_lbl.add_css_class("qp-pct");
-            pct_lbl.set_width_chars(4);
-            pct_lbl.set_xalign(1.0);
-
-            {
-                let pl = pct_lbl.downgrade();
-                let pending_br = Rc::new(Cell::new(br));
-                let br_gen = Rc::new(Cell::new(0u64));
-                scale.connect_value_changed(move |s| {
-                    let v = s.value().round() as u32;
-                    if let Some(lbl) = pl.upgrade() {
-                        lbl.set_text(&format!("{v}%"));
-                    }
-                    pending_br.set(v);
-                    let g = br_gen.get().wrapping_add(1);
-                    br_gen.set(g);
-                    let pb = pending_br.clone();
-                    let bg = br_gen.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(35), move || {
-                        if bg.get() == g {
-                            sys_control::set_brightness_pct(pb.get());
-                        }
-                    });
-                });
-            }
-            brow.append(&scale);
-            brow.append(&pct_lbl);
-            br_card.append(&brow);
-            self.body_box.append(&br_card);
+            bar.set_fraction((bat.capacity as f64 / 100.0).clamp(0.0, 1.0));
+            self.body.append(&bar);
+        } else {
+            self.body.append(&ui::header("Energía", "Conectada a la corriente").0);
         }
 
-        // 4. Quick Session controls
-        let sess_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        sess_card.add_css_class("qp-card");
-        let shdr = gtk4::Label::new(Some("SESIÓN"));
-        shdr.add_css_class("qp-section");
-        shdr.set_halign(gtk4::Align::Start);
-        sess_card.append(&shdr);
+        let modes: Vec<(&str, &str, &str)> = [
+            ("power-saver", "battery-profile-powersave-symbolic", "Ahorro"),
+            ("balanced", "speedometer-symbolic", "Equilibrado"),
+            ("performance", "battery-profile-performance-symbolic", "Rendimiento"),
+        ]
+        .into_iter()
+        .filter(|(key, ..)| snap.profiles.iter().any(|p| p == key))
+        .collect();
+        if !modes.is_empty() {
+            self.body.append(&ui::section("Rendimiento"));
+            let shown: Vec<(&str, &str)> = modes.iter().map(|m| (m.1, m.2)).collect();
+            let active = modes.iter().position(|m| m.0 == snap.active_profile).unwrap_or(usize::MAX);
+            let keys: Vec<&'static str> = modes.iter().map(|m| m.0).collect();
+            self.body
+                .append(&ui::choices(&shown, active, move |i| sys_control::set_power_profile(keys[i])));
+        }
 
-        let srow = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        srow.set_homogeneous(true);
-        let actions = [
+        if let Some(v) = snap.brightness_pct {
+            self.body.append(&ui::section("Brillo"));
+            let (row, _) = ui::slider(v, (5.0, 100.0), sys_control::set_brightness_pct);
+            row.prepend(&ui::icon("brightness-high-symbolic", 18));
+            self.body.append(&row);
+        }
+
+        self.body.append(&ui::section("Sesión"));
+        let bar = ui::hbox(4);
+        bar.set_homogeneous(true);
+        for (action, icon, text, ask) in [
             ("lock", "system-lock-screen-symbolic", "Bloquear", false),
             ("suspend", "system-suspend-symbolic", "Suspender", false),
+            ("logout", "system-log-out-symbolic", "Salir", true),
             ("reboot", "system-reboot-symbolic", "Reiniciar", true),
             ("poweroff", "system-shutdown-symbolic", "Apagar", true),
-        ];
-        for (act, icon, label, confirm) in actions {
-            let btn = gtk4::Button::new();
-            btn.add_css_class("qp-pill-btn");
-            let vb = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-            vb.set_halign(gtk4::Align::Center);
-            let ic = gtk4::Image::from_icon_name(icon);
-            ic.set_pixel_size(16);
-            let lb = gtk4::Label::new(Some(label));
-            lb.add_css_class("qp-muted-sm");
-            vb.append(&ic);
-            vb.append(&lb);
-            btn.set_child(Some(&vb));
-
-            let armed = Rc::new(Cell::new(false));
-            let act_s = act.to_string();
-            let lb_c = lb.clone();
-            let orig_l = label.to_string();
-            let popup_c = self.popup.clone();
-            btn.connect_clicked(move |b| {
-                if confirm && !armed.get() {
-                    armed.set(true);
-                    lb_c.set_text("¿Seguro?");
-                    b.add_css_class("qp-danger-btn");
-                    let a2 = armed.clone();
-                    let l2 = lb_c.clone();
-                    let b2 = b.clone();
-                    let ol2 = orig_l.clone();
-                    glib::timeout_add_local_once(Duration::from_secs(3), move || {
-                        a2.set(false);
-                        l2.set_text(&ol2);
-                        b2.remove_css_class("qp-danger-btn");
-                    });
-                    return;
-                }
-                popup_c.hide();
-                sys_control::run_session_action(&act_s);
-            });
-            srow.append(&btn);
+        ] {
+            bar.append(&self.session_button(action, icon, text, ask));
         }
-        sess_card.append(&srow);
-        self.body_box.append(&sess_card);
+        self.body.append(&bar);
     }
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  TAB 4: BLUETOOTH
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    fn load_bluetooth_tab(&self) {
-        self.show_loading("Cargando dispositivos Bluetooth...");
-        let panel = self.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<BluetoothSnapshot>();
-        std::thread::spawn(move || {
-            let _ = tx.send(sys_control::fetch_bluetooth_snapshot());
-        });
-        glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
-            Ok(snap) => {
-                if panel.wants(QuickTab::Bluetooth) {
-                    panel.build_bluetooth_ui(snap);
-                    panel.content_ready();
-                }
-                glib::ControlFlow::Break
+    /// The ones that close everything need a second click.
+    fn session_button(&self, action: &'static str, icon: &str, text: &'static str, ask: bool) -> gtk4::Button {
+        let b = gtk4::Button::new();
+        b.add_css_class("p-choice");
+        let inner = ui::vbox(5);
+        inner.append(&ui::icon(icon, 18));
+        let name = gtk4::Label::new(Some(text));
+        inner.append(&name);
+        b.set_child(Some(&inner));
+        let armed = Rc::new(Cell::new(!ask));
+        let me = self.clone();
+        b.connect_clicked(move |b| {
+            if armed.get() {
+                me.hide();
+                sys_control::run_session_action(action);
+                return;
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(_) => glib::ControlFlow::Break,
+            armed.set(true);
+            name.set_text("¿Seguro?");
+            b.add_css_class("p-danger");
+            let (armed, name, b) = (armed.clone(), name.clone(), b.clone());
+            glib::timeout_add_local_once(Duration::from_secs(3), move || {
+                armed.set(false);
+                name.set_text(text);
+                b.remove_css_class("p-danger");
+            });
         });
+        b
     }
 
-    fn build_bluetooth_ui(&self, snap: BluetoothSnapshot) {
-        self.clear_body();
+    // ------------------------------------------------------------ Bluetooth
 
-        let hdr_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        hdr_card.add_css_class("qp-card");
-        let ic = gtk4::Image::from_icon_name("bluetooth-active-symbolic");
-        ic.set_pixel_size(20);
-        hdr_card.append(&ic);
-
-        let title = gtk4::Label::new(Some(if !snap.available {
-            "Adaptador Bluetooth no detectado"
-        } else if snap.powered {
-            "Bluetooth encendido"
-        } else {
-            "Bluetooth apagado"
-        }));
-        title.add_css_class("qp-item-title");
-        title.set_halign(gtk4::Align::Start);
-        title.set_hexpand(true);
-        hdr_card.append(&title);
-
+    fn build_bluetooth(&self, snap: BluetoothSnapshot) {
+        let connected = snap.devices.iter().filter(|d| d.connected).count();
+        let detail = match (snap.available, snap.powered, connected) {
+            (false, ..) => "No hay adaptador".to_string(),
+            (_, false, _) => "Apagado".into(),
+            (_, _, 0) => "Sin dispositivos conectados".into(),
+            (_, _, 1) => "1 dispositivo conectado".into(),
+            (_, _, n) => format!("{n} dispositivos conectados"),
+        };
+        let (head, status) = ui::header("Bluetooth", &detail);
         if snap.available {
             let sw = gtk4::Switch::new();
             sw.set_active(snap.powered);
             sw.set_valign(gtk4::Align::Center);
-            let p = self.clone();
-            sw.connect_state_set(move |_, active| {
-                sys_control::set_bt_power(active);
-                let p2 = p.clone();
-                glib::timeout_add_local_once(Duration::from_millis(450), move || {
-                    if p2.is_visible() && p2.active_tab.get() == QuickTab::Bluetooth {
-                        p2.load_bluetooth_tab();
-                    }
-                });
+            let me = self.clone();
+            sw.connect_state_set(move |_, on| {
+                sys_control::set_bt_power(on);
+                me.reload_in(QuickTab::Bluetooth, 450);
                 glib::Propagation::Proceed
             });
-            hdr_card.append(&sw);
+            head.append(&sw);
         }
-        self.body_box.append(&hdr_card);
+        self.body.append(&head);
 
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(260)
-            .max_content_height(300)
-            .build();
-        scroll.add_css_class("qp-scroll");
-
-        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        if !snap.available || !snap.powered {
-            let l = gtk4::Label::new(Some("Enciende el Bluetooth para conectar dispositivos emparejados."));
-            l.add_css_class("qp-muted");
-            l.set_wrap(true);
-            list.append(&l);
+        let list = ui::vbox(0);
+        if !snap.available {
+            list.append(&ui::empty("Este equipo no tiene Bluetooth, o está bloqueado."));
+        } else if !snap.powered {
+            list.append(&ui::empty("Enciéndelo para usar tus dispositivos."));
         } else if snap.devices.is_empty() {
-            let l = gtk4::Label::new(Some("No hay dispositivos emparejados."));
-            l.add_css_class("qp-muted");
-            list.append(&l);
-        } else {
-            for dev in &snap.devices {
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("qp-row-item");
-                if dev.connected {
-                    row.add_css_class("qp-card-active");
-                }
-                let col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                col.set_hexpand(true);
-                let nm = gtk4::Label::new(Some(&dev.name));
-                nm.add_css_class("qp-item-title");
-                nm.set_halign(gtk4::Align::Start);
-                nm.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                let sub = gtk4::Label::new(Some(if dev.connected {
-                    "Conectado"
-                } else {
-                    &dev.mac
-                }));
-                sub.add_css_class("qp-muted-sm");
-                sub.set_halign(gtk4::Align::Start);
-                col.append(&nm);
-                col.append(&sub);
-                row.append(&col);
-
-                let btn = gtk4::Button::with_label(if dev.connected {
-                    "Desconectar"
-                } else {
-                    "Conectar"
-                });
-                btn.add_css_class("qp-pill-btn");
-                let mac = dev.mac.clone();
-                let want_conn = !dev.connected;
-                let p = self.clone();
-                btn.connect_clicked(move |_| {
-                    sys_control::bt_toggle_connect(&mac, want_conn);
-                    let p2 = p.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(900), move || {
-                        if p2.is_visible() && p2.active_tab.get() == QuickTab::Bluetooth {
-                            p2.load_bluetooth_tab();
-                        }
-                    });
-                });
-                row.append(&btn);
-                list.append(&row);
-            }
+            list.append(&ui::empty("No hay dispositivos emparejados."));
         }
-
-        scroll.set_child(Some(&list));
-        self.body_box.append(&scroll);
+        for dev in snap.devices.iter().filter(|_| snap.powered) {
+            let detail = if dev.connected { "Conectado" } else { "" };
+            let content = ui::row(Some(&ui::icon("network-bluetooth-activated-symbolic", 18)), &dev.name, detail);
+            if dev.connected {
+                content.append(&ui::check());
+            }
+            let b = ui::row_button(&content);
+            b.set_tooltip_text(Some(if dev.connected { "Clic para desconectar" } else { "Clic para conectar" }));
+            let (me, dev, status) = (self.clone(), dev.clone(), status.clone());
+            b.connect_clicked(move |_| {
+                let doing = if dev.connected { "Desconectando" } else { "Conectando" };
+                status.set_text(&format!("{doing} {}…", dev.name));
+                sys_control::bt_toggle_connect(&dev.mac, !dev.connected);
+                me.reload_in(QuickTab::Bluetooth, 900);
+                me.reload_in(QuickTab::Bluetooth, 3500);
+            });
+            list.append(&b);
+        }
+        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
     }
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  TAB 5: NOTIFICATIONS + MPRIS MEDIA PLAYER
-    // ═══════════════════════════════════════════════════════════════════════════
+    // -------------------------------------------------------------- notices
 
-    fn load_notifications_tab(&self) {
-        self.clear_body();
-
-        // 1. Async MPRIS media controls placeholder (0ms UI block while querying D-Bus!)
-        let media_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        self.body_box.append(&media_slot);
-        {
-            let slot_w = media_slot.downgrade();
-            let p_m = self.clone();
-            let (tx, rx) = std::sync::mpsc::channel::<Option<sys_control::MediaInfo>>();
-            std::thread::spawn(move || {
-                let _ = tx.send(sys_control::fetch_mpris_info());
-            });
-            glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
-                Ok(Some(media)) => {
-                    if let Some(slot) = slot_w.upgrade() {
-                        if p_m.wants(QuickTab::Notifications) {
-                            let mcard = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                            mcard.add_css_class("qp-card");
-                            mcard.add_css_class("qp-card-active");
-
-                            let mic = gtk4::Image::from_icon_name("audio-x-generic-symbolic");
-                            mic.set_pixel_size(22);
-                            mcard.append(&mic);
-
-                            let mcol = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-                            mcol.set_hexpand(true);
-                            let t = gtk4::Label::new(Some(if media.title.is_empty() {
-                                &media.player_name
-                            } else {
-                                &media.title
-                            }));
-                            t.add_css_class("qp-item-title");
-                            t.set_halign(gtk4::Align::Start);
-                            t.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                            mcol.append(&t);
-
-                            let sub_s = if media.artist.is_empty() {
-                                media.player_name.clone()
-                            } else {
-                                format!("{} · {}", media.artist, media.player_name)
-                            };
-                            let s = gtk4::Label::new(Some(&sub_s));
-                            s.add_css_class("qp-muted-sm");
-                            s.set_halign(gtk4::Align::Start);
-                            s.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                            mcol.append(&s);
-                            mcard.append(&mcol);
-
-                            let prev = gtk4::Button::new();
-                            prev.add_css_class("qp-icon-btn");
-                            prev.set_icon_name("media-skip-backward-symbolic");
-                            {
-                                let b = media.bus_name.clone();
-                                prev.connect_clicked(move |_| sys_control::mpris_action(&b, "Previous"));
-                            }
-                            let play = gtk4::Button::new();
-                            play.add_css_class("qp-icon-btn");
-                            play.set_icon_name(if media.status == "Playing" {
-                                "media-playback-pause-symbolic"
-                            } else {
-                                "media-playback-start-symbolic"
-                            });
-                            {
-                                let b = media.bus_name.clone();
-                                let p = p_m.clone();
-                                play.connect_clicked(move |_| {
-                                    sys_control::mpris_action(&b, "PlayPause");
-                                    let p2 = p.clone();
-                                    glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                                        if p2.is_visible() && p2.active_tab.get() == QuickTab::Notifications {
-                                            p2.load_notifications_tab();
-                                        }
-                                    });
-                                });
-                            }
-                            let next = gtk4::Button::new();
-                            next.add_css_class("qp-icon-btn");
-                            next.set_icon_name("media-skip-forward-symbolic");
-                            {
-                                let b = media.bus_name.clone();
-                                next.connect_clicked(move |_| sys_control::mpris_action(&b, "Next"));
-                            }
-                            mcard.append(&prev);
-                            mcard.append(&play);
-                            mcard.append(&next);
-                            slot.append(&mcard);
-                            p_m.popup.refit();
-                        }
-                    }
-                    glib::ControlFlow::Break
-                }
-                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            });
-        }
-
-        // 2. DND switch + Clear All header
-        let ctl = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        ctl.add_css_class("qp-card");
-        let dnd_lbl = gtk4::Label::new(Some("No molestar"));
-        dnd_lbl.add_css_class("qp-item-title");
-        dnd_lbl.set_halign(gtk4::Align::Start);
-        dnd_lbl.set_hexpand(true);
-        ctl.append(&dnd_lbl);
-
-        let dnd_sw = gtk4::Switch::new();
-        dnd_sw.set_active(self.notifs.is_dnd());
-        dnd_sw.set_valign(gtk4::Align::Center);
-        {
-            let nc = self.notifs.clone();
-            dnd_sw.connect_state_set(move |_, active| {
-                nc.set_dnd(active);
-                glib::Propagation::Proceed
-            });
-        }
-        ctl.append(&dnd_sw);
-
-        let clear_btn = gtk4::Button::with_label("Limpiar todo");
-        clear_btn.add_css_class("qp-pill-btn");
-        {
-            let nc = self.notifs.clone();
-            clear_btn.connect_clicked(move |_| nc.clear_all());
-        }
-        ctl.append(&clear_btn);
-        self.body_box.append(&ctl);
-
-        // 3. Notifications history list
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(240)
-            .max_content_height(290)
-            .build();
-        scroll.add_css_class("qp-scroll");
-
-        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    fn build_notifications(&self, media: Option<MediaInfo>) {
         let items = self.notifs.items();
-        if items.is_empty() {
-            let empty = gtk4::Label::new(Some("No tienes notificaciones pendientes."));
-            empty.add_css_class("qp-muted");
-            empty.set_margin_top(26);
-            list.append(&empty);
-        } else {
-            for item in items {
-                let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                card.add_css_class("qp-card");
-
-                let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                let icon_name = if item.app_icon.is_empty() {
-                    "preferences-desktop-notification"
-                } else {
-                    &item.app_icon
-                };
-                top.append(&make_themed_icon(icon_name, 18));
-
-                let app_l = gtk4::Label::new(Some(&item.app_name));
-                app_l.add_css_class("qp-muted-sm");
-                app_l.set_halign(gtk4::Align::Start);
-                app_l.set_hexpand(true);
-                top.append(&app_l);
-
-                let tm = gtk4::Label::new(Some(&item.time_str));
-                tm.add_css_class("qp-muted-sm");
-                top.append(&tm);
-
-                let rm = gtk4::Button::with_label("✕");
-                rm.add_css_class("qp-icon-btn");
-                {
-                    let nc = self.notifs.clone();
-                    let id = item.id;
-                    rm.connect_clicked(move |_| nc.remove(id));
-                }
-                top.append(&rm);
-                card.append(&top);
-
-                let sum = gtk4::Label::new(Some(&item.summary));
-                sum.add_css_class("qp-item-title");
-                sum.set_halign(gtk4::Align::Start);
-                sum.set_wrap(true);
-                sum.set_max_width_chars(44);
-                card.append(&sum);
-
-                if !item.body.is_empty() {
-                    let bd = gtk4::Label::new(Some(&item.body));
-                    bd.add_css_class("qp-body");
-                    bd.set_halign(gtk4::Align::Start);
-                    bd.set_wrap(true);
-                    bd.set_max_width_chars(44);
-                    card.append(&bd);
-                }
-                list.append(&card);
-            }
+        let detail = match (self.notifs.is_dnd(), items.len()) {
+            (true, _) => "No molestar activado".to_string(),
+            (_, 0) => "Todo al día".into(),
+            (_, 1) => "1 aviso".into(),
+            (_, n) => format!("{n} avisos"),
+        };
+        let (head, status) = ui::header("Avisos", &detail);
+        if !items.is_empty() {
+            let clear = ui::icon_button("edit-clear-all-symbolic", "Quitar todos");
+            let n = self.notifs.clone();
+            clear.connect_clicked(move |_| n.clear_all());
+            head.append(&clear);
         }
-        scroll.set_child(Some(&list));
-        self.body_box.append(&scroll);
-        self.content_ready();
+        let dnd = gtk4::ToggleButton::new();
+        dnd.set_icon_name("notifications-disabled-symbolic");
+        dnd.add_css_class("p-icon-btn");
+        dnd.set_valign(gtk4::Align::Center);
+        dnd.set_active(self.notifs.is_dnd());
+        dnd.set_tooltip_text(Some("No molestar"));
+        {
+            let n = self.notifs.clone();
+            dnd.connect_toggled(move |b| {
+                n.set_dnd(b.is_active());
+                status.set_text(if b.is_active() { "No molestar activado" } else { "No molestar desactivado" });
+            });
+        }
+        head.append(&dnd);
+        self.body.append(&head);
+
+        if let Some(m) = media {
+            self.body.append(&self.media_card(&m));
+        }
+        let list = ui::vbox(0);
+        if items.is_empty() {
+            list.append(&ui::empty("No tienes avisos."));
+        }
+        for item in items {
+            let block = ui::vbox(3);
+            block.add_css_class("p-block");
+            let top = ui::hbox(8);
+            let icon = if item.app_icon.is_empty() { "preferences-desktop-notification" } else { &item.app_icon };
+            top.append(&make_themed_icon(icon, 16));
+            let app = ui::label(&item.app_name, "p-detail");
+            app.set_hexpand(true);
+            top.append(&app);
+            top.append(&ui::label(&item.time_str, "p-detail"));
+            let close = ui::icon_button("window-close-symbolic", "Quitar");
+            let (n, id) = (self.notifs.clone(), item.id);
+            close.connect_clicked(move |_| n.remove(id));
+            top.append(&close);
+            block.append(&top);
+            block.append(&ui::paragraph(&item.summary, "p-name"));
+            if !item.body.is_empty() {
+                block.append(&ui::paragraph(&item.body, "p-text"));
+            }
+            list.append(&block);
+        }
+        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+    }
+
+    fn media_card(&self, m: &MediaInfo) -> gtk4::Box {
+        let title = if m.title.is_empty() { &m.player_name } else { &m.title };
+        let detail = if m.artist.is_empty() {
+            m.player_name.clone()
+        } else {
+            format!("{} · {}", m.artist, m.player_name)
+        };
+        let row = ui::row(Some(&ui::icon("emblem-music-symbolic", 20)), title, &detail);
+        row.add_css_class("p-card");
+        let controls = ui::hbox(2);
+        let playing = m.status == "Playing";
+        for (icon, tip, action) in [
+            ("media-skip-backward-symbolic", "Anterior", "Previous"),
+            (
+                if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" },
+                "Reproducir o pausar",
+                "PlayPause",
+            ),
+            ("media-skip-forward-symbolic", "Siguiente", "Next"),
+        ] {
+            let b = ui::icon_button(icon, tip);
+            let (me, bus) = (self.clone(), m.bus_name.clone());
+            b.connect_clicked(move |_| {
+                sys_control::mpris_action(&bus, action);
+                me.reload_in(QuickTab::Notifications, 220);
+            });
+            controls.append(&b);
+        }
+        row.append(&controls);
+        row
     }
 }
 
-fn build_volume_slider_row<FV, FM>(
-    initial_pct: u32,
-    initial_muted: bool,
-    is_mic: bool,
-    on_volume: FV,
-    on_mute: FM,
-) -> gtk4::Box
-where
-    FV: Fn(u32) + 'static,
-    FM: Fn() + 'static,
-{
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let muted_cell = Rc::new(Cell::new(initial_muted));
+fn sink_volume(s: &AudioDevice) -> gtk4::Box {
+    let (a, b) = (s.name.clone(), s.name.clone());
+    ui::volume(
+        s.volume_pct,
+        s.muted,
+        false,
+        move |v| sys_control::set_sink_volume(&a, v),
+        move || sys_control::toggle_sink_mute(&b),
+    )
+}
 
-    let mute_btn = gtk4::Button::new();
-    mute_btn.add_css_class("qp-icon-btn");
-    let icon_for = |pct: u32, muted: bool, mic: bool| -> &'static str {
-        if mic {
-            if muted || pct == 0 {
-                "microphone-sensitivity-muted-symbolic"
-            } else {
-                "audio-input-microphone-symbolic"
-            }
-        } else {
-            sys_control::volume_icon_name(pct, muted)
-        }
-    };
-    mute_btn.set_icon_name(icon_for(initial_pct, initial_muted, is_mic));
-    mute_btn.set_tooltip_text(Some("Silenciar / activar"));
+fn source_volume(s: &AudioDevice) -> gtk4::Box {
+    let (a, b) = (s.name.clone(), s.name.clone());
+    ui::volume(
+        s.volume_pct,
+        s.muted,
+        true,
+        move |v| sys_control::set_source_volume(&a, v),
+        move || sys_control::toggle_source_mute(&b),
+    )
+}
 
-    let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 150.0, 1.0);
-    scale.add_css_class("qp-slider");
-    scale.set_hexpand(true);
-    scale.set_draw_value(false);
-    scale.add_mark(100.0, gtk4::PositionType::Bottom, None);
-    scale.set_value(initial_pct as f64);
+fn signal_icon(signal: u8) -> &'static str {
+    match signal {
+        75.. => "network-wireless-signal-excellent-symbolic",
+        50.. => "network-wireless-signal-good-symbolic",
+        25.. => "network-wireless-signal-ok-symbolic",
+        _ => "network-wireless-signal-weak-symbolic",
+    }
+}
 
-    let pct_lbl = gtk4::Label::new(Some(&format!("{initial_pct}%")));
-    pct_lbl.add_css_class("qp-pct");
-    pct_lbl.set_width_chars(4);
-    pct_lbl.set_xalign(1.0);
+/// The password field, which appears under the network that needs it.
+#[derive(Clone)]
+struct Password {
+    row: gtk4::Box,
+    entry: gtk4::PasswordEntry,
+    ssid: Rc<RefCell<String>>,
+}
 
-    {
-        let pl = pct_lbl.downgrade();
-        let mb = mute_btn.downgrade();
-        let mc = muted_cell.clone();
-        let on_vol = Rc::new(on_volume);
-        let pending_v = Rc::new(Cell::new(initial_pct));
-        let vol_gen = Rc::new(Cell::new(0u64));
-        scale.connect_value_changed(move |s| {
-            let v = s.value().round() as u32;
-            if let Some(lbl) = pl.upgrade() {
-                lbl.set_text(&format!("{v}%"));
-            }
-            if let Some(btn) = mb.upgrade() {
-                btn.set_icon_name(icon_for(v, mc.get(), is_mic));
-            }
-            // Coalesce rapid slider drag events (35ms trailing) -> zero pactl process storm!
-            pending_v.set(v);
-            let g = vol_gen.get().wrapping_add(1);
-            vol_gen.set(g);
-            let pv = pending_v.clone();
-            let vg = vol_gen.clone();
-            let cb = on_vol.clone();
-            glib::timeout_add_local_once(Duration::from_millis(35), move || {
-                if vg.get() == g {
-                    cb(pv.get());
+impl Password {
+    fn new(panel: &QuickPanel, status: &gtk4::Label) -> Self {
+        let row = ui::hbox(8);
+        row.add_css_class("p-block");
+        let entry = gtk4::PasswordEntry::new();
+        entry.add_css_class("p-entry");
+        entry.set_hexpand(true);
+        entry.set_show_peek_icon(true);
+        let go = ui::text_button("Conectar");
+        go.add_css_class("p-btn-main");
+        row.append(&entry);
+        row.append(&go);
+        let me = Self {
+            row,
+            entry: entry.clone(),
+            ssid: Rc::new(RefCell::new(String::new())),
+        };
+        let send = {
+            // Weak: the field holds this closure
+            let (entry, ssid) = (entry.downgrade(), me.ssid.clone());
+            let (panel, status) = (panel.clone(), status.clone());
+            Rc::new(move || {
+                let text = entry.upgrade().map(|e| e.text().to_string()).unwrap_or_default();
+                let ssid = ssid.borrow().clone();
+                if !text.is_empty() {
+                    panel.connect_wifi(&ssid, Some(text), &status, Some);
                 }
-            });
-        });
+            })
+        };
+        let s = send.clone();
+        entry.connect_activate(move |_| s());
+        go.connect_clicked(move |_| send());
+        me
     }
 
-    {
-        let mc = muted_cell.clone();
-        let sc = scale.downgrade();
-        mute_btn.connect_clicked(move |b| {
-            let next = !mc.get();
-            mc.set(next);
-            let v = sc
-                .upgrade()
-                .map(|s| s.value().round() as u32)
-                .unwrap_or(initial_pct);
-            b.set_icon_name(icon_for(v, next, is_mic));
-            on_mute();
-        });
+    fn ask_below(&self, network: &gtk4::Button, ssid: &str) {
+        let Some(list) = network.parent().and_downcast::<gtk4::Box>() else {
+            return;
+        };
+        if self.row.parent().is_some() {
+            list.remove(&self.row);
+        }
+        list.insert_child_after(&self.row, Some(network));
+        *self.ssid.borrow_mut() = ssid.to_string();
+        self.entry.set_text("");
+        self.entry.set_placeholder_text(Some(&format!("Contraseña de {ssid}")));
+        self.entry.grab_focus();
     }
-
-    row.append(&mute_btn);
-    row.append(&scale);
-    row.append(&pct_lbl);
-    row
 }

@@ -27,11 +27,11 @@ impl OverflowDrawer {
         monitor: Option<&gdk::Monitor>,
     ) -> Self {
         let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        wrapper.add_css_class("qp-shell");
+        wrapper.add_css_class("p-panel");
         wrapper.set_size_request(280, -1);
 
         let drag_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        drag_pill.add_css_class("qp-drag-pill");
+        drag_pill.add_css_class("p-grip");
         drag_pill.set_halign(gtk4::Align::Center);
         drag_pill.set_tooltip_text(Some("Arrastra para mover este cajón"));
         wrapper.append(&drag_pill);
@@ -51,6 +51,7 @@ impl OverflowDrawer {
                 glass: GlassPanelOptions::popup(20.0),
                 drag_zone: |_, y, _, _| y <= 56.0,
                 strict_focus: false,
+                grab_keyboard: false,
             },
             &wrapper,
         );
@@ -103,18 +104,18 @@ impl OverflowDrawer {
 
         // 1. Collapsed background apps tray (MiauMouse, GPU Screen Recorder, Discord, etc.)
         if !overflow_tray_items.is_empty() {
-            let hdr = gtk4::Label::new(Some("SEGUNDO PLANO (BANDEJA)"));
-            hdr.add_css_class("qp-section");
+            let hdr = gtk4::Label::new(Some("En segundo plano"));
+            hdr.add_css_class("p-section");
             hdr.set_halign(gtk4::Align::Start);
             self.content_box.append(&hdr);
 
             let tray_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            tray_card.add_css_class("qp-card");
+            tray_card.add_css_class("p-card");
 
             for item in overflow_tray_items {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 let btn = gtk4::Button::new();
-                btn.add_css_class("overflow-item-btn");
+                btn.add_css_class("p-row");
                 btn.set_hexpand(true);
                 btn.set_tooltip_text(Some(&format!(
                     "{}\nClic izquierdo: abrir · Clic derecho: menú",
@@ -124,7 +125,7 @@ impl OverflowDrawer {
                 let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 inner.append(&make_tray_icon_widget(&item, 20));
                 let lbl = gtk4::Label::new(Some(&item.title));
-                lbl.add_css_class("qp-item-title");
+                lbl.add_css_class("p-name");
                 lbl.set_halign(gtk4::Align::Start);
                 lbl.set_hexpand(true);
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -160,8 +161,8 @@ impl OverflowDrawer {
                 }
 
                 // Dedicated quick menu button `⋮` for easy access to DBusMenu even with left-click!
-                let menu_btn = gtk4::Button::with_label("⋮");
-                menu_btn.add_css_class("qp-icon-btn");
+                let menu_btn = gtk4::Button::from_icon_name("open-menu-symbolic");
+                menu_btn.add_css_class("p-icon-btn");
                 menu_btn.set_tooltip_text(Some("Abrir menú de esta app"));
                 {
                     let tm_m = tray_mgr.clone();
@@ -183,32 +184,32 @@ impl OverflowDrawer {
 
         // 2. Collapsed System Indicators (Network, Audio, BT, Power, Notifications)
         if sec.sys_mode == SectionMode::Collapsed {
-            let hdr = gtk4::Label::new(Some("SISTEMA"));
-            hdr.add_css_class("qp-section");
+            let hdr = gtk4::Label::new(Some("Sistema"));
+            hdr.add_css_class("p-section");
             hdr.set_halign(gtk4::Align::Start);
             self.content_box.append(&hdr);
 
             let sys_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            sys_row.add_css_class("qp-card");
+            sys_row.add_css_class("p-card");
             sys_row.set_homogeneous(true);
 
             let tabs = [
                 (QuickTab::Network, "network-wireless-signal-excellent-symbolic", "Red"),
                 (QuickTab::Audio, "audio-volume-high-symbolic", "Audio"),
-                (QuickTab::Bluetooth, "bluetooth-active-symbolic", "BT"),
+                (QuickTab::Bluetooth, "network-bluetooth-activated-symbolic", "BT"),
                 (QuickTab::Power, "battery-good-symbolic", "Energía"),
                 (QuickTab::Notifications, "preferences-desktop-notification-symbolic", "Avisos"),
             ];
             for (tab, icon, label) in tabs {
                 let b = gtk4::Button::new();
-                b.add_css_class("qp-pill-btn");
+                b.add_css_class("p-choice");
                 b.set_tooltip_text(Some(label));
                 let vb = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                 vb.set_halign(gtk4::Align::Center);
                 let ic = gtk4::Image::from_icon_name(icon);
                 ic.set_pixel_size(17);
                 let lb = gtk4::Label::new(Some(label));
-                lb.add_css_class("qp-muted-sm");
+                lb.add_css_class("p-detail");
                 vb.append(&ic);
                 vb.append(&lb);
                 b.set_child(Some(&vb));
@@ -227,11 +228,11 @@ impl OverflowDrawer {
         if sec.clock_mode == SectionMode::Collapsed {
             let now = Local::now();
             let c_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            c_card.add_css_class("qp-card");
+            c_card.add_css_class("p-card");
             let t_lbl = gtk4::Label::new(Some(&now.format("%H:%M").to_string()));
-            t_lbl.add_css_class("qp-title-sm");
+            t_lbl.add_css_class("p-name");
             let d_lbl = gtk4::Label::new(Some(&now.format("%A %d/%m/%Y").to_string()));
-            d_lbl.add_css_class("qp-muted");
+            d_lbl.add_css_class("p-detail");
             d_lbl.set_hexpand(true);
             d_lbl.set_halign(gtk4::Align::End);
             c_card.append(&t_lbl);
@@ -245,18 +246,18 @@ impl OverflowDrawer {
             || sec.widgets_mode == SectionMode::Collapsed
             || sec.settings_mode == SectionMode::Collapsed;
         if any_quick {
-            let hdr = gtk4::Label::new(Some("ACCESOS DEL SHELL"));
-            hdr.add_css_class("qp-section");
+            let hdr = gtk4::Label::new(Some("Accesos"));
+            hdr.add_css_class("p-section");
             hdr.set_halign(gtk4::Align::Start);
             self.content_box.append(&hdr);
 
             let q_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            q_row.add_css_class("qp-card");
+            q_row.add_css_class("p-card");
             q_row.set_homogeneous(true);
 
             if sec.launcher_mode == SectionMode::Collapsed {
                 let b = gtk4::Button::with_label("Apps");
-                b.add_css_class("qp-pill-btn");
+                b.add_css_class("p-choice");
                 let cb = on_toggle_launcher.clone();
                 let popup = self.popup.clone();
                 b.connect_clicked(move |_| {
@@ -267,7 +268,7 @@ impl OverflowDrawer {
             }
             if sec.clipboard_mode == SectionMode::Collapsed {
                 let b = gtk4::Button::with_label("Copiar");
-                b.add_css_class("qp-pill-btn");
+                b.add_css_class("p-choice");
                 let cb = on_open_clipboard.clone();
                 let popup = self.popup.clone();
                 b.connect_clicked(move |_| {
@@ -278,7 +279,7 @@ impl OverflowDrawer {
             }
             if sec.widgets_mode == SectionMode::Collapsed {
                 let b = gtk4::Button::with_label("Widgets");
-                b.add_css_class("qp-pill-btn");
+                b.add_css_class("p-choice");
                 let cb = on_open_widgets.clone();
                 let popup = self.popup.clone();
                 b.connect_clicked(move |_| {
@@ -289,7 +290,7 @@ impl OverflowDrawer {
             }
             if sec.settings_mode == SectionMode::Collapsed {
                 let b = gtk4::Button::with_label("Ajustes");
-                b.add_css_class("qp-pill-btn");
+                b.add_css_class("p-choice");
                 let cb = on_open_settings.clone();
                 let popup = self.popup.clone();
                 b.connect_clicked(move |_| {

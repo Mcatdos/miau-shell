@@ -2,6 +2,7 @@ use crate::glass_panel::GlassPanelOptions;
 use crate::kwin_glass_bridge as kwin;
 use crate::popup::{Popup, PopupSpec};
 use crate::state::{sync_dock_overlay, SharedState};
+use crate::ui;
 use chrono::Local;
 use gtk4::gdk;
 use gtk4::glib;
@@ -26,7 +27,7 @@ const MAX_IMAGE_ENTRIES: usize = 15;
 const MAX_SINGLE_TEXT_BYTES: usize = 64 * 1024;
 const MAX_SINGLE_IMAGE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const PANEL_W: i32 = 384;
+const PANEL_W: i32 = 344;
 
 const PR_SET_PDEATHSIG: i32 = 1;
 const SIGTERM: usize = 15;
@@ -583,7 +584,6 @@ pub struct ClipboardPopup {
     list_box: gtk4::Box,
     count_lbl: gtk4::Label,
     search_entry: gtk4::SearchEntry,
-    filter_btns: Rc<RefCell<Vec<(ClipFilter, gtk4::Button)>>>,
     active_filter: Rc<Cell<ClipFilter>>,
     query: Rc<RefCell<String>>,
     manager: ClipboardManager,
@@ -602,65 +602,22 @@ impl ClipboardPopup {
         let query = Rc::new(RefCell::new(String::new()));
         let last_rendered_ver = Rc::new(Cell::new(0u64));
 
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        root.add_css_class("qp-shell");
+        let root = ui::vbox(0);
+        root.add_css_class("p-panel");
         root.set_size_request(PANEL_W, -1);
+        root.append(&ui::grip());
 
-        // Subtle drag pill indicator
-        let drag_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        drag_pill.add_css_class("qp-drag-pill");
-        drag_pill.set_halign(gtk4::Align::Center);
-        drag_pill.set_tooltip_text(Some("Arrastra desde la cabecera para mover"));
-        root.append(&drag_pill);
+        let (head, count_lbl) = ui::header("Portapapeles", " ");
+        let clear_btn = ui::icon_button("edit-clear-all-symbolic", "Vaciar (conserva los fijados)");
+        head.append(&clear_btn);
+        root.append(&head);
 
-        // Header row
-        let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let ic = gtk4::Image::from_icon_name("edit-paste-symbolic");
-        ic.set_pixel_size(18);
-        hdr.append(&ic);
-
-        let title = gtk4::Label::new(Some("Portapapeles"));
-        title.add_css_class("qp-title-sm");
-        title.set_halign(gtk4::Align::Start);
-        hdr.append(&title);
-
-        let count_lbl = gtk4::Label::new(Some("0"));
-        count_lbl.add_css_class("wprev-count-badge");
-        count_lbl.set_halign(gtk4::Align::Start);
-        count_lbl.set_hexpand(true);
-        hdr.append(&count_lbl);
-
-        let clear_btn = gtk4::Button::with_label("Limpiar");
-        clear_btn.add_css_class("qp-pill-btn");
-        clear_btn.set_tooltip_text(Some("Borrar historial (mantiene elementos fijados)"));
-        hdr.append(&clear_btn);
-        root.append(&hdr);
-
-        // Search input
         let search_entry = gtk4::SearchEntry::new();
-        search_entry.add_css_class("launcher-search");
-        search_entry.set_placeholder_text(Some("Buscar textos copiados..."));
+        search_entry.add_css_class("p-search");
+        search_entry.set_placeholder_text(Some("Buscar en lo copiado"));
         root.append(&search_entry);
 
-        // Filter chips (Todo | Texto | Imágenes | Fijados)
-        let filter_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        filter_row.add_css_class("qp-seg-bar");
-        filter_row.set_homogeneous(true);
-        let filter_btns: Rc<RefCell<Vec<(ClipFilter, gtk4::Button)>>> =
-            Rc::new(RefCell::new(Vec::new()));
-        root.append(&filter_row);
-
-        // Scrollable entries list
-        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .max_content_height(350)
-            .propagate_natural_height(true)
-            .child(&list_box)
-            .build();
-        scroll.add_css_class("qp-scroll");
-        root.append(&scroll);
+        let list_box = ui::vbox(0);
 
         let window = Popup::new(
             app,
@@ -672,9 +629,10 @@ impl ClipboardPopup {
                 slot: kwin::SLOT_CLIPBOARD,
                 win_id: kwin::WIN_CLIPBOARD,
                 glass: GlassPanelOptions::popup(20.0),
-                // The header, leaving its "Limpiar" button free
-                drag_zone: |x, y, w, _| y <= 56.0 && x <= w - 86.0,
+                // The title, leaving its button free
+                drag_zone: |x, y, w, _| y <= 22.0 || (y <= 66.0 && x <= w - 70.0),
                 strict_focus: false,
+                grab_keyboard: false,
             },
             &root,
         );
@@ -684,7 +642,6 @@ impl ClipboardPopup {
             list_box: list_box.clone(),
             count_lbl,
             search_entry: search_entry.clone(),
-            filter_btns: filter_btns.clone(),
             active_filter,
             query,
             manager,
@@ -692,17 +649,16 @@ impl ClipboardPopup {
             last_rendered_ver,
         };
 
-        // Wire filter buttons
-        for f in ClipFilter::ALL {
-            let b = gtk4::Button::with_label(f.label());
-            b.add_css_class("qp-seg-btn");
-            let p_c = popup.clone();
-            b.connect_clicked(move |_| {
-                p_c.active_filter.set(f);
-                p_c.rebuild_list();
+        {
+            let p = popup.clone();
+            let names = ClipFilter::ALL.map(|f| ("", f.label()));
+            let filters = ui::choices(&names, 0, move |i| {
+                p.active_filter.set(ClipFilter::ALL[i]);
+                p.rebuild_list();
             });
-            filter_row.append(&b);
-            filter_btns.borrow_mut().push((f, b));
+            filters.add_css_class("p-filters");
+            root.append(&filters);
+            root.append(&ui::scroll(&popup.list_box, 380));
         }
 
         // Wire Clear button
@@ -828,17 +784,13 @@ impl ClipboardPopup {
         }
 
         let cur_filter = self.active_filter.get();
-        for (f, btn) in self.filter_btns.borrow().iter() {
-            if *f == cur_filter {
-                btn.add_css_class("qp-seg-active");
-            } else {
-                btn.remove_css_class("qp-seg-active");
-            }
-        }
-
         self.last_rendered_ver.set(self.manager.version());
         let all = self.manager.entries();
-        self.count_lbl.set_text(&format!("{}", all.len()));
+        self.count_lbl.set_text(&match all.len() {
+            0 => "Vacío".to_string(),
+            1 => "1 elemento".to_string(),
+            n => format!("{n} elementos"),
+        });
 
         let q = self.query.borrow().trim().to_lowercase();
 
@@ -870,142 +822,86 @@ impl ClipboardPopup {
         filtered.sort_by_key(|e| !e.pinned);
 
         if filtered.is_empty() {
-            let empty = gtk4::Label::new(Some(if q.is_empty() {
-                "Copia texto o imágenes con Ctrl+C y aparecerán aquí."
+            self.list_box.append(&ui::empty(if q.is_empty() {
+                "Lo que copies con Ctrl+C aparecerá aquí."
             } else {
-                "Sin coincidencias en el historial."
+                "No hay nada que coincida."
             }));
-            empty.add_css_class("qp-muted");
-            empty.set_margin_top(26);
-            empty.set_margin_bottom(26);
-            empty.set_wrap(true);
-            self.list_box.append(&empty);
             return;
         }
 
         for entry in filtered {
-            let card = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-            card.add_css_class("qp-card");
-            if entry.pinned {
-                card.add_css_class("qp-card-active");
-            }
-
-            // Main clickable body -> copies straight to clipboard and closes popup!
-            let copy_btn = gtk4::Button::new();
-            copy_btn.add_css_class("clip-copy-btn");
-            copy_btn.set_tooltip_text(Some("Clic para copiar al portapapeles (listo para Ctrl+V)"));
-
-            let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            match &entry.kind {
-                ClipboardKind::Text(txt) => {
-                    let preview = compact_preview(txt, 220);
-                    let lbl = gtk4::Label::new(Some(&preview));
-                    lbl.add_css_class("clip-text-preview");
-                    lbl.set_halign(gtk4::Align::Start);
-                    lbl.set_xalign(0.0);
-                    lbl.set_wrap(true);
-                    lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-                    lbl.set_lines(3);
-                    lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                    lbl.set_max_width_chars(44);
-                    inner.append(&lbl);
+            let content = ui::hbox(10);
+            let main = ui::vbox(3);
+            main.set_hexpand(true);
+            let detail = match &entry.kind {
+                ClipboardKind::Text(text) => {
+                    let l = ui::paragraph(&compact_preview(text, 220), "p-text");
+                    l.set_lines(3);
+                    l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    main.append(&l);
+                    entry.timestamp.clone()
                 }
                 ClipboardKind::Image {
                     png_bytes,
                     width,
                     height,
                 } => {
-                    let bytes = glib::Bytes::from(png_bytes.as_slice());
-                    if let Ok(tex) = gdk::Texture::from_bytes(&bytes) {
+                    if let Ok(tex) = gdk::Texture::from_bytes(&glib::Bytes::from(png_bytes.as_slice())) {
                         let pic = gtk4::Picture::for_paintable(&tex);
                         pic.set_content_fit(gtk4::ContentFit::Contain);
                         pic.set_can_shrink(true);
-                        pic.set_size_request(320, 118);
-                        pic.add_css_class("clip-img-preview");
-                        inner.append(&pic);
-                    } else {
-                        let fallback = gtk4::Label::new(Some(&format!("🖼 Imagen {width}×{height}")));
-                        fallback.add_css_class("qp-item-title");
-                        inner.append(&fallback);
+                        pic.set_size_request(-1, 110);
+                        pic.set_halign(gtk4::Align::Start);
+                        pic.add_css_class("p-picture");
+                        main.append(&pic);
                     }
-                }
-            }
-            copy_btn.set_child(Some(&inner));
-            {
-                let mgr_c = self.manager.clone();
-                let id_c = entry.id;
-                let popup_c = self.popup.clone();
-                copy_btn.connect_clicked(move |_| {
-                    mgr_c.copy_entry(id_c);
-                    popup_c.hide();
-                });
-            }
-            card.append(&copy_btn);
-
-            // Footer metadata + Pin + Delete buttons
-            let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            foot.set_valign(gtk4::Align::Center);
-            let meta_str = match &entry.kind {
-                ClipboardKind::Text(t) => {
-                    let chars = t.chars().count();
-                    format!("Texto · {chars} car. · {}", entry.timestamp)
-                }
-                ClipboardKind::Image { width, height, .. } => {
-                    format!("Imagen · {width}×{height} · {}", entry.timestamp)
+                    format!("Imagen {width}×{height} · {}", entry.timestamp)
                 }
             };
-            let meta = gtk4::Label::new(Some(&meta_str));
-            meta.add_css_class("qp-muted-sm");
-            meta.set_halign(gtk4::Align::Start);
-            meta.set_hexpand(true);
-            foot.append(&meta);
+            main.append(&ui::label(&detail, "p-detail"));
+            content.append(&main);
 
-            // Explicit Copy button on every text & image card (in addition to clicking the card body!)
-            let copy_pill = gtk4::Button::with_label("Copiar");
-            copy_pill.add_css_class("clip-action-btn");
-            copy_pill.add_css_class("clip-copy-pill");
-            copy_pill.set_tooltip_text(Some("Copiar al portapapeles (listo para Ctrl+V)"));
+            // Click anywhere copies it and closes
+            let copy = ui::row_button(&content);
+            copy.set_hexpand(true);
+            copy.set_tooltip_text(Some("Clic para copiar"));
             {
-                let mgr_cp = self.manager.clone();
-                let id_cp = entry.id;
-                let popup_cp = self.popup.clone();
-                copy_pill.connect_clicked(move |_| {
-                    mgr_cp.copy_entry(id_cp);
-                    popup_cp.hide();
+                let (manager, popup, id) = (self.manager.clone(), self.popup.clone(), entry.id);
+                copy.connect_clicked(move |_| {
+                    manager.copy_entry(id);
+                    popup.hide();
                 });
             }
-            foot.append(&copy_pill);
+            let line = ui::hbox(0);
+            line.add_css_class("p-line");
+            line.append(&copy);
 
-            let pin_btn = gtk4::Button::with_label(if entry.pinned { "★ Fijado" } else { "☆ Fijar" });
-            pin_btn.add_css_class("clip-action-btn");
+            let pin = ui::icon_button(
+                "window-pin-symbolic",
+                if entry.pinned { "Dejar de fijar" } else { "Fijar: no se borra al vaciar" },
+            );
             if entry.pinned {
-                pin_btn.add_css_class("clip-pin-active");
+                pin.add_css_class("p-icon-btn-on");
+            } else {
+                pin.add_css_class("p-on-hover");
             }
-            {
-                let p_c = self.clone();
-                let id_p = entry.id;
-                pin_btn.connect_clicked(move |_| {
-                    p_c.manager.toggle_pin(id_p);
-                    p_c.rebuild_list();
-                });
-            }
-            foot.append(&pin_btn);
+            let (me, id) = (self.clone(), entry.id);
+            pin.connect_clicked(move |_| {
+                me.manager.toggle_pin(id);
+                me.rebuild_list();
+            });
+            line.append(&pin);
 
-            let del_btn = gtk4::Button::with_label("✕");
-            del_btn.add_css_class("clip-action-btn");
-            del_btn.set_tooltip_text(Some("Eliminar del historial"));
-            {
-                let p_c = self.clone();
-                let id_d = entry.id;
-                del_btn.connect_clicked(move |_| {
-                    p_c.manager.delete_entry(id_d);
-                    p_c.rebuild_list();
-                });
-            }
-            foot.append(&del_btn);
-
-            card.append(&foot);
-            self.list_box.append(&card);
+            let delete = ui::icon_button("window-close-symbolic", "Quitar");
+            delete.add_css_class("p-on-hover");
+            let me = self.clone();
+            delete.connect_clicked(move |_| {
+                me.manager.delete_entry(id);
+                me.rebuild_list();
+            });
+            line.append(&delete);
+            self.list_box.append(&line);
         }
     }
 }

@@ -334,15 +334,6 @@ impl LauncherSort {
         LauncherSort::Recent,
         LauncherSort::Category,
     ];
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            LauncherSort::NameAsc => "A–Z",
-            LauncherSort::NameDesc => "Z–A",
-            LauncherSort::Recent => "Recientes",
-            LauncherSort::Category => "Categorías",
-        }
-    }
 }
 
 fn default_live_passthrough() -> f32 {

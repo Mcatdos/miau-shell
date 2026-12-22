@@ -45,11 +45,7 @@ impl GlassContextMenu {
     ) -> Self {
         let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
         content_box.add_css_class("glass-ctx-box");
-        content_box.set_margin_top(10);
-        content_box.set_margin_bottom(10);
-        content_box.set_margin_start(10);
-        content_box.set_margin_end(10);
-        content_box.set_size_request(248, -1);
+        content_box.set_size_request(268, -1);
 
         let popup = Popup::new(
             app,
@@ -63,6 +59,7 @@ impl GlassContextMenu {
                 glass: GlassPanelOptions::context_menu(),
                 drag_zone: |_, _, _, _| true,
                 strict_focus: true,
+                grab_keyboard: false,
             },
             &content_box,
         );

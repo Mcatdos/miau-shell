@@ -30,6 +30,7 @@ MiauLiquidGlassEffect::MiauLiquidGlassEffect()
     ensureShmMapped();
     connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
         m_glassItems.erase(w);
+        markAllDirty();
     });
     // The shell animates its own panels. Glide, Scale or Fade would paint them into an empty offscreen
     // buffer while they open, and the glass, which samples what is behind, would come out black.
@@ -38,12 +39,24 @@ MiauLiquidGlassEffect::MiauLiquidGlassEffect()
         claimAnimations(w);
     }
     connect(effects, &EffectsHandler::viewRemoved, this, [this](RenderView *view) {
-        m_paintedGlass.erase(view);
+        effects->makeOpenGLContextCurrent(); // its textures go with it
+        m_view = nullptr;
+        m_views.erase(view);
     });
+    connect(effects, &EffectsHandler::windowAdded, this, &MiauLiquidGlassEffect::trackWindow);
+    for (EffectWindow *w : effects->stackingOrder()) {
+        trackWindow(w);
+    }
+    connect(effects, &EffectsHandler::windowClosed, this, &MiauLiquidGlassEffect::markAllDirty);
+    connect(effects, &EffectsHandler::stackingOrderChanged, this, &MiauLiquidGlassEffect::markAllDirty);
+    connect(effects, &EffectsHandler::desktopChanged, this, &MiauLiquidGlassEffect::markAllDirty);
 }
 
 MiauLiquidGlassEffect::~MiauLiquidGlassEffect()
 {
+    effects->makeOpenGLContextCurrent();
+    m_view = nullptr;
+    m_views.clear();
     if (m_shm && m_shm != MAP_FAILED) {
         munmap(const_cast<MiauGlassShm *>(m_shm), sizeof(MiauGlassShm));
         m_shm = nullptr;
@@ -106,6 +119,82 @@ bool MiauLiquidGlassEffect::readSnapshot(MiauGlassShm &out) const
     }
     return out.magic == MIAU_GLASS_MAGIC && out.version == MIAU_GLASS_VERSION
         && out.enabled != 0 && out.owner_pid > 0 && out.rect_count > 0;
+}
+
+void MiauLiquidGlassEffect::trackWindow(EffectWindow *w)
+{
+    markAllDirty();
+    connect(w, &EffectWindow::windowDamaged, this, [this](EffectWindow *w) {
+        markDirty(w, RectF(w->expandedGeometry()));
+        // The content of a live window has just been replaced by the one drawn at its new place
+        MiauGlassShm snap{};
+        if (m_shm && w->pid() == m_frameSnap.owner_pid && readSnapshot(snap)) {
+            const uint32_t wid = identifyWindow(w, snap);
+            for (const MiauLiveWindow &live : snap.live) {
+                if (live.win_id != MIAU_WIN_NONE && live.win_id == wid) {
+                    m_landed[wid] = live.gen;
+                }
+            }
+        }
+    });
+    connect(w, &EffectWindow::windowFrameGeometryChanged, this, [this](EffectWindow *w, const RectF &old) {
+        markDirty(w, old);
+        markDirty(w, RectF(w->expandedGeometry()));
+    });
+    connect(w, &EffectWindow::windowOpacityChanged, this, &MiauLiquidGlassEffect::markAllDirty);
+    connect(w, &EffectWindow::minimizedChanged, this, &MiauLiquidGlassEffect::markAllDirty);
+}
+
+void MiauLiquidGlassEffect::markDirty(const EffectWindow *w, const RectF &area)
+{
+    for (auto &[view, state] : m_views) {
+        if (state.allDirty) {
+            continue;
+        }
+        if (state.dirty.size() >= 64) {
+            state.allDirty = true;
+            state.dirty.clear();
+        } else {
+            state.dirty.emplace_back(w, area);
+        }
+    }
+}
+
+void MiauLiquidGlassEffect::markAllDirty()
+{
+    for (auto &[view, state] : m_views) {
+        state.allDirty = true;
+        state.dirty.clear();
+    }
+}
+
+// Rectangle of a window that is being moved by the effect, and where its content is drawn.
+const MiauGlassRect *MiauLiquidGlassEffect::liveRect(uint32_t winId, float &baseX, float &baseY) const
+{
+    if (!m_frameSnapValid || winId == MIAU_WIN_NONE) {
+        return nullptr;
+    }
+    for (const MiauLiveWindow &live : m_frameSnap.live) {
+        if (live.win_id != winId) {
+            continue;
+        }
+        const auto landed = m_landed.find(winId);
+        const bool atNext = landed != m_landed.end() && landed->second == live.gen;
+        baseX = atNext ? live.next_x : live.base_x;
+        baseY = atNext ? live.next_y : live.base_y;
+        const uint32_t count = std::min<uint32_t>(m_frameSnap.rect_count, MIAU_MAX_RECTS);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (m_frameSnap.rects[i].win_id == winId) {
+                return &m_frameSnap.rects[i];
+            }
+        }
+    }
+    return nullptr;
+}
+
+static uint64_t glassKey(const EffectWindow *w, uint32_t index)
+{
+    return (uint64_t(reinterpret_cast<uintptr_t>(w)) << 8) ^ index;
 }
 
 void MiauLiquidGlassEffect::claimAnimations(EffectWindow *w)
@@ -271,6 +360,7 @@ uint32_t MiauLiquidGlassEffect::identifyWindow(EffectWindow *w, const MiauGlassS
 QString MiauLiquidGlassEffect::debug(const QString &) const
 {
     QString out;
+    out += QStringLiteral("caps=live\n"); // read by the shell
     out += QStringLiteral("shm_mapped=%1 valid=%2 shaders_ok=%3 shaders_failed=%4 drawn=%5\n")
                .arg(m_shm != nullptr)
                .arg(m_frameSnapValid)
@@ -312,30 +402,63 @@ void MiauLiquidGlassEffect::prePaintScreen(ScreenPrePaintData &data)
 {
     ensureShmMapped();
     m_frameSnapValid = readSnapshot(m_frameSnap);
-    Region glass;
+    ViewState &view = m_views[data.view];
+    m_view = &view;
+    view.fresh.clear();
+    std::unordered_map<uint64_t, Rect> glass; // every glass on screen
+    Region repaint; // the ones to make again, with what is behind
+    std::unordered_set<uint64_t> present;
     if (m_frameSnapValid) {
-        // The glass samples the frame being painted, so every frame must repaint what is behind the
-        // whole panel (plus the sampling margin). It cannot depend on the damage: KWin collects the
-        // damage of the windows after this call, so `data.paint` is still empty here.
+        // A glass samples the frame being painted, so to make it again everything behind it must be
+        // repainted in this frame too. It cannot depend on `data.paint`: KWin collects the damage of
+        // the windows after this call.
         const auto windows = effects->stackingOrder();
         const uint32_t count = std::min<uint32_t>(m_frameSnap.rect_count, MIAU_MAX_RECTS);
+        std::unordered_set<const EffectWindow *> below;
         for (EffectWindow *w : windows) {
             const uint32_t wid = identifyWindow(w, m_frameSnap);
-            if (wid == MIAU_WIN_NONE) {
-                continue;
-            }
-            for (uint32_t i = 0; i < count; ++i) {
-                const auto &gr = m_frameSnap.rects[i];
-                if (gr.win_id == wid && gr.alpha > 0.01f) {
-                    glass |= sampledBounds(w, gr).toAlignedRect();
+            if (wid != MIAU_WIN_NONE) {
+                float bx, by;
+                const bool live = liveRect(wid, bx, by) != nullptr;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const auto &gr = m_frameSnap.rects[i];
+                    if (gr.win_id != wid || gr.alpha <= 0.01f) {
+                        continue;
+                    }
+                    const uint64_t key = glassKey(w, i);
+                    const Rect area = sampledBounds(w, gr).toAlignedRect();
+                    present.insert(key);
+                    glass.emplace(key, area);
+                    const auto cached = view.cache.find(key);
+                    bool stale = live || view.allDirty || cached == view.cache.end() || !cached->second.valid
+                        || cached->second.configGen != m_frameSnap.config_gen
+                        || std::memcmp(&cached->second.rect, &gr, sizeof gr) != 0;
+                    for (const auto &[who, where] : view.dirty) {
+                        stale = stale || (below.contains(who) && where.intersects(RectF(area)));
+                    }
+                    if (stale) {
+                        repaint |= area;
+                        view.fresh.insert(key);
+                    }
                 }
             }
+            below.insert(w);
         }
     }
-    // Also where it was: the damage of a moving window does not cover the glass drawn around it
-    Region &previous = m_paintedGlass[data.view];
-    data.paint |= glass | previous;
-    previous = glass;
+    std::erase_if(view.cache, [&](const auto &entry) {
+        return !present.contains(entry.first);
+    });
+    // A glass that changes or goes away leaves its old place to be repainted: the damage of the window
+    // does not cover the glass drawn around its content
+    for (const auto &[key, area] : view.painted) {
+        if (!glass.contains(key) || view.fresh.contains(key)) {
+            repaint |= area;
+        }
+    }
+    data.paint |= repaint;
+    view.painted = std::move(glass);
+    view.dirty.clear();
+    view.allDirty = false;
 
     effects->prePaintScreen(data);
 }
@@ -344,6 +467,19 @@ void MiauLiquidGlassEffect::postPaintScreen()
 {
     // Not while painting: this adds and removes scene items
     updateBackgroundItems();
+    // A live window is moved from the shared memory, without commits that would cause a new frame
+    if (m_frameSnapValid) {
+        for (const MiauLiveWindow &live : m_frameSnap.live) {
+            float bx, by;
+            if (const MiauGlassRect *gr = liveRect(live.win_id, bx, by)) {
+                for (EffectWindow *w : effects->stackingOrder()) {
+                    if (identifyWindow(w, m_frameSnap) == live.win_id) {
+                        effects->addRepaint(sampledBounds(w, *gr).toAlignedRect());
+                    }
+                }
+            }
+        }
+    }
     effects->postPaintScreen();
 }
 
@@ -387,6 +523,10 @@ void MiauLiquidGlassEffect::prePaintWindow(RenderView *view, EffectWindow *w, Wi
 {
     if (m_frameSnapValid && identifyWindow(w, m_frameSnap) != MIAU_WIN_NONE) {
         data.setTranslucent();
+        float bx, by;
+        if (liveRect(identifyWindow(w, m_frameSnap), bx, by)) {
+            data.setTransformed();
+        }
     }
     effects->prePaintWindow(view, w, data);
 }
@@ -495,12 +635,68 @@ void MiauLiquidGlassEffect::renderPassQuad(GLFramebuffer *dstFbo, GLShader *shad
     GLFramebuffer::popFramebuffer();
 }
 
+// Two triangles per rectangle, in device pixels, with the texture spread over `area`.
+static QList<GLVertex2D> quads(const QList<RectF> &rects, const Rect &area, double dpr)
+{
+    QList<GLVertex2D> verts;
+    verts.reserve(rects.size() * 6);
+    for (const RectF &r : rects) {
+        const auto vertex = [&](double x, double y) {
+            return GLVertex2D{
+                .position = QVector2D(float(x * dpr), float(y * dpr)),
+                .texcoord = QVector2D(float((x - area.left()) / area.width()),
+                                      float(1.0 - (y - area.top()) / area.height())),
+            };
+        };
+        verts << vertex(r.left(), r.top()) << vertex(r.right(), r.top()) << vertex(r.left(), r.bottom())
+              << vertex(r.right(), r.top()) << vertex(r.right(), r.bottom()) << vertex(r.left(), r.bottom());
+    }
+    return verts;
+}
+
+static bool ensureCache(GlassCache &cache, const QSize &size)
+{
+    if (cache.tex && cache.tex->size() == size) {
+        return true;
+    }
+    cache.valid = false;
+    cache.fbo.reset();
+    cache.tex = GLTexture::allocate(GL_RGBA8, size);
+    if (!cache.tex) {
+        return false;
+    }
+    cache.tex->setFilter(GL_LINEAR);
+    cache.tex->setWrapMode(GL_CLAMP_TO_EDGE);
+    cache.fbo = std::make_unique<GLFramebuffer>(cache.tex.get());
+    return cache.fbo->valid();
+}
+
+void MiauLiquidGlassEffect::drawCached(const RenderViewport &viewport, const GlassCache &cache, const Rect &area, const QList<RectF> &clips)
+{
+    const GLboolean blend = glIsEnabled(GL_BLEND);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    ShaderBinder binder(ShaderTrait::MapTexture);
+    binder.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, viewport.projectionMatrix());
+    glActiveTexture(GL_TEXTURE0);
+    cache.tex->bind();
+    GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
+    vbo->reset();
+    vbo->setVertices(quads(clips, area, viewport.scale()));
+    vbo->render(GL_TRIANGLES);
+    cache.tex->unbind();
+    if (!blend) {
+        glDisable(GL_BLEND);
+    }
+}
+
 void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
                                             const RenderViewport &viewport,
                                             EffectWindow *w,
                                             const MiauGlassShm &snap,
                                             const MiauGlassRect &gr,
-                                            const Region &deviceRegion)
+                                            const Region &deviceRegion,
+                                            uint64_t key)
 {
     if (!ensureShaders()) {
         return;
@@ -554,8 +750,25 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     }
 
     const double dpr = viewport.scale();
-    const int capDevW = std::max(4, int(std::round(capLogical.width() * dpr)));
-    const int capDevH = std::max(4, int(std::round(capLogical.height() * dpr)));
+    float unusedX, unusedY;
+    const bool live = liveRect(gr.win_id, unusedX, unusedY) != nullptr;
+
+    // Making the glass needs its whole background painted in this frame. When KWin repaints only a
+    // piece (an icon of the taskbar), what is behind did not change and the finished glass is reused.
+    const Rect panel = viewport.mapToDeviceCoordinatesAligned(RectF(rx, ry, rw, rh)) & viewport.deviceRect();
+    const bool complete = deviceRegion == Region::infinite() || (m_view && m_view->fresh.contains(key))
+        || deviceRegion.contains(panel);
+    GlassCache scratch;
+    GlassCache &cache = m_view ? m_view->cache[key] : scratch;
+    if (!complete && cache.valid && cache.area == capLogical) {
+        drawCached(viewport, cache, capLogical, clips);
+        return;
+    }
+
+    // In motion half the resolution is enough: it is blurred and does not stay still to be looked at
+    const double quality = live ? 0.5 : 1.0;
+    const int capDevW = std::max(4, int(std::round(capLogical.width() * dpr * quality)));
+    const int capDevH = std::max(4, int(std::round(capLogical.height() * dpr * quality)));
     if (!ensureBuffers(capDevW, capDevH)) {
         return;
     }
@@ -603,19 +816,37 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
         blurOutTex = m_up1Tex.get();
     }
 
-    // 3. Draw real-time GPU Liquid Glass directly onto KWin's renderTarget!
-    if (auto *rtFbo = renderTarget.framebuffer()) {
-        glBindFramebuffer(GL_FRAMEBUFFER, rtFbo->handle());
+    // 3. Make the glass: straight onto the screen if it is moving, or into its cache if it will stay
+    const auto backToScreen = [&] {
+        if (auto *rtFbo = renderTarget.framebuffer()) {
+            glBindFramebuffer(GL_FRAMEBUFFER, rtFbo->handle());
+        }
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    };
+    const bool useCache = !live && ensureCache(cache, QSize(capDevW, capDevH));
+    QMatrix4x4 projection = viewport.projectionMatrix();
+    if (useCache) {
+        glBindFramebuffer(GL_FRAMEBUFFER, cache.fbo->handle());
+        glViewport(0, 0, capDevW, capDevH);
+        glDisable(GL_BLEND);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT); // the shader discards what is outside the panel
+        projection = QMatrix4x4();
+        projection.ortho(capLogical.left() * dpr, capLogical.right() * dpr,
+                         capLogical.bottom() * dpr, capLogical.top() * dpr, -1.0f, 1.0f);
+    } else {
+        cache.valid = false;
+        backToScreen();
     }
-    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
     const float radius = (gr.radius < 0.0f) ? (rh * 0.5f) : std::clamp(gr.radius, 0.0f, std::min(rw, rh) * 0.5f);
 
     ShaderBinder binder(m_glassShader.get());
     GLShader *sh = m_glassShader.get();
-    sh->setUniform("modelViewProjectionMatrix", viewport.projectionMatrix());
+    sh->setUniform("modelViewProjectionMatrix", projection);
+    sh->setUniform("u_scale_first", int(live));
     sh->setUniform("u_sharp", 0);
     sh->setUniform("u_blur", 1);
 
@@ -679,20 +910,7 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
 
     // viewport.projectionMatrix() maps scaled logical coordinates (logical * scale) to renderTarget NDC,
     // handling multi-monitor offsets and output transforms automatically.
-    QList<GLVertex2D> verts;
-    verts.reserve(clips.size() * 6);
-    for (const RectF &clip : std::as_const(clips)) {
-        const auto vertex = [&](double x, double y) {
-            return GLVertex2D{
-                .position = QVector2D(float(x * dpr), float(y * dpr)),
-                .texcoord = QVector2D(float((x - capLogical.left()) / capLogical.width()),
-                                      float(1.0 - (y - capLogical.top()) / capLogical.height())),
-            };
-        };
-        verts << vertex(clip.left(), clip.top()) << vertex(clip.right(), clip.top())
-              << vertex(clip.left(), clip.bottom()) << vertex(clip.right(), clip.top())
-              << vertex(clip.right(), clip.bottom()) << vertex(clip.left(), clip.bottom());
-    }
+    const QList<GLVertex2D> verts = quads(useCache ? QList<RectF>{RectF(capLogical)} : clips, capLogical, dpr);
 
     GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
     vbo->reset();
@@ -704,6 +922,15 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     blurOutTex->unbind();
     glActiveTexture(GL_TEXTURE0);
     m_sharpTex->unbind();
+
+    if (useCache) {
+        backToScreen();
+        cache.area = capLogical;
+        cache.rect = gr;
+        cache.configGen = snap.config_gen;
+        cache.valid = true;
+        drawCached(viewport, cache, capLogical, clips);
+    }
 
     if (prevScissor) glEnable(GL_SCISSOR_TEST);
     if (!prevBlend) glDisable(GL_BLEND);
@@ -723,9 +950,22 @@ bool MiauLiquidGlassEffect::drawWindow(const RenderTarget &renderTarget,
             for (uint32_t i = 0; i < count; ++i) {
                 const auto &gr = m_frameSnap.rects[i];
                 if (gr.win_id == wid && gr.alpha > 0.01f) {
-                    renderGlassRect(renderTarget, viewport, w, m_frameSnap, gr, deviceRegion);
+                    renderGlassRect(renderTarget, viewport, w, m_frameSnap, gr, deviceRegion, glassKey(w, i));
                 }
             }
+        }
+        // Moved here, over what the window drew the last time: the shell does not redraw anything.
+        // Panel center goes from `base` to its live place; the shader applies the same order.
+        float bx, by;
+        if (const MiauGlassRect *gr = liveRect(wid, bx, by)) {
+            const QPointF from(bx + gr->w * 0.5, by + gr->h * 0.5);
+            const QPointF to(gr->x + gr->w * 0.5, gr->y + gr->h * 0.5);
+            data.setXScale(data.xScale() * gr->scale_x);
+            data.setYScale(data.yScale() * gr->scale_y);
+            data.setRotationAxis(Qt::ZAxis);
+            data.setRotationAngle(gr->rot_deg);
+            data.setRotationOrigin(QVector3D(from.x(), from.y(), 0.0));
+            data.translate(to.x() - from.x() * gr->scale_x, to.y() - from.y() * gr->scale_y);
         }
     }
     return effects->drawWindow(renderTarget, viewport, w, mask, deviceRegion, data);

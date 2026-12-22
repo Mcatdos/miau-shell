@@ -1,4 +1,6 @@
 use crate::liquid_glass::{GlassEngine, ShellConfig, Surface};
+use gtk4::prelude::*;
+use gtk4::{gio, glib};
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,6 +100,18 @@ pub struct MiauGlassRect {
     pub pad0: f32,
 }
 
+/// A window that the effect moves by itself, over what the shell drew the last time.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MiauLiveWindow {
+    win_id: u32,
+    gen: u32,
+    base: [f32; 2],
+    next: [f32; 2],
+}
+
+const MAX_LIVE: usize = 4;
+
 #[repr(C)]
 pub struct MiauGlassShm {
     pub magic: u32,
@@ -115,6 +129,7 @@ pub struct MiauGlassShm {
     pub surfaces: [MiauSurfaceParams; 5],
     pub yoshuke: MiauYoshukeParams,
     pub rects: [MiauGlassRect; MIAU_MAX_RECTS],
+    live: [MiauLiveWindow; MAX_LIVE],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +169,8 @@ unsafe impl Send for ShmWriter {}
 
 static SHM_WRITER: OnceLock<Mutex<Option<ShmWriter>>> = OnceLock::new();
 static KWIN_PLUGIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The loaded effect knows how to move windows (it may be older than the shell).
+static KWIN_CAN_MOVE: AtomicBool = AtomicBool::new(false);
 static KWIN_GPU_ENABLED_BY_USER: AtomicBool = AtomicBool::new(true);
 
 fn with_shm<F: FnOnce(&mut ShmWriter)>(f: F) {
@@ -259,16 +276,91 @@ pub fn refresh_kwin_plugin_active() -> bool {
 }
 
 pub fn query_kwin_effect_active() -> bool {
-    Command::new("qdbus6")
-        .args(["org.kde.KWin", "/Effects", "activeEffects"])
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| l.trim() == "miau_liquid_glass")
-        })
-        .unwrap_or(false)
+    let active = effects_call("isEffectLoaded", &("miau_liquid_glass",).to_variant())
+        .and_then(|v| v.child_value(0).get::<bool>())
+        .unwrap_or(false);
+    let can_move = active
+        && effects_call("debug", &("miau_liquid_glass", "").to_variant())
+            .and_then(|v| v.child_value(0).get::<String>())
+            .is_some_and(|s| s.contains("caps=live"));
+    KWIN_CAN_MOVE.store(can_move, Ordering::Relaxed);
+    active
+}
+
+/// Asks KWin directly: this runs every few seconds and must not start a process each time.
+fn effects_call(method: &str, args: &glib::Variant) -> Option<glib::Variant> {
+    let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    conn.call_sync(
+        Some("org.kde.KWin"),
+        "/Effects",
+        "org.kde.kwin.Effects",
+        method,
+        Some(args),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        500,
+        gio::Cancellable::NONE,
+    )
+    .ok()
+}
+
+/// Whether panels can be moved by KWin instead of being redrawn in every frame.
+pub fn can_move_windows() -> bool {
+    is_kwin_gpu_active() && KWIN_CAN_MOVE.load(Ordering::Relaxed)
+}
+
+/// From now on the effect draws window `win_id` moved from `content` (where its panel was last drawn)
+/// to the place given with `set_panel_rect`.
+pub fn start_moving(win_id: u32, content: (f64, f64)) {
+    let at = [content.0 as f32, content.1 as f32];
+    edit_live(win_id, |live| {
+        live.gen = live.gen.wrapping_add(1);
+        (live.base, live.next) = (at, at);
+    });
+}
+
+/// The panel is about to be drawn at `content`: the effect switches when that drawing arrives, so
+/// there is no frame with the new drawing at the old place or the other way around.
+pub fn content_moves_to(win_id: u32, content: (f64, f64)) {
+    edit_live(win_id, |live| {
+        live.gen = live.gen.wrapping_add(1);
+        live.base = live.next;
+        live.next = [content.0 as f32, content.1 as f32];
+    });
+}
+
+pub fn stop_moving(win_id: u32) {
+    with_shm(|w| {
+        write_shm(w, |shm| {
+            for live in shm.live.iter_mut().filter(|l| l.win_id == win_id) {
+                live.win_id = WIN_NONE;
+            }
+        });
+    });
+}
+
+fn edit_live(win_id: u32, change: impl Fn(&mut MiauLiveWindow)) {
+    with_shm(|w| {
+        write_shm(w, |shm| {
+            let slot = (0..MAX_LIVE)
+                .find(|&i| shm.live[i].win_id == win_id)
+                .or_else(|| (0..MAX_LIVE).find(|&i| shm.live[i].win_id == WIN_NONE));
+            if let Some(i) = slot {
+                shm.live[i].win_id = win_id;
+                change(&mut shm.live[i]);
+            }
+        });
+    });
+}
+
+/// One seqlock write: the effect never reads it half done.
+fn write_shm(w: &mut ShmWriter, change: impl FnOnce(&mut MiauGlassShm)) {
+    let shm = unsafe { &mut *w.ptr };
+    let s = shm.seq.load(Ordering::Relaxed);
+    shm.seq.store(s.wrapping_add(1) | 1, Ordering::Relaxed);
+    fence(Ordering::Release);
+    change(shm);
+    shm.seq.store(s.wrapping_add(2) & !1, Ordering::Release);
 }
 
 pub fn try_load_kwin_effect() -> bool {

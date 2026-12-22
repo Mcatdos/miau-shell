@@ -563,13 +563,7 @@ pub fn build_settings_window(
             col_c.append(&dark_row);
 
             // 2b. Live windows behind glass via native GTK 4.24 + KWin ext_background_effect_v1 (0 MB RAM, 60 FPS GPU!)
-            let (live_on, live_alpha) = {
-                let st = state_c.borrow();
-                (
-                    st.config.live_backdrop_enabled,
-                    st.config.live_passthrough_alpha,
-                )
-            };
+            let live_on = state_c.borrow().config.live_backdrop_enabled;
             col_c.append(&make_switch_row(
                 "Desenfoque GPU en vivo de ventanas detrás (KWin · 0 MB RAM)",
                 live_on,

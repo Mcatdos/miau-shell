@@ -1,3 +1,4 @@
+use crate::kwin_glass_bridge as kwin;
 use gtk4::glib;
 use gtk4::graphene;
 use gtk4::gsk;
@@ -18,18 +19,6 @@ pub struct BubblePhysicsTuning {
 }
 
 impl BubblePhysicsTuning {
-    /// Tuned for large floating cards like the App Launcher (same juicy tilt + wobble as desktop widgets!).
-    pub fn launcher() -> Self {
-        Self {
-            lift_scale: 1.042,
-            stretch_gain: 0.0054,
-            max_stretch: 0.12,
-            tilt_gain: 0.24,
-            max_tilt_deg: 6.0,
-            release_inertia: 2.3,
-        }
-    }
-
     /// Tuned for medium floating popups (Quick Panel, Clipboard History, Overflow Drawer, Context Menu).
     pub fn popup() -> Self {
         Self {
@@ -84,6 +73,15 @@ pub struct BubbleDragHandle {
     motion: Rc<RefCell<BubbleMotionState>>,
     on_frame_pos: Rc<RefCell<Option<BubbleFrameCallback>>>,
     on_settle: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
+    /// Window id in the KWin effect: with it, KWin moves the panel and nothing is redrawn here.
+    win_id: Option<u32>,
+    /// Where the content is drawn inside the window.
+    drawn_at: Rc<Cell<(f64, f64)>>,
+    /// KWin is moving the window in this animation.
+    moved_by_kwin: Rc<Cell<bool>>,
+    /// One pixel that changes on demand: KWin only looks at the shared memory when it has something
+    /// to paint, so the first frame has to be asked for.
+    pulse: gtk4::DrawingArea,
 }
 
 impl BubbleDragHandle {
@@ -95,6 +93,7 @@ impl BubbleDragHandle {
         fixed: &gtk4::Fixed,
         panel: &impl IsA<gtk4::Widget>,
         initial_pos: (f64, f64),
+        win_id: Option<u32>,
         tuning: BubblePhysicsTuning,
         bounds_fn: impl Fn() -> (f64, f64) + 'static,
         hit_handle: impl Fn(f64, f64, f64, f64, f64, f64) -> bool + 'static,
@@ -139,6 +138,10 @@ impl BubbleDragHandle {
             motion: motion.clone(),
             on_frame_pos: on_frame_slot,
             on_settle: on_settle_slot,
+            win_id,
+            drawn_at: Rc::new(Cell::new(initial_pos)),
+            moved_by_kwin: Rc::new(Cell::new(false)),
+            pulse: pulse_pixel(fixed),
         };
 
         let bounds_rc: Rc<dyn Fn() -> (f64, f64)> = Rc::new(bounds_fn);
@@ -297,7 +300,27 @@ impl BubbleDragHandle {
             (st.cur_x, st.cur_y)
         };
         self.pos.set(pos_now);
-        self.fixed.move_(&self.panel, pos_now.0, pos_now.1);
+        self.release();
+        self.draw_at(pos_now.0, pos_now.1);
+    }
+
+    /// Draws the content at `(x, y)` inside the window.
+    fn draw_at(&self, x: f64, y: f64) {
+        self.fixed.move_(&self.panel, x, y);
+        if self.drawn_at.replace((x, y)) != (x, y) && self.moved_by_kwin.get() {
+            if let Some(id) = self.win_id {
+                kwin::content_moves_to(id, (x, y));
+            }
+        }
+    }
+
+    /// The window is where it is drawn again: KWin has nothing to move.
+    fn release(&self) {
+        if self.moved_by_kwin.replace(false) {
+            if let Some(id) = self.win_id {
+                kwin::stop_moving(id);
+            }
+        }
     }
 
     /// Immediately places the panel at `(x, y)` without animation (e.g. before hidden reset).
@@ -325,7 +348,8 @@ impl BubbleDragHandle {
             st.moved_by_user = false;
         }
         self.pos.set((x, y));
-        self.fixed.move_(&self.panel, x, y);
+        self.release();
+        self.draw_at(x, y);
     }
 
     /// New size and resting place for a panel whose content changed. It jumps there at once, so the
@@ -348,7 +372,11 @@ impl BubbleDragHandle {
             (st.cur_x, st.cur_y, st.sx, st.sy, st.rot)
         };
         self.pos.set((cx, cy));
-        self.apply_transform(cx, cy, w, h, sx, sy, rot);
+        if self.moved_by_kwin.get() || (sx, sy, rot) == (1.0, 1.0, 0.0) {
+            self.draw_at(x, y);
+        } else {
+            self.apply_transform(cx, cy, w, h, sx, sy, rot);
+        }
         if let Some(cb) = self.on_frame_pos.borrow().as_ref().cloned() {
             cb(cx, cy, w, h, sx, sy, rot);
         }
@@ -404,7 +432,13 @@ impl BubbleDragHandle {
         self.pos.set((x, y));
         let w_s = w.max(80.0);
         let h_s = h.max(60.0);
-        self.apply_transform(x, y + 14.0, w_s, h_s, 0.92, 0.88, 0.0);
+        if self.win_id.is_some() && kwin::can_move_windows() {
+            // Drawn once at its final place; KWin does the entrance
+            self.release();
+            self.draw_at(x, y);
+        } else {
+            self.apply_transform(x, y + 14.0, w_s, h_s, 0.92, 0.88, 0.0);
+        }
         if let Some(cb) = self.on_frame_pos.borrow().as_ref().cloned() {
             cb(x, y + 14.0, w_s, h_s, 0.92, 0.88, 0.0);
         }
@@ -441,6 +475,14 @@ impl BubbleDragHandle {
             st.anim_gen
         };
 
+        if let Some(id) = self.win_id.filter(|_| kwin::can_move_windows()) {
+            if !self.moved_by_kwin.replace(true) {
+                kwin::start_moving(id, self.drawn_at.get());
+                self.pulse.queue_draw();
+            }
+        }
+
+        let me = self.clone();
         let motion_l = self.motion.clone();
         let pos_l = self.pos.clone();
         let panel_l = self.panel.clone();
@@ -566,16 +608,31 @@ impl BubbleDragHandle {
             match action {
                 FrameAction::Stop => glib::ControlFlow::Break,
                 FrameAction::Transform(xform, cx, cy, w, h, sx, sy, rot) => {
-                    fixed_ref.set_child_transform(&panel_l, Some(&xform));
+                    if !me.moved_by_kwin.get() {
+                        fixed_ref.set_child_transform(&panel_l, Some(&xform));
+                    }
                     if let Some(cb) = frame_l.borrow().as_ref().cloned() {
                         cb(cx, cy, w, h, sx, sy, rot);
                     }
                     glib::ControlFlow::Continue
                 }
                 FrameAction::Settled(nx, ny, w, h, was_drag) => {
-                    fixed_ref.move_(&panel_l, nx, ny);
                     if let Some(cb) = frame_l.borrow().as_ref().cloned() {
                         cb(nx, ny, w, h, 1.0, 1.0, 0.0);
+                    }
+                    me.draw_at(nx, ny);
+                    if me.moved_by_kwin.get() {
+                        // Let the drawing at the new place arrive before KWin lets go
+                        let me = me.clone();
+                        glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+                            let still = {
+                                let st = me.motion.borrow();
+                                !st.anim_running && st.anim_gen == gen
+                            };
+                            if still {
+                                me.release();
+                            }
+                        });
                     }
                     if was_drag {
                         if let Some(cb) = settle_l.borrow().as_ref().cloned() {
@@ -587,4 +644,19 @@ impl BubbleDragHandle {
             }
         });
     }
+}
+
+fn pulse_pixel(fixed: &gtk4::Fixed) -> gtk4::DrawingArea {
+    let area = gtk4::DrawingArea::new();
+    area.set_content_width(1);
+    area.set_content_height(1);
+    area.set_can_target(false);
+    let odd = Cell::new(false);
+    area.set_draw_func(move |_, cr, _, _| {
+        odd.set(!odd.get());
+        cr.set_source_rgba(0.0, 0.0, 0.0, if odd.get() { 0.004 } else { 0.012 });
+        let _ = cr.paint();
+    });
+    fixed.put(&area, 0.0, 0.0);
+    area
 }

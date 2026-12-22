@@ -12,6 +12,7 @@ uniform vec2  u_half_size;     // panel half-size (w/2, h/2) before scale
 uniform float u_radius;        // corner radius (logical px)
 uniform vec2  u_scale;         // live soap-bubble (scale_x, scale_y)
 uniform float u_rot_rad;       // live soap-bubble tilt in radians
+uniform int   u_scale_first;   // order used by KWin when it moves the window: scale after rotating
 uniform float u_alpha;         // overall alpha 0..1
 
 // Engine & theme
@@ -168,8 +169,10 @@ void main() {
     vec2 dRel = px - u_center;
     float cs = cos(-u_rot_rad);
     float sn = sin(-u_rot_rad);
-    vec2 rotP = vec2(dRel.x * cs - dRel.y * sn, dRel.x * sn + dRel.y * cs);
-    vec2 localP = rotP / max(u_scale, vec2(0.1));
+    vec2 inv = 1.0 / max(u_scale, vec2(0.1));
+    vec2 q = (u_scale_first != 0) ? dRel * inv : dRel;
+    vec2 localP = vec2(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+    if (u_scale_first == 0) localP *= inv;
 
     vec2 b = max(u_half_size, vec2(2.0));
     float minHalf = min(b.x, b.y);

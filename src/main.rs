@@ -23,6 +23,7 @@ mod sys_control;
 mod taskbar;
 mod theme;
 mod tray;
+mod ui;
 mod wallpaper;
 mod window_preview;
 mod windows;
@@ -31,7 +32,7 @@ use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4_layer_shell::{KeyboardMode, LayerShell};
+use gtk4_layer_shell::LayerShell;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -131,6 +132,10 @@ fn main() {
             notifications::NotificationCenter::new(app, shared.clone(), primary_mon.as_ref());
 
         theme::apply(&shared.borrow().config.theme);
+        // Every blink of a text cursor redraws its whole window, 15 to 30 times per second
+        if let Some(settings) = gtk4::Settings::default() {
+            settings.set_gtk_cursor_blink(false);
+        }
 
         // Initialize KWin 6 real-time GPU Liquid Glass shared-memory bridge & version watcher!
         kwin_glass_bridge::sync_config(&shared.borrow().config);
@@ -222,7 +227,7 @@ fn main() {
             })
         };
 
-        let launcher_win = launcher::build_launcher(
+        let launcher = launcher::Launcher::new(
             app,
             shared.clone(),
             primary_mon.as_ref(),
@@ -231,21 +236,15 @@ fn main() {
         );
         // Keep taskbar elevated over fullscreen apps and allow typing in Quick Panel while Launcher is open!
         {
-            let st_qp = shared.clone();
-            let lw_qp = launcher_win.clone();
+            let st = shared.clone();
+            let launcher = launcher.clone();
             quick_panel.connect_visibility_changed(move |open| {
-                state::sync_dock_overlay(&st_qp);
-                if gtk4_layer_shell::is_supported() && lw_qp.is_visible() {
-                    lw_qp.set_keyboard_mode(if open {
-                        KeyboardMode::OnDemand
-                    } else {
-                        KeyboardMode::Exclusive
-                    });
-                }
+                state::sync_dock_overlay(&st);
+                launcher.share_keyboard(open);
             });
         }
         let on_toggle_launcher: Rc<dyn Fn()> = {
-            let l_win = launcher_win.clone();
+            let launcher = launcher.clone();
             let menu_c = ctx_menu.clone();
             let qp_c = quick_panel.clone();
             let wp_c = win_preview.clone();
@@ -254,13 +253,8 @@ fn main() {
                 menu_c.hide();
                 wp_c.hide_now();
                 cb_c.hide();
-                if l_win.is_visible() {
-                    qp_c.hide();
-                    l_win.set_visible(false);
-                } else {
-                    // Instant <1ms open with live 60 FPS KWin GPU blur (ZERO frozen screenshots!)
-                    l_win.present();
-                }
+                qp_c.hide();
+                launcher.toggle();
             })
         };
 
@@ -572,7 +566,7 @@ fn main() {
         let menu_hk = ctx_menu;
         let qp_hk = quick_panel;
         let wp_hk = win_preview;
-        let lwin_hk = launcher_win;
+        let launcher_hk = launcher;
         glib::timeout_add_local(Duration::from_millis(60), move || {
             let mcount = meta_listener.count();
             if mcount != last_meta.get() {
@@ -594,7 +588,7 @@ fn main() {
                     menu_hk.hide();
                     qp_hk.hide();
                     wp_hk.hide_now();
-                    lwin_hk.set_visible(false);
+                    launcher_hk.hide();
                     clip_hk.toggle_centered();
                 }
             }

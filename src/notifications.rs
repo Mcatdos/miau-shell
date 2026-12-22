@@ -7,6 +7,7 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use crate::ui;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -401,53 +402,37 @@ impl NotificationCenter {
             tbox.remove(&c);
         }
 
-        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let icon_name = if item.app_icon.is_empty() {
             "preferences-desktop-notification"
         } else {
             &item.app_icon
         };
-        let img = make_themed_icon(icon_name, 24);
-        header.append(&img);
-
-        let app_lbl = gtk4::Label::new(Some(&item.app_name));
-        app_lbl.add_css_class("qp-muted");
-        app_lbl.set_halign(gtk4::Align::Start);
-        app_lbl.set_hexpand(true);
-        app_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        header.append(&app_lbl);
-
-        let close_btn = gtk4::Button::with_label("✕");
-        close_btn.add_css_class("qp-icon-btn");
+        let row = ui::hbox(12);
+        let img = make_themed_icon(icon_name, 32);
+        img.set_valign(gtk4::Align::Start);
+        row.append(&img);
+        let text = ui::vbox(2);
+        text.set_hexpand(true);
+        text.append(&ui::label(&item.app_name, "p-detail"));
+        text.append(&ui::paragraph(&item.summary, "p-name"));
+        if !item.body.is_empty() {
+            let body = ui::paragraph(&item.body, "p-text");
+            body.set_lines(3);
+            body.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            text.append(&body);
+        }
+        row.append(&text);
+        let close = ui::icon_button("window-close-symbolic", "Cerrar");
+        close.set_valign(gtk4::Align::Start);
         {
-            let w_c = win.clone();
-            let me = self.clone();
-            let id = item.id;
-            close_btn.connect_clicked(move |_| {
-                w_c.set_visible(false);
+            let (win, me, id) = (win.clone(), self.clone(), item.id);
+            close.connect_clicked(move |_| {
+                win.set_visible(false);
                 me.emit_closed(id, CLOSED_DISMISSED);
             });
         }
-        header.append(&close_btn);
-        tbox.append(&header);
-
-        let sum_lbl = gtk4::Label::new(Some(&item.summary));
-        sum_lbl.add_css_class("qp-title-sm");
-        sum_lbl.set_halign(gtk4::Align::Start);
-        sum_lbl.set_wrap(true);
-        sum_lbl.set_max_width_chars(38);
-        tbox.append(&sum_lbl);
-
-        if !item.body.is_empty() {
-            let body_lbl = gtk4::Label::new(Some(&item.body));
-            body_lbl.add_css_class("qp-body");
-            body_lbl.set_halign(gtk4::Align::Start);
-            body_lbl.set_wrap(true);
-            body_lbl.set_lines(3);
-            body_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            body_lbl.set_max_width_chars(40);
-            tbox.append(&body_lbl);
-        }
+        row.append(&close);
+        tbox.append(&row);
 
         glass.sync_style();
         win.present();

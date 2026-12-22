@@ -666,7 +666,7 @@ pub fn build_taskbar(
     bt_btn.add_css_class("sys-btn");
     bt_btn.set_valign(gtk4::Align::Center);
     bt_btn.set_tooltip_text(Some("Bluetooth"));
-    let bt_icon = gtk4::Image::from_icon_name("bluetooth-active-symbolic");
+    let bt_icon = gtk4::Image::from_icon_name("network-bluetooth-activated-symbolic");
     bt_icon.set_pixel_size(16);
     bt_btn.set_child(Some(&bt_icon));
     {
@@ -837,9 +837,9 @@ pub fn build_taskbar(
                 btb_r.set_visible(s.bt_available);
                 if s.bt_available {
                     bti_r.set_icon_name(Some(if s.bt_powered {
-                        "bluetooth-active-symbolic"
+                        "network-bluetooth-activated-symbolic"
                     } else {
-                        "bluetooth-disabled-symbolic"
+                        "network-bluetooth-inactive-symbolic"
                     }));
                     btb_r.set_tooltip_text(Some(&if !s.bt_powered {
                         "Bluetooth: Apagado".into()

@@ -13,6 +13,19 @@
 
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+// Finished glass, reused while neither the panel nor what is behind changes
+struct GlassCache
+{
+    std::unique_ptr<KWin::GLTexture> tex;
+    std::unique_ptr<KWin::GLFramebuffer> fbo;
+    KWin::Rect area;
+    MiauGlassRect rect{};
+    uint32_t configGen = 0;
+    bool valid = false;
+};
 
 class MiauLiquidGlassEffect : public KWin::Effect
 {
@@ -53,15 +66,37 @@ private:
                          KWin::EffectWindow *w,
                          const MiauGlassShm &snap,
                          const MiauGlassRect &rect,
-                         const KWin::Region &deviceRegion);
+                         const KWin::Region &deviceRegion,
+                         uint64_t key);
+    void drawCached(const KWin::RenderViewport &viewport, const GlassCache &cache, const KWin::Rect &area, const QList<KWin::RectF> &clips);
+    void trackWindow(KWin::EffectWindow *w);
+    void markDirty(const KWin::EffectWindow *w, const KWin::RectF &area);
+    void markAllDirty();
+    const MiauGlassRect *liveRect(uint32_t winId, float &baseX, float &baseY) const;
 
     int m_shmFd = -1;
     const volatile MiauGlassShm *m_shm = nullptr;
     MiauGlassShm m_frameSnap{};
     bool m_frameSnapValid = false;
     uint64_t m_drawnRectsCount = 0;
-    // Glass painted in the previous frame of each view, to erase it when a panel moves or closes
-    std::unordered_map<KWin::RenderView *, KWin::Region> m_paintedGlass;
+
+    struct ViewState
+    {
+        // Where each glass was in the previous frame, to erase it when a panel moves or closes
+        std::unordered_map<uint64_t, KWin::Rect> painted;
+        // What changed since then, with the window it belongs to: only windows below a glass matter
+        std::vector<std::pair<const KWin::EffectWindow *, KWin::RectF>> dirty;
+        bool allDirty = true;
+        // Glasses whose background is repainted in full in this frame
+        std::unordered_set<uint64_t> fresh;
+        // Per view: a panel near the edge between two monitors is cut differently in each one
+        std::unordered_map<uint64_t, GlassCache> cache;
+    };
+    std::unordered_map<KWin::RenderView *, ViewState> m_views;
+    ViewState *m_view = nullptr;
+
+    // Last `gen` of each live window whose new content has arrived
+    std::unordered_map<uint32_t, uint32_t> m_landed;
 
     // Tells KWin that a window samples what is behind it. Without it the wallpaper or a video may be
     // sent to its own hardware layer, and the glass would capture a black hole.

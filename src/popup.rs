@@ -28,12 +28,16 @@ pub struct PopupSpec {
     pub drag_zone: fn(x: f64, y: f64, w: f64, h: f64) -> bool,
     /// Close as soon as the focus leaves, even if it goes to another window of the shell.
     pub strict_focus: bool,
+    /// Take the keyboard at once, so that typing works without clicking first.
+    pub grab_keyboard: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Place {
     /// Centered on `x`, resting on the taskbar: it grows upwards.
     AboveDock { x: f64 },
+    /// Where the user left it, or in the middle of the screen.
+    Free { saved: Option<(f64, f64)> },
     /// At a point of the screen; `above` puts the bottom edge there instead of the top one.
     At { x: f64, y: f64, above: bool },
 }
@@ -48,6 +52,9 @@ pub struct Popup {
     place: Rc<Cell<Place>>,
     just_opened: Rc<Cell<bool>>,
     on_visibility: Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>>,
+    on_moved: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
+    /// Extra reasons to stay open when the focus leaves.
+    keep_open: Rc<RefCell<Option<Rc<dyn Fn() -> bool>>>>,
 }
 
 impl Popup {
@@ -74,7 +81,11 @@ impl Popup {
                 win.set_anchor(edge, true);
             }
             win.set_exclusive_zone(-1);
-            win.set_keyboard_mode(KeyboardMode::OnDemand);
+            win.set_keyboard_mode(if spec.grab_keyboard {
+                KeyboardMode::Exclusive
+            } else {
+                KeyboardMode::OnDemand
+            });
         }
 
         let fixed = gtk4::Fixed::new();
@@ -112,7 +123,9 @@ impl Popup {
         fixed.put(&glass.overlay, 0.0, 0.0);
         win.set_child(Some(&fixed));
 
+        let on_moved: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>> = Rc::new(RefCell::new(None));
         let bubble = {
+            let on_moved = on_moved.clone();
             let (slot, win_id, radius) = (spec.slot, spec.win_id, spec.glass.radius);
             let zone = spec.drag_zone;
             let st_bounds = state.clone();
@@ -123,6 +136,7 @@ impl Popup {
                 &fixed,
                 &glass.overlay,
                 (0.0, 0.0),
+                Some(win_id),
                 BubblePhysicsTuning::popup(),
                 move || {
                     let (w, h) = usable_area(&st_bounds);
@@ -141,7 +155,10 @@ impl Popup {
                         sx as f32, sy as f32, rot as f32, 1.0,
                     );
                 })),
-                Some(Rc::new(move |_, _| {
+                Some(Rc::new(move |x, y| {
+                    if let Some(cb) = on_moved.borrow().as_ref() {
+                        cb(x, y);
+                    }
                     g_end.set_dragging(false);
                     if !st_end.borrow().use_live_gpu_blur() {
                         g_end.clear_cache();
@@ -160,6 +177,8 @@ impl Popup {
             place: Rc::new(Cell::new(Place::AboveDock { x: 0.0 })),
             just_opened: Rc::new(Cell::new(false)),
             on_visibility: Rc::new(RefCell::new(Vec::new())),
+            on_moved,
+            keep_open: Rc::new(RefCell::new(None)),
         };
 
         let keys = gtk4::EventControllerKey::new();
@@ -179,6 +198,7 @@ impl Popup {
             let opened = popup.just_opened.clone();
             let app_f = app.clone();
             let strict = spec.strict_focus;
+            let keep_open = popup.keep_open.clone();
             win.connect_is_active_notify(move |w| {
                 if w.is_active() || opened.get() || !w.is_visible() {
                     return;
@@ -189,8 +209,10 @@ impl Popup {
                 }
                 // The focus may be on its way to a dropdown or to another panel of the shell
                 let (w, opened, app) = (w.clone(), opened.clone(), app_f.clone());
+                let keep_open = keep_open.clone();
                 glib::timeout_add_local_once(Duration::from_millis(60), move || {
-                    let ours = app.windows().iter().any(|o| o.is_active());
+                    let ours = app.windows().iter().any(|o| o.is_active())
+                        || keep_open.borrow().as_ref().is_some_and(|f| f());
                     if w.is_visible() && !opened.get() && !ours {
                         w.set_visible(false);
                     }
@@ -249,6 +271,15 @@ impl Popup {
         self.on_visibility.borrow_mut().push(Rc::new(cb));
     }
 
+    /// Called with the new position when the user drags the panel somewhere else.
+    pub fn connect_moved(&self, cb: impl Fn(f64, f64) + 'static) {
+        *self.on_moved.borrow_mut() = Some(Rc::new(cb));
+    }
+
+    pub fn keep_open_while(&self, cb: impl Fn() -> bool + 'static) {
+        *self.keep_open.borrow_mut() = Some(Rc::new(cb));
+    }
+
     pub fn is_visible(&self) -> bool {
         self.win.is_visible()
     }
@@ -267,6 +298,17 @@ impl Popup {
     /// Opens resting on the taskbar, centered on `x`. The content must be in place already.
     pub fn open_above_dock(&self, x: i32) {
         self.open(Place::AboveDock { x: x as f64 });
+    }
+
+    pub fn open_free(&self, saved: Option<(f64, f64)>) {
+        self.open(Place::Free { saved });
+    }
+
+    /// Back to the middle of the screen, gliding.
+    pub fn center(&self) {
+        self.place.set(Place::Free { saved: None });
+        let (x, y, w, h) = self.layout();
+        self.bubble.glide_to(x, y, w, h);
     }
 
     pub fn open_at(&self, x: i32, y: i32, above: bool) {
@@ -324,6 +366,7 @@ impl Popup {
         let (w, h) = (w as f64, h as f64);
         let (x, y) = match self.place.get() {
             Place::AboveDock { x } => (x - w * 0.5, area_h as f64 - h - GAP),
+            Place::Free { saved } => saved.unwrap_or(((area_w as f64 - w) * 0.5, (area_h as f64 - h) * 0.5)),
             Place::At { x, y, above } => (x, if above { y - h } else { y }),
         };
         (clamp_to(x, w, area_w), clamp_to(y, h, area_h), w, h)

@@ -5,6 +5,7 @@
 #define MIAU_GLASS_MAGIC    0x4D494155u
 #define MIAU_GLASS_VERSION  1u
 #define MIAU_MAX_RECTS      48
+#define MIAU_MAX_LIVE       4
 
 enum MiauWinId {
     MIAU_WIN_NONE         = 0,
@@ -76,6 +77,17 @@ struct MiauGlassRect {
     float pad0;
 };
 
+// A window the effect moves by itself while its content stays as it was last drawn (drag, entrance).
+// The panel is drawn inside the window at `base`, or at `next` once the commit that follows `gen` lands.
+struct MiauLiveWindow {
+    uint32_t win_id; // 0 = unused
+    uint32_t gen;
+    float base_x;
+    float base_y;
+    float next_x;
+    float next_y;
+};
+
 struct MiauGlassShm {
     uint32_t magic;
     uint32_t version;
@@ -92,4 +104,6 @@ struct MiauGlassShm {
     struct MiauSurfaceParams surfaces[5];
     struct MiauYoshukeParams yoshuke;
     struct MiauGlassRect     rects[MIAU_MAX_RECTS];
+    // Added at the end: everything above keeps its place for older versions
+    struct MiauLiveWindow    live[MIAU_MAX_LIVE];
 };
