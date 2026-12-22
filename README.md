@@ -33,4 +33,4 @@ Cada panel se puede abrir desde fuera, por ejemplo con un atajo personalizado en
 ```bash
 gapplication action dev.obed.MiauShell panel "'audio'"
 ```
-Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications` y `clipboard`.
+Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `clipboard` y `settings`.

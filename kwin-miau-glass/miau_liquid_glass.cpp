@@ -122,6 +122,15 @@ void MiauLiquidGlassEffect::claimAnimations(EffectWindow *w)
     }
 }
 
+static QVector3D unpackColor(float packed, const QVector3D &fallback)
+{
+    if (!(packed >= 1.0f && packed <= 16777216.0f)) {
+        return fallback;
+    }
+    const uint32_t rgb = uint32_t(packed) - 1u;
+    return QVector3D(((rgb >> 16) & 255u) / 255.0f, ((rgb >> 8) & 255u) / 255.0f, (rgb & 255u) / 255.0f);
+}
+
 // Area sampled by renderGlassRect(), in global logical coordinates: scaled, rotated, plus margin.
 static RectF sampledBounds(const EffectWindow *w, const MiauGlassRect &gr)
 {
@@ -622,6 +631,8 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     sh->setUniform("u_use_liquid", int(sp.use_liquid));
     sh->setUniform("u_dark", int(snap.dark));
     sh->setUniform("u_passthrough", snap.passthrough_alpha);
+    sh->setUniform("u_glass_color", unpackColor(sp.glass_color, snap.dark ? QVector3D(0.075f, 0.095f, 0.145f) : QVector3D(0.95f, 0.96f, 0.98f)));
+    sh->setUniform("u_edge_color", unpackColor(sp.edge_color, QVector3D(1.0f, 1.0f, 1.0f)));
 
     // MiauLiquidGlass uniforms
     sh->setUniform("u_bevel", sp.bevel);

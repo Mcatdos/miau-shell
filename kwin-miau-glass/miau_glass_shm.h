@@ -34,8 +34,8 @@ struct MiauSurfaceParams {
     float saturation;
     float tint;
     float ior;
-    float pad0;
-    float pad1;
+    float glass_color; // 0xRRGGBB + 1; 0 = keep the shader's own color
+    float edge_color;
 };
 
 struct MiauYoshukeParams {

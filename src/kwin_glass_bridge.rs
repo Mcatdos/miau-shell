@@ -51,8 +51,9 @@ pub struct MiauSurfaceParams {
     pub saturation: f32,
     pub tint: f32,
     pub ior: f32,
-    pub pad0: f32,
-    pub pad1: f32,
+    /// `theme::Rgb::packed`; 0 (older shell) keeps the colors built into the shader.
+    pub glass_color: f32,
+    pub edge_color: f32,
 }
 
 #[repr(C)]
@@ -230,7 +231,10 @@ fn flush_rects(w: &mut ShmWriter) {
         let mut out_idx = 0usize;
         for r in &w.slots {
             if r.win_id != WIN_NONE && r.alpha > 0.005 {
-                shm.rects[out_idx] = *r;
+                shm.rects[out_idx] = MiauGlassRect {
+                    radius: crate::theme::radius(r.radius),
+                    ..*r
+                };
                 out_idx += 1;
             }
         }
@@ -316,12 +320,14 @@ pub fn sync_config(cfg: &ShellConfig) {
                     saturation: t.saturation,
                     tint: t.tint,
                     ior: t.ior,
-                    pad0: 0.0,
-                    pad1: 0.0,
+                    glass_color: cfg.theme.glass(cfg.dark).packed(),
+                    edge_color: cfg.theme.edge.packed(),
                 };
             } else {
                 shm.surfaces[i] = MiauSurfaceParams {
                     use_liquid: 0,
+                    glass_color: cfg.theme.glass(cfg.dark).packed(),
+                    edge_color: cfg.theme.edge.packed(),
                     ..Default::default()
                 };
             }
@@ -352,6 +358,8 @@ pub fn sync_config(cfg: &ShellConfig) {
         };
 
         shm.seq.store((s.wrapping_add(2)) & !1, Ordering::Release);
+        // The corner radius depends on the theme too
+        flush_rects(w);
     });
 }
 

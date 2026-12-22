@@ -286,7 +286,7 @@ impl GlassPanel {
                     let o = opts_v.get();
                     make_key(
                         s.visual_version,
-                        o.radius,
+                        crate::theme::radius(o.radius),
                         s.config.live_backdrop_enabled,
                         s.config.glass_engine,
                         drag_v.get(),
@@ -303,7 +303,7 @@ impl GlassPanel {
                     let engine = st.config.glass_engine;
                     let ver = make_key(
                         st.visual_version,
-                        o.radius,
+                        crate::theme::radius(o.radius),
                         st.config.live_backdrop_enabled,
                         engine,
                         is_drag,
@@ -348,7 +348,7 @@ impl GlassPanel {
                                 py,
                                 w as u32,
                                 h as u32,
-                                o.radius,
+                                crate::theme::radius(o.radius),
                                 &yosh_cfg,
                                 veil,
                                 dark,
@@ -363,7 +363,7 @@ impl GlassPanel {
                                 py,
                                 w as u32,
                                 h as u32,
-                                o.radius,
+                                crate::theme::radius(o.radius),
                                 lg_type.as_ref(),
                                 veil,
                                 0.94,
@@ -378,7 +378,7 @@ impl GlassPanel {
                             render_yoshuke_glass_overlay(
                                 w as u32,
                                 h as u32,
-                                o.radius,
+                                crate::theme::radius(o.radius),
                                 &yosh_cfg,
                                 veil,
                                 dark,
@@ -389,7 +389,7 @@ impl GlassPanel {
                             render_optical_glass_overlay(
                                 w as u32,
                                 h as u32,
-                                o.radius,
+                                crate::theme::radius(o.radius),
                                 lg_type.as_ref(),
                                 veil,
                                 dark,
@@ -415,7 +415,7 @@ impl GlassPanel {
                                 py,
                                 w as u32,
                                 h as u32,
-                                o.radius,
+                                crate::theme::radius(o.radius),
                                 &yosh_cfg,
                                 veil,
                                 dark,
@@ -430,7 +430,7 @@ impl GlassPanel {
                                 py,
                                 w as u32,
                                 h as u32,
-                                o.radius,
+                                crate::theme::radius(o.radius),
                                 lg_type.as_ref(),
                                 veil,
                                 1.0,
@@ -546,12 +546,13 @@ impl GlassPanel {
             }
         };
 
-        let radius_css = if o.radius < 0.0 {
+        let radius = crate::theme::radius(o.radius);
+        let radius_css = if radius < 0.0 {
             "9999px".to_string()
-        } else if o.radius <= 0.1 {
+        } else if radius <= 0.1 {
             "0px".to_string()
         } else {
-            format!("{}px", o.radius.round() as i32)
+            format!("{}px", radius.round() as i32)
         };
 
         let css = if blur_on {
@@ -572,6 +573,16 @@ impl GlassPanel {
                  }}\n",
                 self.css_class, radius_css
             )
+        };
+        // Optional line around the panel, in the color of the theme
+        let strength = self.state.borrow().config.theme.edge_strength;
+        let css = if strength > 0.01 {
+            format!(
+                "{css}.{} {{ outline: 1px solid alpha(var(--edge), {strength:.2}); outline-offset: -1px; }}\n",
+                self.css_class
+            )
+        } else {
+            css
         };
         self.css_provider.load_from_string(&css);
         self.surface_widget.queue_draw();

@@ -1,3 +1,4 @@
+use crate::theme::Theme;
 use crate::wallpaper::{BackdropPyramid, ImageBuf, RgbBuf};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -543,6 +544,9 @@ pub struct ShellConfig {
     pub dock_sections: DockSectionsConfig,
     #[serde(default)]
     pub config_version: u32,
+    pub theme: Theme,
+    pub theme_from_wallpaper: bool,
+    pub saved_themes: Vec<Theme>,
 }
 
 impl Default for ShellConfig {
@@ -578,6 +582,9 @@ impl Default for ShellConfig {
             secondary_dock: SecondaryDockConfig::default(),
             dock_sections: DockSectionsConfig::default(),
             config_version: 11,
+            theme: Theme::default(),
+            theme_from_wallpaper: false,
+            saved_themes: Vec::new(),
         }
     }
 }
@@ -738,30 +745,17 @@ impl ShellConfig {
 
     /// Veil tint RGBA (`0.0..=1.0`) matching `Glass.veil(material)`.
     pub fn veil_rgba(&self, material: GlassMaterial) -> [f32; 4] {
+        let [r, g, b] = self.theme.glass(self.dark).to_f32();
         let k = self.intensity;
-        match material {
-            GlassMaterial::Thin => {
-                if self.dark {
-                    [0.0, 0.0, 0.0, (0.24 * k).clamp(0.0, 1.0)]
-                } else {
-                    [1.0, 1.0, 1.0, (0.16 * k).clamp(0.0, 1.0)]
-                }
-            }
-            GlassMaterial::Chrome => {
-                if self.dark {
-                    [0.0, 0.0, 0.0, (0.30 * k).clamp(0.0, 1.0)]
-                } else {
-                    [1.0, 1.0, 1.0, (0.24 * k).clamp(0.0, 1.0)]
-                }
-            }
-            GlassMaterial::Regular => {
-                if self.dark {
-                    [28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 0.68]
-                } else {
-                    [246.0 / 255.0, 246.0 / 255.0, 248.0 / 255.0, 0.62]
-                }
-            }
-        }
+        let alpha = match (material, self.dark) {
+            (GlassMaterial::Thin, true) => 0.24 * k,
+            (GlassMaterial::Thin, false) => 0.16 * k,
+            (GlassMaterial::Chrome, true) => 0.30 * k,
+            (GlassMaterial::Chrome, false) => 0.24 * k,
+            (GlassMaterial::Regular, true) => 0.68,
+            (GlassMaterial::Regular, false) => 0.62,
+        };
+        [r, g, b, alpha.clamp(0.0, 1.0)]
     }
 }
 
@@ -1657,9 +1651,9 @@ pub fn render_optical_glass_overlay(
     // Base glass tint color (richer dark obsidian-slate in dark mode, clean pearl-white in light mode)
     let base_rgb: [f32; 3] = if dark {
         [
-            veil_rgba[0] * 0.55 + 0.045,
-            veil_rgba[1] * 0.55 + 0.062,
-            veil_rgba[2] * 0.55 + 0.098,
+            veil_rgba[0],
+            veil_rgba[1],
+            veil_rgba[2],
         ]
     } else {
         [
@@ -1945,9 +1939,9 @@ pub fn render_yoshuke_panel_scaled(
     let chroma = cfg.chroma_strength.clamp(0.0, 1.0);
     let tint_rgb = if dark {
         [
-            veil_rgba[0] * 0.45 + 0.04,
-            veil_rgba[1] * 0.45 + 0.05,
-            veil_rgba[2] * 0.45 + 0.08,
+            veil_rgba[0],
+            veil_rgba[1],
+            veil_rgba[2],
         ]
     } else {
         [
@@ -2096,9 +2090,9 @@ pub fn render_yoshuke_glass_overlay(
 
     let tint_rgb = if dark {
         [
-            veil_rgba[0] * 0.40 + 0.035,
-            veil_rgba[1] * 0.40 + 0.045,
-            veil_rgba[2] * 0.40 + 0.068,
+            veil_rgba[0],
+            veil_rgba[1],
+            veil_rgba[2],
         ]
     } else {
         [

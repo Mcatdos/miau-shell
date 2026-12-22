@@ -133,6 +133,10 @@ impl AppState {
             screen_h,
             primary_wall.as_deref(),
         ));
+        if config.theme_from_wallpaper {
+            let (accent, tint) = crate::theme::from_wallpaper(&backdrop.sharp);
+            (config.theme.accent, config.theme.tint) = (accent, tint);
+        }
         let window_tracker = WindowTracker::start();
         let (_, open_windows) = window_tracker.snapshot();
 
@@ -219,9 +223,18 @@ impl AppState {
             wall.as_deref(),
         ));
         self.disp_cache.clear();
+        self.follow_wallpaper_colors();
         self.visual_version += 1;
         self.wallpaper_version += 1;
         trim_heap();
+    }
+
+    /// Takes the colors from the wallpaper, if the user wants that.
+    pub fn follow_wallpaper_colors(&mut self) {
+        if self.config.theme_from_wallpaper {
+            let (accent, tint) = crate::theme::from_wallpaper(&self.backdrop.sharp);
+            (self.config.theme.accent, self.config.theme.tint) = (accent, tint);
+        }
     }
 
     /// Sets or clears an independent wallpaper for a specific monitor connector (e.g. "eDP-1", "HDMI-A-1").
@@ -248,6 +261,7 @@ impl AppState {
                 wall.as_deref(),
             ));
         }
+        self.follow_wallpaper_colors();
         self.visual_version += 1;
         self.wallpaper_version += 1;
         trim_heap();
@@ -438,6 +452,7 @@ pub fn schedule_config_save(state: &SharedState) {
 }
 
 pub fn notify_visual_change(state: &SharedState) {
+    crate::theme::apply(&state.borrow().config.theme);
     crate::kwin_glass_bridge::sync_config(&state.borrow().config);
     state.borrow_mut().visual_version += 1;
     let callbacks: Vec<Rc<dyn Fn()>> = state.borrow().on_change.clone();

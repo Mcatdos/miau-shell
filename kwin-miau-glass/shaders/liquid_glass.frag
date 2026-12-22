@@ -18,6 +18,8 @@ uniform float u_alpha;         // overall alpha 0..1
 uniform int   u_engine;        // 0 = MiauLiquidGlass, 1 = Yoshuke123
 uniform int   u_use_liquid;    // 1 = liquid refraction, 0 = classic frosted
 uniform int   u_dark;          // 1 = dark veil, 0 = light veil
+uniform vec3  u_glass_color;  // tint of the glass
+uniform vec3  u_edge_color;   // reflections on the rim
 uniform float u_passthrough;   // tint opacity 0.02..0.92
 
 // MiauLiquidGlass uniforms
@@ -174,7 +176,7 @@ void main() {
     float r = clamp(u_radius, 0.0, minHalf);
 
     // Base glass veil color
-    vec3 veilRgb = (u_dark != 0) ? vec3(0.075, 0.095, 0.145) : vec3(0.95, 0.96, 0.98);
+    vec3 veilRgb = u_glass_color;
 
     // =========================================================================
     // ENGINE 1: Liquid Glass de yoshuke123 (ryohsuke1231/liquid-glass)
@@ -260,7 +262,7 @@ void main() {
                          * mix(1.0, 0.55, edgeBand) * u_y_sheen;
         float addedLight = finalRim + specLight + edgeBand * 0.01 + sheenLight;
 
-        vec3 lit = baseColor + vec3(addedLight) - baseColor * addedLight;
+        vec3 lit = mix(baseColor, u_edge_color, clamp(addedLight, 0.0, 1.0));
         float maxC = max(lit.r, max(lit.g, lit.b));
         if (maxC > 1.0) lit /= maxC;
         lit = max(lit, 0.0);
@@ -286,7 +288,7 @@ void main() {
         vec3 col = mix(bg, veilRgb, clamp(u_passthrough * 0.72, 0.04, 0.72));
         if (-d <= 1.35) {
             float diag = clamp(((localP.x / (2.0 * b.x) + 0.5) + (localP.y / (2.0 * b.y) + 0.5)) * 0.5, 0.0, 1.0);
-            col = mix(col, vec3(1.0), clamp(0.45 * (1.0 - diag * 0.65), 0.1, 0.5));
+            col = mix(col, u_edge_color, clamp(0.45 * (1.0 - diag * 0.65), 0.1, 0.5));
         }
         float outA = aa * u_alpha;
         fragColor = vec4(col * outA, outA);
@@ -362,7 +364,7 @@ void main() {
     float primarySpec = pow(max(lightDot, 0.0), 2.2) * rimBand * u_specular * 0.75;
     float bounceSpec  = pow(max(-lightDot, 0.0), 2.5) * rimBand * u_specular * 0.26;
     float spec = clamp(primarySpec + bounceSpec, 0.0, 1.0);
-    col = clamp(col + vec3(spec) - col * spec, 0.0, 1.0);
+    col = clamp(mix(col, u_edge_color, spec), 0.0, 1.0);
 
     float outA = aa * u_alpha;
     col = clamp(col + ditherLSB(px), 0.0, 1.0);
