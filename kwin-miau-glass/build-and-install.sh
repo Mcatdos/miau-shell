@@ -126,15 +126,19 @@ reload_effect() {
     qdbus6 org.kde.KWin /Effects loadEffect miau_liquid_glass >/dev/null 2>&1 || true
 }
 
-# Reloads live when it is safe and prints what the user should know.
+# Reloads live when it is possible and prints what the user should know. KWin never unloads a plugin
+# library: once it has loaded one, "reloading" the effect runs the old code until the next login.
 activate_for_session() {
-    if [[ "$(running_kwin_version)" == "$KWIN_VER" ]]; then
+    if [[ "$HAD_PLUGIN" == 0 && "$(running_kwin_version)" == "$KWIN_VER" ]]; then
         reload_effect
         echo "Plugin nativo de KWin recompilado y activado para KWin $KWIN_VER."
     else
-        echo "Plugin recompilado para KWin $KWIN_VER. Se activará al cerrar sesión y volver a entrar."
+        echo "Plugin instalado para KWin $KWIN_VER. Cierra sesión y vuelve a entrar para usar la versión nueva."
     fi
 }
+
+HAD_PLUGIN=0
+[[ -e "$INSTALL_DIR/miau_liquid_glass.so" ]] && HAD_PLUGIN=1
 
 # 4. Install (works directly when invoked by pacman hook as root, or via pkexec from user session)
 if [[ "$EUID" -eq 0 ]]; then
@@ -146,7 +150,7 @@ if [[ "$EUID" -eq 0 ]]; then
         uid="${uid_dir##*/}"
         user="$(id -nu "$uid" 2>/dev/null || true)"
         [[ -n "$user" && -S "$uid_dir/bus" ]] || continue
-        runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$uid_dir/bus" KWIN_VER="$KWIN_VER" \
+        runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$uid_dir/bus" KWIN_VER="$KWIN_VER" HAD_PLUGIN="$HAD_PLUGIN" \
             bash -c "$(declare -f running_kwin_version reload_effect activate_for_session)"'
                 notify-send -a "MiauShell" "Liquid Glass GPU actualizado" "$(activate_for_session)"
             ' >/dev/null 2>&1 || true
