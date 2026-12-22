@@ -13,6 +13,7 @@ mod liquid_glass;
 mod notifications;
 mod overflow_drawer;
 mod plasma_import;
+mod popup;
 mod plasmoids;
 mod quick_panel;
 mod settings;
@@ -25,6 +26,7 @@ mod window_preview;
 mod windows;
 
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
@@ -1417,12 +1419,7 @@ fn main() {
     // so temporary decoded images/buffers return immediately via munmap(), and trim eagerly.
     state::configure_low_ram_allocator();
 
-    // Use GTK4's lightweight OpenGL GPU renderer ("gl", NOT Vulkan):
-    // gives locked 60 FPS scrolling, dragging, and backdrop-filter blur on Intel UHD
-    // while saving ~45 MiB compared to Vulkan! Override via GSK_RENDERER if desired.
-    if std::env::var_os("GSK_RENDERER").is_none() {
-        std::env::set_var("GSK_RENDERER", "gl");
-    }
+    state::choose_renderer();
 
     let app = gtk4::Application::builder().application_id(APP_ID).build();
 
@@ -1586,6 +1583,31 @@ fn main() {
                 }
             })
         };
+
+        // Opens a panel from outside, e.g. for a custom keyboard shortcut in System Settings:
+        //   gapplication action dev.obed.MiauShell panel "'audio'"
+        {
+            let act = gio::SimpleAction::new("panel", Some(glib::VariantTy::STRING));
+            let qp = quick_panel.clone();
+            let cb = clipboard_popup.clone();
+            let tl = on_toggle_launcher.clone();
+            let st_a = shared.clone();
+            act.connect_activate(move |_, param| {
+                let mid = st_a.borrow().screen_w as i32 / 2;
+                let tab = match param.and_then(|p| p.str()) {
+                    Some("launcher") => return tl(),
+                    Some("clipboard") => return cb.toggle_centered(),
+                    Some("audio") => quick_panel::QuickTab::Audio,
+                    Some("network") => quick_panel::QuickTab::Network,
+                    Some("power") => quick_panel::QuickTab::Power,
+                    Some("bluetooth") => quick_panel::QuickTab::Bluetooth,
+                    Some("notifications") => quick_panel::QuickTab::Notifications,
+                    _ => return,
+                };
+                qp.toggle_at(tab, mid);
+            });
+            app.add_action(&act);
+        }
 
         let desktop_win = desktop::build_desktop(
             app,

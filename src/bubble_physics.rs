@@ -328,6 +328,32 @@ impl BubbleDragHandle {
         self.fixed.move_(&self.panel, x, y);
     }
 
+    /// New size and resting place for a panel whose content changed. It jumps there at once, so the
+    /// edge that rests on the taskbar never moves; an entrance in progress continues from it.
+    pub fn reshape(&self, x: f64, y: f64, w: f64, h: f64) {
+        let (cx, cy, sx, sy, rot) = {
+            let Ok(mut st) = self.motion.try_borrow_mut() else {
+                return;
+            };
+            if st.holding {
+                return;
+            }
+            st.cur_x += x - st.target_x;
+            st.cur_y += y - st.target_y;
+            (st.target_x, st.target_y) = (x, y);
+            (st.w, st.h) = (w, h);
+            if !st.anim_running {
+                (st.cur_x, st.cur_y) = (x, y);
+            }
+            (st.cur_x, st.cur_y, st.sx, st.sy, st.rot)
+        };
+        self.pos.set((cx, cy));
+        self.apply_transform(cx, cy, w, h, sx, sy, rot);
+        if let Some(cb) = self.on_frame_pos.borrow().as_ref().cloned() {
+            cb(cx, cy, w, h, sx, sy, rot);
+        }
+    }
+
     /// Smoothly glides the panel to `(nx, ny)` with soap-bubble physics (e.g. "Centrar" button!).
     pub fn glide_to(&self, nx: f64, ny: f64, w: f64, h: f64) {
         let start_loop = {

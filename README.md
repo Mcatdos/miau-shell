@@ -27,3 +27,10 @@ El efecto nativo de KWin se compila contra tu versión exacta de KWin:
 ./kwin-miau-glass/build-and-install.sh
 ```
 Compila con tu usuario y pide la contraseña (`pkexec`) solo para instalar. También deja un *hook* de pacman que lo recompila cuando KWin se actualiza, usando una copia del código propiedad de root en `/usr/share/miau-shell/kwin-miau-glass`. Si lo instalaste con la versión 0.23.0 o anterior, vuelve a ejecutarlo una vez: el *hook* antiguo ejecutaba como root un script de tu carpeta personal.
+
+## Atajos para los paneles
+Cada panel se puede abrir desde fuera, por ejemplo con un atajo personalizado en Preferencias del sistema:
+```bash
+gapplication action dev.obed.MiauShell panel "'audio'"
+```
+Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications` y `clipboard`.

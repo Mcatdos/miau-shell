@@ -31,6 +31,12 @@ MiauLiquidGlassEffect::MiauLiquidGlassEffect()
     connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
         m_glassItems.erase(w);
     });
+    // The shell animates its own panels. Glide, Scale or Fade would paint them into an empty offscreen
+    // buffer while they open, and the glass, which samples what is behind, would come out black.
+    connect(effects, &EffectsHandler::windowAdded, this, &MiauLiquidGlassEffect::claimAnimations);
+    for (EffectWindow *w : effects->stackingOrder()) {
+        claimAnimations(w);
+    }
     connect(effects, &EffectsHandler::viewRemoved, this, [this](RenderView *view) {
         m_paintedGlass.erase(view);
     });
@@ -100,6 +106,20 @@ bool MiauLiquidGlassEffect::readSnapshot(MiauGlassShm &out) const
     }
     return out.magic == MIAU_GLASS_MAGIC && out.version == MIAU_GLASS_VERSION
         && out.enabled != 0 && out.owner_pid > 0 && out.rect_count > 0;
+}
+
+void MiauLiquidGlassEffect::claimAnimations(EffectWindow *w)
+{
+    MiauGlassShm snap{};
+    if (!w || !ensureShmMapped() || !readSnapshot(snap) || w->pid() != snap.owner_pid) {
+        return;
+    }
+    const Window *kw = w->window();
+    if (w->isDock() || (kw && (kw->layer() == OverlayLayer || kw->layer() == BelowLayer))) {
+        const QVariant self = QVariant::fromValue(static_cast<void *>(this));
+        w->setData(WindowAddedGrabRole, self);
+        w->setData(WindowClosedGrabRole, self);
+    }
 }
 
 // Area sampled by renderGlassRect(), in global logical coordinates: scaled, rotated, plus margin.

@@ -160,7 +160,7 @@ impl DesktopApp {
 
         // Run in a short-lived thread that reaps the helper process cleanly (0 zombies!)
         std::thread::spawn(move || {
-            let ok = Command::new("systemd-run")
+            let ok = crate::state::user_command("systemd-run")
                 .args([
                     "--user",
                     "--scope",
@@ -181,7 +181,7 @@ impl DesktopApp {
                 .unwrap_or(false);
 
             if !ok {
-                let _ = Command::new("sh")
+                let _ = crate::state::user_command("sh")
                     .arg("-c")
                     .arg(format!("setsid -f {} >/dev/null 2>&1", final_cmd))
                     .stdin(Stdio::null())

@@ -257,17 +257,13 @@ pub fn make_tray_icon_widget(item: &TrayItem, size: i32) -> gtk4::Image {
     }
     if !item.icon_name.is_empty() {
         if Path::new(&item.icon_name).is_file() {
-            let img = gtk4::Image::from_file(&item.icon_name);
-            img.set_pixel_size(size);
-            return img;
+            return crate::icons::make_themed_icon(&item.icon_name, size);
         }
         if !item.icon_theme_path.is_empty() {
             for ext in ["svg", "png"] {
                 let candidate = format!("{}/{}.{}", item.icon_theme_path, item.icon_name, ext);
                 if Path::new(&candidate).is_file() {
-                    let img = gtk4::Image::from_file(&candidate);
-                    img.set_pixel_size(size);
-                    return img;
+                    return crate::icons::make_themed_icon(&candidate, size);
                 }
             }
         }

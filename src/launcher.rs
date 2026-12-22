@@ -12,7 +12,6 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
-use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -473,7 +472,7 @@ pub fn build_launcher(
 
         // Update recycled children in-place (ZERO new widgets allocated!)
         if let Some(img) = tile.first_child().and_downcast::<gtk4::Image>() {
-            apply_icon_fast(&img, &app_entry.icon);
+            crate::icons::set_icon(&img, &app_entry.icon, img.pixel_size());
             if let Some(lbl) = img.next_sibling().and_downcast::<gtk4::Label>() {
                 if is_pinned {
                     lbl.set_text(&format!("★ {}", app_entry.name));
@@ -1052,16 +1051,6 @@ fn show_session_menu(menu: &GlassContextMenu, launcher: &gtk4::Window, x: i32, y
         });
     }
     menu.show_at(x, y, false, entries);
-}
-
-fn apply_icon_fast(img: &gtk4::Image, icon_name: &str) {
-    if !icon_name.is_empty() && Path::new(icon_name).is_file() {
-        img.set_from_file(Some(icon_name));
-    } else if !icon_name.is_empty() {
-        img.set_icon_name(Some(icon_name));
-    } else {
-        img.set_icon_name(Some("application-x-executable"));
-    }
 }
 
 fn compute_safe_pos(state: &SharedState) -> (f64, f64) {

@@ -1,11 +1,11 @@
-use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
-use crate::glass_panel::{GlassPanel, GlassPanelOptions};
-use crate::state::{sync_dock_overlay, trim_heap, SharedState};
+use crate::glass_panel::GlassPanelOptions;
+use crate::kwin_glass_bridge as kwin;
+use crate::popup::{Popup, PopupSpec};
+use crate::state::{sync_dock_overlay, SharedState};
 use chrono::Local;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use image::ImageReader;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -579,10 +579,7 @@ impl ClipFilter {
 
 #[derive(Clone)]
 pub struct ClipboardPopup {
-    win: gtk4::Window,
-    backdrop_catcher: gtk4::Box,
-    glass: GlassPanel,
-    bubble: BubbleDragHandle,
+    popup: Popup,
     list_box: gtk4::Box,
     count_lbl: gtk4::Label,
     search_entry: gtk4::SearchEntry,
@@ -591,8 +588,6 @@ pub struct ClipboardPopup {
     query: Rc<RefCell<String>>,
     manager: ClipboardManager,
     state: SharedState,
-    anchor: Rc<Cell<(i32, i32)>>,
-    just_opened: Rc<Cell<bool>>,
     last_rendered_ver: Rc<Cell<u64>>,
 }
 
@@ -603,78 +598,9 @@ impl ClipboardPopup {
         monitor: Option<&gdk::Monitor>,
         manager: ClipboardManager,
     ) -> Self {
-        let (init_sw, init_sh, init_dock) = {
-            let st = state.borrow();
-            (
-                st.screen_w as i32,
-                st.screen_h as i32,
-                st.dock_reserved_bottom.max(56),
-            )
-        };
-
-        let win = gtk4::Window::builder()
-            .application(app)
-            .title("MiauShell Portapapeles")
-            .decorated(false)
-            .default_width(init_sw)
-            .default_height((init_sh - init_dock).max(200))
-            .build();
-        win.set_hide_on_close(true);
-        win.add_css_class("transparent-window");
-
-        if gtk4_layer_shell::is_supported() {
-            win.init_layer_shell();
-            if let Some(m) = monitor {
-                win.set_monitor(Some(m));
-            }
-            win.set_namespace(Some("miau-clipboard"));
-            win.set_layer(Layer::Overlay);
-            win.set_anchor(Edge::Top, true);
-            win.set_anchor(Edge::Bottom, true);
-            win.set_anchor(Edge::Left, true);
-            win.set_anchor(Edge::Right, true);
-            win.set_margin(Edge::Bottom, init_dock);
-            win.set_exclusive_zone(-1);
-            win.set_keyboard_mode(KeyboardMode::OnDemand);
-        }
-
-        let anchor = Rc::new(Cell::new((760i32, 160i32)));
-        let just_opened = Rc::new(Cell::new(false));
         let active_filter = Rc::new(Cell::new(ClipFilter::All));
         let query = Rc::new(RefCell::new(String::new()));
         let last_rendered_ver = Rc::new(Cell::new(0u64));
-
-        let fixed = gtk4::Fixed::new();
-        fixed.set_hexpand(true);
-        fixed.set_vexpand(true);
-
-        // Zero-RAM CSS click-catcher behind panel -> instant click-outside dismiss!
-        let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        backdrop_catcher.add_css_class("launcher-click-catcher");
-        backdrop_catcher.set_size_request(init_sw, (init_sh - init_dock).max(200));
-        {
-            let outside = gtk4::GestureClick::new();
-            outside.set_button(0);
-            let win_o = win.clone();
-            outside.connect_pressed(move |g, _, _, _| {
-                g.set_state(gtk4::EventSequenceState::Claimed);
-                win_o.set_visible(false);
-            });
-            backdrop_catcher.add_controller(outside);
-        }
-        fixed.put(&backdrop_catcher, 0.0, 0.0);
-
-        let glass = {
-            let anc_fb = anchor.clone();
-            GlassPanel::new(
-                state.clone(),
-                GlassPanelOptions::popup(20.0),
-                Some(Rc::new(move |_w, _h| {
-                    let (px, py) = anc_fb.get();
-                    (px as f32, py as f32)
-                })),
-            )
-        };
 
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         root.add_css_class("qp-shell");
@@ -736,80 +662,34 @@ impl ClipboardPopup {
         scroll.add_css_class("qp-scroll");
         root.append(&scroll);
 
-        glass.set_content(&root);
-        fixed.put(&glass.overlay, 760.0, 160.0);
-        win.set_child(Some(&fixed));
-
-        // VSync 60/120 FPS soap-bubble drag physics (grab top header, leaving "Limpiar" button free!)
-        let bubble = {
-            let st_b = state.clone();
-            let anc_s = anchor.clone();
-            let glass_d = glass.clone();
-            let glass_f = glass.clone();
-            let glass_s = glass.clone();
-            let st_s = state.clone();
-            BubbleDragHandle::attach(
-                &fixed,
-                &glass.overlay,
-                (760.0, 160.0),
-                BubblePhysicsTuning::popup(),
-                move || {
-                    let st = st_b.borrow();
-                    (
-                        st.screen_w as f64,
-                        (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(240.0),
-                    )
-                },
-                |x, y, cx, cy, pw, _ph| {
-                    x >= cx && x <= cx + (pw - 86.0).max(160.0) && y >= cy && y <= cy + 56.0
-                },
-                Some(Rc::new(move || {
-                    glass_d.set_dragging(true);
-                })),
-                Some(Rc::new(move |cx, cy, w, h, sx, sy, rot| {
-                    glass_f.update_drag_pos(cx, cy);
-                    crate::kwin_glass_bridge::set_panel_rect(
-                        crate::kwin_glass_bridge::SLOT_CLIPBOARD,
-                        crate::kwin_glass_bridge::WIN_CLIPBOARD,
-                        2,
-                        cx as f32,
-                        cy as f32,
-                        w as f32,
-                        h as f32,
-                        22.0,
-                        sx as f32,
-                        sy as f32,
-                        rot as f32,
-                        1.0,
-                    );
-                })),
-                Some(Rc::new(move |nx, ny| {
-                    anc_s.set((nx.round() as i32, ny.round() as i32));
-                    glass_s.set_dragging(false);
-                    if !st_s.borrow().use_live_gpu_blur() {
-                        glass_s.clear_cache();
-                        glass_s.queue_draw();
-                    }
-                })),
-            )
-        };
+        let window = Popup::new(
+            app,
+            &state,
+            monitor,
+            PopupSpec {
+                title: "MiauShell Portapapeles",
+                namespace: "miau-clipboard",
+                slot: kwin::SLOT_CLIPBOARD,
+                win_id: kwin::WIN_CLIPBOARD,
+                glass: GlassPanelOptions::popup(20.0),
+                // The header, leaving its "Limpiar" button free
+                drag_zone: |x, y, w, _| y <= 56.0 && x <= w - 86.0,
+                strict_focus: false,
+            },
+            &root,
+        );
 
         let popup = Self {
-            win: win.clone(),
-            backdrop_catcher,
-            glass: glass.clone(),
-            bubble,
+            popup: window.clone(),
             list_box: list_box.clone(),
-            count_lbl: count_lbl.clone(),
+            count_lbl,
             search_entry: search_entry.clone(),
             filter_btns: filter_btns.clone(),
-            active_filter: active_filter.clone(),
-            query: query.clone(),
-            manager: manager.clone(),
+            active_filter,
+            query,
+            manager,
             state: state.clone(),
-            anchor: anchor.clone(),
-            just_opened: just_opened.clone(),
-            last_rendered_ver: last_rendered_ver.clone(),
+            last_rendered_ver,
         };
 
         // Wire filter buttons
@@ -849,76 +729,20 @@ impl ClipboardPopup {
             });
         }
 
-        // Escape dismisses
-        {
-            let key_ctrl = gtk4::EventControllerKey::new();
-            let w_k = win.clone();
-            key_ctrl.connect_key_pressed(move |_, key, _, _| {
-                if key == gdk::Key::Escape {
-                    w_k.set_visible(false);
-                    return glib::Propagation::Stop;
+        window.connect_visibility(move |open| {
+            state.borrow_mut().clipboard_visible = open;
+            sync_dock_overlay(&state);
+            if !open {
+                while let Some(c) = list_box.first_child() {
+                    list_box.remove(&c);
                 }
-                glib::Propagation::Proceed
-            });
-            win.add_controller(key_ctrl);
-        }
-
-        // Dismiss on outside focus loss
-        {
-            let jo = just_opened.clone();
-            let app_c = app.clone();
-            win.connect_is_active_notify(move |w| {
-                if !w.is_active() && !jo.get() && w.is_visible() {
-                    let w2 = w.clone();
-                    let jo2 = jo.clone();
-                    let app2 = app_c.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(60), move || {
-                        if !w2.is_visible() || jo2.get() || w2.is_active() {
-                            return;
-                        }
-                        let other_shell_active = app2
-                            .windows()
-                            .iter()
-                            .any(|aw| aw != &w2 && aw.is_active());
-                        if !other_shell_active {
-                            w2.set_visible(false);
-                        }
-                    });
-                }
-            });
-        }
-
-        // Track visibility for dock overlay elevation + destroy cards/image textures on hide -> 0 UI RAM!
-        {
-            let st_s = state.clone();
-            win.connect_show(move |_| {
-                st_s.borrow_mut().clipboard_visible = true;
-                sync_dock_overlay(&st_s);
-            });
-        }
-        {
-            let lb_h = list_box.clone();
-            let g_h = glass.clone();
-            let st_h = state.clone();
-            let bub_h = popup.bubble.clone();
-            win.connect_hide(move |_| {
-                bub_h.cancel_anim();
-                st_h.borrow_mut().clipboard_visible = false;
-                crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_CLIPBOARD);
-                sync_dock_overlay(&st_h);
-                while let Some(c) = lb_h.first_child() {
-                    lb_h.remove(&c);
-                }
-                g_h.set_dragging(false);
-                g_h.clear_cache();
-                trim_heap();
-            });
-        }
+            }
+        });
 
         // Live refresh ONLY while popup is visible (zero overhead while hidden!)
         {
             let p_tick = popup.clone();
-            let w_weak = win.downgrade();
+            let w_weak = window.win.downgrade();
             glib::timeout_add_local(Duration::from_millis(450), move || {
                 let Some(w) = w_weak.upgrade() else {
                     return glib::ControlFlow::Break;
@@ -933,106 +757,29 @@ impl ClipboardPopup {
             });
         }
 
-        // Follow monitor & theme changes
-        {
-            let w_m = win.clone();
-            let w_v = win.clone();
-            let g_v = glass.clone();
-            let st_v = state.clone();
-            let mut st = state.borrow_mut();
-            st.on_monitor_change.push(Rc::new(move |mon| {
-                if gtk4_layer_shell::is_supported() {
-                    w_m.set_visible(false);
-                    w_m.set_monitor(Some(mon));
-                }
-            }));
-            st.on_change.push(Rc::new(move || {
-                let dark = st_v.borrow().config.dark;
-                if dark {
-                    w_v.remove_css_class("light-glass-text");
-                } else {
-                    w_v.add_css_class("light-glass-text");
-                }
-                g_v.sync_style();
-            }));
-        }
-
         popup
     }
 
     pub fn hide(&self) {
-        self.win.set_visible(false);
+        self.popup.hide();
     }
 
-    pub fn toggle_at(&self, anchor_x: i32, anchor_y_bottom: i32) {
-        if self.win.is_visible() {
-            self.win.set_visible(false);
+    pub fn toggle_at(&self, anchor_x: i32) {
+        if self.popup.is_visible() {
+            self.hide();
             return;
         }
-        self.show_at(anchor_x, anchor_y_bottom);
-    }
-
-    /// Toggles the clipboard history popup centered cleanly above the taskbar (triggered by `Win + V`!).
-    pub fn toggle_centered(&self) {
-        if self.win.is_visible() {
-            self.win.set_visible(false);
-            return;
-        }
-        let (sw, sh, dock_res) = {
-            let st = self.state.borrow();
-            (
-                st.screen_w as i32,
-                st.screen_h as i32,
-                st.dock_reserved_bottom.max(56),
-            )
-        };
-        self.show_at(sw / 2, sh - dock_res - 8);
-    }
-
-    pub fn show_at(&self, anchor_x: i32, _anchor_y_bottom: i32) {
-        let (sw, sh, dock_res, dark) = {
-            let st = self.state.borrow();
-            (
-                st.screen_w as i32,
-                st.screen_h as i32,
-                st.dock_reserved_bottom.max(56),
-                st.config.dark,
-            )
-        };
-        if dark {
-            self.win.remove_css_class("light-glass-text");
-        } else {
-            self.win.add_css_class("light-glass-text");
-        }
-
-        let usable_h = (sh - dock_res).max(240);
-        if gtk4_layer_shell::is_supported() {
-            self.win.set_margin(Edge::Bottom, dock_res);
-            self.win.set_keyboard_mode(KeyboardMode::OnDemand);
-        }
-        self.backdrop_catcher.set_size_request(sw, usable_h);
-
-        self.just_opened.set(true);
-        let jo = self.just_opened.clone();
-        glib::timeout_add_local_once(Duration::from_millis(320), move || {
-            jo.set(false);
-        });
-
         self.search_entry.set_text("");
-        *self.query.borrow_mut() = String::new();
+        self.query.borrow_mut().clear();
         self.rebuild_list();
-
-        let (_, nat) = self.glass.overlay.preferred_size();
-        let pw = nat.width().max(PANEL_W + 28) as f64;
-        let ph = (nat.height().max(220) as f64).min((usable_h - 16) as f64);
-        let x = (anchor_x as f64 - pw * 0.5).clamp(12.0, (sw as f64 - pw - 12.0).max(12.0));
-        let y = (usable_h as f64 - ph - 8.0).clamp(12.0, (usable_h as f64 - ph - 8.0).max(12.0));
-        self.anchor.set((x.round() as i32, y.round() as i32));
-
-        self.glass.sync_style();
-        self.bubble.pop_in_at(x, y, pw, ph);
-        self.win.present();
+        self.popup.open_above_dock(anchor_x);
         self.search_entry.grab_focus();
+    }
+
+    /// Opened with `Win + V`.
+    pub fn toggle_centered(&self) {
+        let middle = self.state.borrow().screen_w as i32 / 2;
+        self.toggle_at(middle);
     }
 
     fn copy_first_visible(&self) {
@@ -1066,11 +813,16 @@ impl ClipboardPopup {
         filtered.sort_by_key(|e| !e.pinned);
         if let Some(first) = filtered.first() {
             self.manager.copy_entry(first.id);
-            self.win.set_visible(false);
+            self.popup.hide();
         }
     }
 
     fn rebuild_list(&self) {
+        self.fill_list();
+        self.popup.refit();
+    }
+
+    fn fill_list(&self) {
         while let Some(c) = self.list_box.first_child() {
             self.list_box.remove(&c);
         }
@@ -1182,10 +934,10 @@ impl ClipboardPopup {
             {
                 let mgr_c = self.manager.clone();
                 let id_c = entry.id;
-                let win_c = self.win.clone();
+                let popup_c = self.popup.clone();
                 copy_btn.connect_clicked(move |_| {
                     mgr_c.copy_entry(id_c);
-                    win_c.set_visible(false);
+                    popup_c.hide();
                 });
             }
             card.append(&copy_btn);
@@ -1216,10 +968,10 @@ impl ClipboardPopup {
             {
                 let mgr_cp = self.manager.clone();
                 let id_cp = entry.id;
-                let win_cp = self.win.clone();
+                let popup_cp = self.popup.clone();
                 copy_pill.connect_clicked(move |_| {
                     mgr_cp.copy_entry(id_cp);
-                    win_cp.set_visible(false);
+                    popup_cp.hide();
                 });
             }
             foot.append(&copy_pill);

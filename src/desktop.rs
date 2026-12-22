@@ -1203,7 +1203,7 @@ fn build_single_desktop_widget(
             open_btn.connect_clicked(move |_| {
                 let p = pid.clone();
                 std::thread::spawn(move || {
-                    let ok = Command::new("systemd-run")
+                    let ok = crate::state::user_command("systemd-run")
                         .args([
                             "--user",
                             "--scope",
@@ -1223,7 +1223,7 @@ fn build_single_desktop_widget(
                         .map(|s| s.success())
                         .unwrap_or(false);
                     if !ok {
-                        let _ = Command::new("sh")
+                        let _ = crate::state::user_command("sh")
                             .args([
                                 "-c",
                                 "setsid -f plasmawindowed \"$1\" >/dev/null 2>&1",

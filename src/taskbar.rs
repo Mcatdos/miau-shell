@@ -423,8 +423,8 @@ pub fn build_taskbar(
             cp_o.hide();
             let (sx, sy) = compute_dock_anchor(&st_o, &win_o, b);
             let cp_cb = cp_o.clone();
-            let on_open_clip: Rc<dyn Fn(i32, i32)> = Rc::new(move |ax, ay| {
-                cp_cb.toggle_at(ax, ay);
+            let on_open_clip: Rc<dyn Fn(i32)> = Rc::new(move |ax| {
+                cp_cb.toggle_at(ax);
             });
             ov_d.toggle_at(
                 sx,
@@ -597,8 +597,8 @@ pub fn build_taskbar(
         let menu_h = ctx_menu.clone();
         net_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_n, &win_n, b);
-            qp.toggle_at(QuickTab::Network, sx, sy);
+            let (sx, _) = compute_dock_anchor(&st_n, &win_n, b);
+            qp.toggle_at(QuickTab::Network, sx);
         });
     }
     sys_pill.append(&net_btn);
@@ -618,8 +618,8 @@ pub fn build_taskbar(
         let menu_h = ctx_menu.clone();
         vol_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_v, &win_v, b);
-            qp.toggle_at(QuickTab::Audio, sx, sy);
+            let (sx, _) = compute_dock_anchor(&st_v, &win_v, b);
+            qp.toggle_at(QuickTab::Audio, sx);
         });
     }
     // Middle click mutes immediately
@@ -676,8 +676,8 @@ pub fn build_taskbar(
         let menu_h = ctx_menu.clone();
         bt_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_b, &win_b, b);
-            qp.toggle_at(QuickTab::Bluetooth, sx, sy);
+            let (sx, _) = compute_dock_anchor(&st_b, &win_b, b);
+            qp.toggle_at(QuickTab::Bluetooth, sx);
         });
     }
     sys_pill.append(&bt_btn);
@@ -703,8 +703,8 @@ pub fn build_taskbar(
         let menu_h = ctx_menu.clone();
         bat_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_p, &win_p, b);
-            qp.toggle_at(QuickTab::Power, sx, sy);
+            let (sx, _) = compute_dock_anchor(&st_p, &win_p, b);
+            qp.toggle_at(QuickTab::Power, sx);
         });
     }
     sys_pill.append(&bat_btn);
@@ -730,8 +730,8 @@ pub fn build_taskbar(
         let menu_h = ctx_menu.clone();
         notif_btn.connect_clicked(move |b| {
             menu_h.hide();
-            let (sx, sy) = compute_dock_anchor(&st_f, &win_f, b);
-            qp.toggle_at(QuickTab::Notifications, sx, sy);
+            let (sx, _) = compute_dock_anchor(&st_f, &win_f, b);
+            qp.toggle_at(QuickTab::Notifications, sx);
         });
     }
     sys_pill.append(&notif_btn);
@@ -892,8 +892,8 @@ pub fn build_taskbar(
             qp_h.hide();
             ov_h.hide();
             wp_h.hide_now();
-            let (sx, sy) = compute_dock_anchor(&st_cp, &win_cp, b);
-            cp.toggle_at(sx, sy);
+            let (sx, _) = compute_dock_anchor(&st_cp, &win_cp, b);
+            cp.toggle_at(sx);
         });
     }
     bar.append(&clip_btn);

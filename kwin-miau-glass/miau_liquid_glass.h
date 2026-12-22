@@ -44,6 +44,7 @@ private:
     bool readSnapshot(MiauGlassShm &out) const;
     uint32_t identifyWindow(KWin::EffectWindow *w, const MiauGlassShm &snap) const;
     void updateBackgroundItems();
+    void claimAnimations(KWin::EffectWindow *w);
     bool ensureShaders();
     bool ensureBuffers(int w, int h);
     void renderPassQuad(KWin::GLFramebuffer *dstFbo, KWin::GLShader *shader, KWin::GLTexture *srcTex, float offset);

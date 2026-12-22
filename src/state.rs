@@ -30,6 +30,27 @@ pub fn configure_low_ram_allocator() {
     }
 }
 
+static RENDERER_IS_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Draws the shell on the CPU. The glass, the only expensive part, is painted by the KWin effect;
+/// what is left is icons and text, which keep 60 FPS this way too. The OpenGL driver alone costs
+/// ~50 MB of private memory plus as much again in GPU buffers. Override with GSK_RENDERER.
+pub fn choose_renderer() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+        RENDERER_IS_OURS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Command that starts something for the user. Our renderer choice is not theirs to inherit.
+pub fn user_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    if RENDERER_IS_OURS.load(std::sync::atomic::Ordering::Relaxed) {
+        cmd.env_remove("GSK_RENDERER");
+    }
+    cmd
+}
+
 /// Returns unused glibc heap pages back to Linux immediately so idle RAM stays minimal.
 pub fn trim_heap() {
     unsafe {

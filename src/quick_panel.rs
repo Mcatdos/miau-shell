@@ -1,13 +1,13 @@
-use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
-use crate::glass_panel::{GlassPanel, GlassPanelOptions};
+use crate::glass_panel::GlassPanelOptions;
 use crate::icons::make_themed_icon;
+use crate::kwin_glass_bridge as kwin;
 use crate::notifications::NotificationCenter;
-use crate::state::{trim_heap, SharedState};
+use crate::popup::{Popup, PopupSpec};
+use crate::state::SharedState;
 use crate::sys_control::{self, AudioSnapshot, BluetoothSnapshot, NetworkSnapshot, PowerSnapshot};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -31,19 +31,14 @@ enum AudioSubTab {
 
 #[derive(Clone)]
 pub struct QuickPanel {
-    win: gtk4::Window,
-    backdrop_catcher: gtk4::Box,
-    glass: GlassPanel,
-    bubble: BubbleDragHandle,
+    popup: Popup,
     body_box: gtk4::Box,
     nav_buttons: Rc<RefCell<Vec<(QuickTab, gtk4::Button)>>>,
     active_tab: Rc<Cell<QuickTab>>,
     audio_subtab: Rc<Cell<AudioSubTab>>,
-    state: SharedState,
     notifs: NotificationCenter,
-    anchor: Rc<Cell<(i32, i32)>>,
-    just_opened: Rc<Cell<bool>>,
-    on_vis_change: Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>>,
+    /// Where to open as soon as the content is ready.
+    opening_at: Rc<Cell<Option<i32>>>,
 }
 
 impl QuickPanel {
@@ -53,78 +48,8 @@ impl QuickPanel {
         monitor: Option<&gdk::Monitor>,
         notifs: NotificationCenter,
     ) -> Self {
-        let (init_sw, init_sh, init_dock) = {
-            let st = state.borrow();
-            (
-                st.screen_w as i32,
-                st.screen_h as i32,
-                st.dock_reserved_bottom.max(56),
-            )
-        };
-
-        let win = gtk4::Window::builder()
-            .application(app)
-            .title("MiauShell Quick Panel")
-            .decorated(false)
-            .default_width(init_sw)
-            .default_height((init_sh - init_dock).max(200))
-            .build();
-        win.set_hide_on_close(true);
-        win.add_css_class("transparent-window");
-
-        if gtk4_layer_shell::is_supported() {
-            win.init_layer_shell();
-            if let Some(m) = monitor {
-                win.set_monitor(Some(m));
-            }
-            win.set_namespace(Some("miau-quick-panel"));
-            win.set_layer(Layer::Overlay);
-            win.set_anchor(Edge::Top, true);
-            win.set_anchor(Edge::Bottom, true);
-            win.set_anchor(Edge::Left, true);
-            win.set_anchor(Edge::Right, true);
-            win.set_margin(Edge::Bottom, init_dock);
-            win.set_exclusive_zone(-1);
-            win.set_keyboard_mode(KeyboardMode::OnDemand);
-        }
-
-        let anchor = Rc::new(Cell::new((800i32, 160i32)));
-        let just_opened = Rc::new(Cell::new(false));
         let active_tab = Rc::new(Cell::new(QuickTab::Audio));
         let audio_subtab = Rc::new(Cell::new(AudioSubTab::Devices));
-        let on_vis_change: Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>> = Rc::new(RefCell::new(Vec::new()));
-
-        let fixed = gtk4::Fixed::new();
-        fixed.set_hexpand(true);
-        fixed.set_vexpand(true);
-
-        // Zero-RAM CSS click-catcher behind panel -> instant click-outside dismiss!
-        let backdrop_catcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        backdrop_catcher.add_css_class("launcher-click-catcher");
-        backdrop_catcher.set_size_request(init_sw, (init_sh - init_dock).max(200));
-        {
-            let outside = gtk4::GestureClick::new();
-            outside.set_button(0);
-            let win_o = win.clone();
-            outside.connect_pressed(move |g, _, _, _| {
-                g.set_state(gtk4::EventSequenceState::Claimed);
-                win_o.set_visible(false);
-            });
-            backdrop_catcher.add_controller(outside);
-        }
-        fixed.put(&backdrop_catcher, 0.0, 0.0);
-
-        let glass = {
-            let anc_fb = anchor.clone();
-            GlassPanel::new(
-                state.clone(),
-                GlassPanelOptions::popup(22.0),
-                Some(Rc::new(move |_w, _h| {
-                    let (px, py) = anc_fb.get();
-                    (px as f32, py as f32)
-                })),
-            )
-        };
 
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         root_box.add_css_class("qp-shell");
@@ -150,76 +75,30 @@ impl QuickPanel {
         root_box.append(&nav_bar);
         root_box.append(&body_box);
 
-        glass.set_content(&root_box);
-        fixed.put(&glass.overlay, 800.0, 160.0);
-        win.set_child(Some(&fixed));
-
-        // VSync 60/120 FPS soap-bubble drag physics (grab top pill / header bar; clicks <6px still switch tabs!)
-        let bubble = {
-            let st_b = state.clone();
-            let anc_s = anchor.clone();
-            let glass_d = glass.clone();
-            let glass_f = glass.clone();
-            let glass_s = glass.clone();
-            let st_s = state.clone();
-            BubbleDragHandle::attach(
-                &fixed,
-                &glass.overlay,
-                (800.0, 160.0),
-                BubblePhysicsTuning::popup(),
-                move || {
-                    let st = st_b.borrow();
-                    (
-                        st.screen_w as f64,
-                        (st.screen_h as f64 - st.dock_reserved_bottom as f64).max(240.0),
-                    )
-                },
-                |x, y, cx, cy, pw, _ph| x >= cx && x <= cx + pw && y >= cy && y <= cy + 62.0,
-                Some(Rc::new(move || {
-                    glass_d.set_dragging(true);
-                })),
-                Some(Rc::new(move |cx, cy, w, h, sx, sy, rot| {
-                    glass_f.update_drag_pos(cx, cy);
-                    crate::kwin_glass_bridge::set_panel_rect(
-                        crate::kwin_glass_bridge::SLOT_QUICK_PANEL,
-                        crate::kwin_glass_bridge::WIN_QUICK_PANEL,
-                        2,
-                        cx as f32,
-                        cy as f32,
-                        w as f32,
-                        h as f32,
-                        22.0,
-                        sx as f32,
-                        sy as f32,
-                        rot as f32,
-                        1.0,
-                    );
-                })),
-                Some(Rc::new(move |nx, ny| {
-                    anc_s.set((nx.round() as i32, ny.round() as i32));
-                    glass_s.set_dragging(false);
-                    if !st_s.borrow().use_live_gpu_blur() {
-                        glass_s.clear_cache();
-                        glass_s.queue_draw();
-                    }
-                })),
-            )
-        };
+        let popup = Popup::new(
+            app,
+            &state,
+            monitor,
+            PopupSpec {
+                title: "MiauShell Quick Panel",
+                namespace: "miau-quick-panel",
+                slot: kwin::SLOT_QUICK_PANEL,
+                win_id: kwin::WIN_QUICK_PANEL,
+                glass: GlassPanelOptions::popup(22.0),
+                drag_zone: |_, y, _, _| y <= 62.0,
+                strict_focus: false,
+            },
+            &root_box,
+        );
 
         let panel = Self {
-            win: win.clone(),
-            backdrop_catcher,
-            glass: glass.clone(),
-            bubble,
+            popup: popup.clone(),
             body_box: body_box.clone(),
             nav_buttons: nav_buttons.clone(),
-            active_tab: active_tab.clone(),
-            audio_subtab: audio_subtab.clone(),
-            state: state.clone(),
+            active_tab,
+            audio_subtab,
             notifs: notifs.clone(),
-            anchor: anchor.clone(),
-            just_opened: just_opened.clone(),
-            on_vis_change: on_vis_change.clone(),
+            opening_at: Rc::new(Cell::new(None)),
         };
 
         // Populate top navigation buttons
@@ -251,76 +130,15 @@ impl QuickPanel {
             nav_buttons.borrow_mut().push((tab, btn));
         }
 
-        // Escape dismisses quick panel
-        let key_ctrl = gtk4::EventControllerKey::new();
         {
-            let w_k = win.clone();
-            key_ctrl.connect_key_pressed(move |_, key, _, _| {
-                if key == gdk::Key::Escape {
-                    w_k.set_visible(false);
-                    return glib::Propagation::Stop;
+            let body = body_box.clone();
+            popup.connect_visibility(move |open| {
+                state.borrow_mut().quick_panel_visible = open;
+                if !open {
+                    while let Some(c) = body.first_child() {
+                        body.remove(&c);
+                    }
                 }
-                glib::Propagation::Proceed
-            });
-        }
-        win.add_controller(key_ctrl);
-
-        // Dismiss when clicking outside to another app (unless focus moved to our own dropdown popover)
-        {
-            let jo = just_opened.clone();
-            let app_c = app.clone();
-            win.connect_is_active_notify(move |w| {
-                if !w.is_active() && !jo.get() && w.is_visible() {
-                    let w2 = w.clone();
-                    let jo2 = jo.clone();
-                    let app2 = app_c.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(60), move || {
-                        if !w2.is_visible() || jo2.get() || w2.is_active() {
-                            return;
-                        }
-                        // Don't close if focus went to a GTK popover/child menu inside this app
-                        let other_shell_active = app2
-                            .windows()
-                            .iter()
-                            .any(|aw| aw != &w2 && aw.is_active());
-                        if !other_shell_active {
-                            w2.set_visible(false);
-                        }
-                    });
-                }
-            });
-        }
-
-        {
-            let st_s = state.clone();
-            let ov_s = on_vis_change.clone();
-            win.connect_show(move |_| {
-                st_s.borrow_mut().quick_panel_visible = true;
-                for cb in ov_s.borrow().clone() {
-                    cb(true);
-                }
-            });
-        }
-
-        {
-            let body_h = body_box.clone();
-            let st_h = state.clone();
-            let ov_h = on_vis_change.clone();
-            let glass_h = glass.clone();
-            let bub_h = panel.bubble.clone();
-            win.connect_hide(move |_| {
-                bub_h.cancel_anim();
-                st_h.borrow_mut().quick_panel_visible = false;
-                crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_QUICK_PANEL);
-                while let Some(c) = body_h.first_child() {
-                    body_h.remove(&c);
-                }
-                glass_h.set_dragging(false);
-                glass_h.clear_cache();
-                for cb in ov_h.borrow().clone() {
-                    cb(false);
-                }
-                trim_heap();
             });
         }
 
@@ -334,99 +152,58 @@ impl QuickPanel {
             });
         }
 
-        // React to monitor or visual config changes
-        {
-            let w_m = win.clone();
-            let g_c = glass.clone();
-            let st_c = state.clone();
-            let mut st = state.borrow_mut();
-            st.on_monitor_change.push(Rc::new(move |mon| {
-                if gtk4_layer_shell::is_supported() {
-                    w_m.set_visible(false);
-                    w_m.set_monitor(Some(mon));
-                }
-            }));
-            let w_v = win.clone();
-            st.on_change.push(Rc::new(move || {
-                let dark = st_c.borrow().config.dark;
-                if dark {
-                    w_v.remove_css_class("light-glass-text");
-                } else {
-                    w_v.add_css_class("light-glass-text");
-                }
-                g_c.sync_style();
-            }));
-        }
-
         panel
     }
 
     pub fn connect_visibility_changed(&self, cb: impl Fn(bool) + 'static) {
-        self.on_vis_change.borrow_mut().push(Rc::new(cb));
+        self.popup.connect_visibility(cb);
     }
 
     pub fn is_visible(&self) -> bool {
-        self.win.is_visible()
+        self.popup.is_visible()
     }
 
     pub fn hide(&self) {
-        self.win.set_visible(false);
+        self.opening_at.set(None);
+        self.popup.hide();
     }
 
-    pub fn toggle_at(&self, tab: QuickTab, anchor_x: i32, anchor_y_bottom: i32) {
-        if self.win.is_visible() && self.active_tab.get() == tab {
-            self.win.set_visible(false);
+    /// Whether data that just arrived for `tab` is still worth showing.
+    fn wants(&self, tab: QuickTab) -> bool {
+        self.active_tab.get() == tab && (self.is_visible() || self.opening_at.get().is_some())
+    }
+
+    /// The content is in place: open with its real size, or adapt if it was open.
+    fn content_ready(&self) {
+        match self.opening_at.take() {
+            Some(x) => self.popup.open_above_dock(x),
+            None => self.popup.refit(),
+        }
+    }
+
+    pub fn toggle_at(&self, tab: QuickTab, anchor_x: i32) {
+        if self.wants(tab) {
+            self.hide();
             return;
         }
-        self.show_at(tab, anchor_x, anchor_y_bottom);
+        self.show_at(tab, anchor_x);
     }
 
-    pub fn show_at(&self, tab: QuickTab, anchor_x: i32, _anchor_y_bottom: i32) {
+    pub fn show_at(&self, tab: QuickTab, anchor_x: i32) {
         self.active_tab.set(tab);
         if tab == QuickTab::Notifications {
             self.notifs.mark_all_read();
         }
-
-        let (sw, sh, dock_res, dark) = {
-            let st = self.state.borrow();
-            (
-                st.screen_w as i32,
-                st.screen_h as i32,
-                st.dock_reserved_bottom.max(56),
-                st.config.dark,
-            )
-        };
-        if dark {
-            self.win.remove_css_class("light-glass-text");
-        } else {
-            self.win.add_css_class("light-glass-text");
-        }
-
-        let usable_h = (sh - dock_res).max(240);
-        if gtk4_layer_shell::is_supported() {
-            self.win.set_margin(Edge::Bottom, dock_res);
-        }
-        self.backdrop_catcher.set_size_request(sw, usable_h);
-
-        self.just_opened.set(true);
-        let jo = self.just_opened.clone();
-        glib::timeout_add_local_once(Duration::from_millis(320), move || {
-            jo.set(false);
-        });
-
         self.update_nav_styles();
+        self.opening_at.set(Some(anchor_x));
         self.render_current_tab(false);
-
-        let (_, nat) = self.glass.overlay.preferred_size();
-        let pw = nat.width().max(PANEL_W + 28) as f64;
-        let ph = (nat.height().max(260) as f64).min((usable_h - 16) as f64);
-        let x = (anchor_x as f64 - pw * 0.5).clamp(12.0, (sw as f64 - pw - 12.0).max(12.0));
-        let y = (usable_h as f64 - ph - 8.0).clamp(12.0, (usable_h as f64 - ph - 8.0).max(12.0));
-        self.anchor.set((x.round() as i32, y.round() as i32));
-
-        self.glass.sync_style();
-        self.bubble.pop_in_at(x, y, pw, ph);
-        self.win.present();
+        // Slow answer (network, Bluetooth...): open anyway with the "loading" message
+        let me = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(200), move || {
+            if me.opening_at.get().is_some() {
+                me.content_ready();
+            }
+        });
     }
 
     fn switch_tab(&self, tab: QuickTab) {
@@ -436,36 +213,6 @@ impl QuickPanel {
         }
         self.update_nav_styles();
         self.render_current_tab(false);
-        self.glass.queue_draw();
-
-        // Keep panel smoothly resting above the taskbar when tab height changes (unless user dragged it!)
-        let p_c = self.clone();
-        glib::idle_add_local_once(move || {
-            if !p_c.win.is_visible() {
-                return;
-            }
-            let (sw, sh, dock_res) = {
-                let st = p_c.state.borrow();
-                (
-                    st.screen_w as f64,
-                    st.screen_h as f64,
-                    st.dock_reserved_bottom.max(56) as f64,
-                )
-            };
-            let usable_h = (sh - dock_res).max(240.0);
-            let (_, nat) = p_c.glass.overlay.preferred_size();
-            let pw = nat.width().max(PANEL_W + 28) as f64;
-            let ph = (nat.height().max(220) as f64).min((usable_h - 16.0).max(160.0));
-            let (cur_x, cur_y) = p_c.bubble.pos();
-            let nx = cur_x.clamp(12.0, (sw - pw - 12.0).max(12.0));
-            let ny = if p_c.bubble.was_moved_by_user() {
-                cur_y.clamp(12.0, (usable_h - ph - 8.0).max(12.0))
-            } else {
-                (usable_h - ph - 8.0).max(12.0)
-            };
-            p_c.anchor.set((nx.round() as i32, ny.round() as i32));
-            p_c.bubble.glide_to(nx, ny, pw, ph);
-        });
     }
 
     fn update_nav_styles(&self) {
@@ -486,7 +233,6 @@ impl QuickPanel {
     }
 
     fn render_current_tab(&self, force_rescan: bool) {
-        self.clear_body();
         match self.active_tab.get() {
             QuickTab::Audio => self.load_audio_tab(),
             QuickTab::Network => self.load_network_tab(force_rescan),
@@ -503,7 +249,11 @@ impl QuickPanel {
         }
     }
 
+    /// Only when there is nothing on screen: what is shown stays until the new content replaces it.
     fn show_loading(&self, msg: &str) {
+        if self.is_visible() {
+            return;
+        }
         self.clear_body();
         let lbl = gtk4::Label::new(Some(msg));
         lbl.add_css_class("qp-muted");
@@ -526,8 +276,9 @@ impl QuickPanel {
         glib::timeout_add_local(Duration::from_millis(25), move || {
             match rx.try_recv() {
                 Ok(snap) => {
-                    if panel.is_visible() && panel.active_tab.get() == QuickTab::Audio {
+                    if panel.wants(QuickTab::Audio) {
                         panel.build_audio_ui(snap);
+                        panel.content_ready();
                     }
                     glib::ControlFlow::Break
                 }
@@ -826,14 +577,10 @@ impl QuickPanel {
                         {
                             let idx = stream.index;
                             let names_c = sink_names.clone();
-                            let jo_c = self.just_opened.clone();
+                            let popup = self.popup.clone();
                             dd.connect_selected_notify(move |d| {
                                 // Keep panel alive briefly while dropdown popover closes
-                                jo_c.set(true);
-                                let jo2 = jo_c.clone();
-                                glib::timeout_add_local_once(Duration::from_millis(250), move || {
-                                    jo2.set(false);
-                                });
+                                popup.hold_open(250);
                                 let sel = d.selected() as usize;
                                 if let Some(target_sink) = names_c.get(sel) {
                                     sys_control::move_app_to_sink(idx, target_sink);
@@ -886,8 +633,9 @@ impl QuickPanel {
         glib::timeout_add_local(Duration::from_millis(30), move || {
             match rx.try_recv() {
                 Ok(snap) => {
-                    if panel.is_visible() && panel.active_tab.get() == QuickTab::Network {
+                    if panel.wants(QuickTab::Network) {
                         panel.build_network_ui(snap);
+                        panel.content_ready();
                     }
                     glib::ControlFlow::Break
                 }
@@ -1209,8 +957,9 @@ impl QuickPanel {
         });
         glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
             Ok(snap) => {
-                if panel.is_visible() && panel.active_tab.get() == QuickTab::Power {
+                if panel.wants(QuickTab::Power) {
                     panel.build_power_ui(snap);
+                    panel.content_ready();
                 }
                 glib::ControlFlow::Break
             }
@@ -1407,7 +1156,7 @@ impl QuickPanel {
             let act_s = act.to_string();
             let lb_c = lb.clone();
             let orig_l = label.to_string();
-            let win_c = self.win.clone();
+            let popup_c = self.popup.clone();
             btn.connect_clicked(move |b| {
                 if confirm && !armed.get() {
                     armed.set(true);
@@ -1424,7 +1173,7 @@ impl QuickPanel {
                     });
                     return;
                 }
-                win_c.set_visible(false);
+                popup_c.hide();
                 sys_control::run_session_action(&act_s);
             });
             srow.append(&btn);
@@ -1446,8 +1195,9 @@ impl QuickPanel {
         });
         glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
             Ok(snap) => {
-                if panel.is_visible() && panel.active_tab.get() == QuickTab::Bluetooth {
+                if panel.wants(QuickTab::Bluetooth) {
                     panel.build_bluetooth_ui(snap);
+                    panel.content_ready();
                 }
                 glib::ControlFlow::Break
             }
@@ -1585,7 +1335,7 @@ impl QuickPanel {
             glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
                 Ok(Some(media)) => {
                     if let Some(slot) = slot_w.upgrade() {
-                        if p_m.is_visible() && p_m.active_tab.get() == QuickTab::Notifications {
+                        if p_m.wants(QuickTab::Notifications) {
                             let mcard = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                             mcard.add_css_class("qp-card");
                             mcard.add_css_class("qp-card-active");
@@ -1656,6 +1406,7 @@ impl QuickPanel {
                             mcard.append(&play);
                             mcard.append(&next);
                             slot.append(&mcard);
+                            p_m.popup.refit();
                         }
                     }
                     glib::ControlFlow::Break
@@ -1766,6 +1517,7 @@ impl QuickPanel {
         }
         scroll.set_child(Some(&list));
         self.body_box.append(&scroll);
+        self.content_ready();
     }
 }
 
