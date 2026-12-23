@@ -352,6 +352,11 @@ impl BubbleDragHandle {
         self.draw_at(x, y);
     }
 
+    /// The user put it where it is: later changes of size keep it there.
+    pub fn set_moved_by_user(&self) {
+        self.motion.borrow_mut().moved_by_user = true;
+    }
+
     /// New size and resting place for a panel whose content changed. It jumps there at once, so the
     /// edge that rests on the taskbar never moves; an entrance in progress continues from it.
     pub fn reshape(&self, x: f64, y: f64, w: f64, h: f64) {

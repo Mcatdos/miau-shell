@@ -4,7 +4,7 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 
 ## Qué incluye
 - **Barra de tareas flotante (`gtk4-layer-shell`)** con refracción real de Cristal Líquido sobre tu fondo de pantalla actual (detecta el wallpaper de KDE Plasma o Hyprland automáticamente).
-- **Lanzador de aplicaciones** que lee tus `.desktop` instalados (`/usr/share/applications`, `~/.local/share/applications`, Flatpak) con búsqueda instantánea que ordena por parecido (nombre en español o inglés, siglas, tipo de app y palabras clave; perdona acentos y erratas), lanzamiento independiente (`setsid`) y fijado/desfijado en la barra con clic derecho.
+- **Lanzador de aplicaciones** que lee tus `.desktop` instalados (`/usr/share/applications`, `~/.local/share/applications`, Flatpak) con búsqueda instantánea que ordena por parecido (nombre en español o inglés, siglas, tipo de app y palabras clave; perdona acentos y erratas), lanzamiento independiente (`setsid`) y fijado/desfijado en la barra con clic derecho. Cambia de tamaño arrastrando cualquier borde o esquina, y las flechas eligen una app sin salir del buscador.
 - **Menú de configuración de Cristal Líquido** portado de `LiquidGlassActivity.kt`:
   - Vista previa interactiva con 3 figuras arrastrables (`Mi fondo`, `Rejilla`, `Ondas`).
   - Tipos de fábrica (`Líquido`, `Escarchado`, `Burbuja`) + crear, renombrar, restablecer y eliminar.
@@ -26,6 +26,8 @@ El efecto nativo de KWin se compila contra tu versión exacta de KWin:
 ```bash
 ./kwin-miau-glass/build-and-install.sh
 ```
+Cada versión se instala con un nombre propio (`miau_liquid_glass_<hash>`), así que reemplaza a la anterior al momento, sin cerrar sesión.
+
 Compila con tu usuario y pide la contraseña (`pkexec`) solo para instalar. También deja un *hook* de pacman que lo recompila cuando KWin se actualiza, usando una copia del código propiedad de root en `/usr/share/miau-shell/kwin-miau-glass`. Si lo instalaste con la versión 0.23.0 o anterior, vuelve a ejecutarlo una vez: el *hook* antiguo ejecutaba como root un script de tu carpeta personal.
 
 ## Atajos para los paneles

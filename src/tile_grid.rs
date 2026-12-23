@@ -1,0 +1,426 @@
+//! Scrolling grid of applications. Only the tiles in sight exist, and they are reused while scrolling:
+//! `gtk4::GridView` keeps thirty rows of them alive and places every one again in each frame.
+
+use crate::ui;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+use gtk4::{gdk, glib};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// Rows kept ready beyond each end of what is seen.
+const SPARE_ROWS: usize = 1;
+
+mod imp {
+    use super::*;
+
+    /// Places its tiles; it asks for the height of all the rows, also of those without tiles.
+    #[derive(Default)]
+    pub struct TileCanvas {
+        pub tiles: RefCell<Vec<Rc<Tile>>>,
+        pub columns: Cell<usize>,
+        pub row_height: Cell<i32>,
+        pub count: Cell<usize>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for TileCanvas {
+        const NAME: &'static str = "MiauTileCanvas";
+        type Type = super::TileCanvas;
+        type ParentType = gtk4::Widget;
+    }
+
+    impl ObjectImpl for TileCanvas {
+        fn dispose(&self) {
+            for tile in self.tiles.take() {
+                tile.root.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for TileCanvas {
+        fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let size = match orientation {
+                gtk4::Orientation::Vertical => {
+                    self.count.get().div_ceil(self.columns.get().max(1)) as i32 * self.row_height.get()
+                }
+                _ => 0,
+            };
+            (size, size, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
+            let columns = self.columns.get().max(1);
+            let (w, h) = (width / columns as i32, self.row_height.get());
+            // What does not divide evenly stays on both sides
+            let left = (width - w * columns as i32) / 2;
+            for tile in self.tiles.borrow().iter().filter(|t| t.root.is_child_visible()) {
+                let (row, column) = (tile.index.get() / columns, tile.index.get() % columns);
+                // GTK wants every widget measured before giving it a place
+                let _ = tile.root.measure(gtk4::Orientation::Horizontal, -1);
+                let place = gtk4::Allocation::new(left + column as i32 * w, row as i32 * h, w, h);
+                tile.root.size_allocate(&place, -1);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct TileCanvas(ObjectSubclass<imp::TileCanvas>)
+        @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+pub struct Tile {
+    pub root: gtk4::Box,
+    pub icon: gtk4::Image,
+    pub name: gtk4::Label,
+    /// Which element of the list it shows.
+    index: Cell<usize>,
+    stale: Cell<bool>,
+}
+
+/// What the grid needs to know about its elements.
+pub struct TileActions {
+    pub fill: Box<dyn Fn(&Tile, usize)>,
+    pub open: Box<dyn Fn(usize)>,
+    /// Secondary click at a point of the tile.
+    pub options: Box<dyn Fn(usize, &gtk4::Widget, f64, f64)>,
+}
+
+#[derive(Clone)]
+pub struct TileGrid {
+    pub scroll: gtk4::ScrolledWindow,
+    icon_size: i32,
+    canvas: TileCanvas,
+    actions: Rc<RefCell<Option<Rc<TileActions>>>>,
+    selected: Rc<Cell<Option<usize>>>,
+    glide: Rc<Glide>,
+}
+
+impl TileGrid {
+    pub fn new(icon_size: i32) -> Self {
+        let canvas: TileCanvas = glib::Object::new();
+        let view = gtk4::Viewport::new(None::<&gtk4::Adjustment>, None::<&gtk4::Adjustment>);
+        view.set_child(Some(&canvas));
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vexpand(true)
+            .child(&view)
+            .build();
+        scroll.add_css_class("p-scroll");
+        let me = Self {
+            glide: Glide::attach(&scroll),
+            scroll,
+            icon_size,
+            canvas,
+            actions: Rc::new(RefCell::new(None)),
+            selected: Rc::new(Cell::new(None)),
+        };
+        let bar = me.scroll.vadjustment();
+        {
+            let me = me.clone();
+            bar.connect_value_changed(move |_| me.update());
+        }
+        {
+            // A new height arrives while GTK is placing widgets: the tiles have to wait until it ends
+            let (me, waiting) = (me.clone(), Rc::new(Cell::new(false)));
+            bar.connect_page_size_notify(move |_| {
+                if !waiting.replace(true) {
+                    let (me, waiting) = (me.clone(), waiting.clone());
+                    glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                        waiting.set(false);
+                        me.update();
+                        glib::ControlFlow::Break
+                    });
+                }
+            });
+        }
+        me
+    }
+
+    pub fn set_actions(&self, actions: TileActions) {
+        *self.actions.borrow_mut() = Some(Rc::new(actions));
+    }
+
+    pub fn set_columns(&self, columns: usize) {
+        let canvas = self.canvas.imp();
+        let before = canvas.columns.replace(columns);
+        if before == columns {
+            return;
+        }
+        // The same applications stay in sight, although now they are in other rows
+        let bar = self.scroll.vadjustment();
+        let height = canvas.row_height.get().max(1) as f64;
+        let (row, rest) = ((bar.value() / height).floor(), bar.value() % height);
+        let row = (row as usize * before / columns) as f64;
+        self.glide.stop();
+        let rows = canvas.count.get().div_ceil(columns) as f64;
+        bar.set_upper((rows * height).max(bar.page_size()));
+        bar.set_value(row * height + rest);
+        self.canvas.queue_resize();
+        self.update();
+    }
+
+    /// Shows a list of `count` elements from its beginning.
+    pub fn set_count(&self, count: usize) {
+        let canvas = self.canvas.imp();
+        if canvas.tiles.borrow().is_empty() {
+            self.add_tile();
+        }
+        // The font may have changed since the last time
+        let height = canvas.tiles.borrow()[0].root.preferred_size().1.height();
+        canvas.row_height.set(height.max(1));
+        canvas.count.set(count);
+        for tile in canvas.tiles.borrow().iter() {
+            tile.stale.set(true);
+        }
+        self.canvas.queue_resize();
+        self.to_top();
+        self.update();
+    }
+
+    /// Lets go of every tile.
+    pub fn clear(&self) {
+        self.glide.stop();
+        self.selected.set(None);
+        let canvas = self.canvas.imp();
+        canvas.count.set(0);
+        for tile in canvas.tiles.take() {
+            tile.root.unparent();
+        }
+    }
+
+    pub fn to_top(&self) {
+        self.glide.stop();
+        self.scroll.vadjustment().set_value(0.0);
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected.get()
+    }
+
+    pub fn select(&self, index: Option<usize>) {
+        self.selected.set(index.filter(|i| *i < self.canvas.imp().count.get()));
+        for tile in self.canvas.imp().tiles.borrow().iter() {
+            self.mark(tile);
+        }
+    }
+
+    /// Moves the selection with the arrow keys, keeping it in sight. False if there is nowhere to go.
+    pub fn move_selection(&self, key: gdk::Key) -> bool {
+        let canvas = self.canvas.imp();
+        let (count, columns) = (canvas.count.get(), canvas.columns.get().max(1));
+        if count == 0 {
+            return false;
+        }
+        let next = match (self.selected.get(), key) {
+            (None, gdk::Key::Down) => 0,
+            (Some(i), gdk::Key::Down) if i + columns < count => i + columns,
+            // From the last full row to the end of a shorter one
+            (Some(i), gdk::Key::Down) if i / columns < (count - 1) / columns => count - 1,
+            (Some(i), gdk::Key::Up) if i >= columns => i - columns,
+            (Some(i), gdk::Key::Left) if i > 0 => i - 1,
+            (Some(i), gdk::Key::Right) if i + 1 < count => i + 1,
+            _ => return false,
+        };
+        self.select(Some(next));
+        let height = canvas.row_height.get() as f64;
+        let top = (next / columns) as f64 * height;
+        self.glide.show(&self.scroll, top, top + height);
+        true
+    }
+
+    fn mark(&self, tile: &Tile) {
+        if self.selected.get() == Some(tile.index.get()) {
+            tile.root.add_css_class("p-tile-selected");
+        } else {
+            tile.root.remove_css_class("p-tile-selected");
+        }
+    }
+
+    /// Gives a tile to every element in sight.
+    fn update(&self) {
+        let Some(actions) = self.actions.borrow().clone() else {
+            return;
+        };
+        let canvas = self.canvas.imp();
+        let (columns, count) = (canvas.columns.get().max(1), canvas.count.get());
+        let row_height = canvas.row_height.get().max(1) as f64;
+        let bar = self.scroll.vadjustment();
+        // Before the first layout there is no height yet
+        let page = if bar.page_size() > 1.0 { bar.page_size() } else { 400.0 };
+        let first = ((bar.value() / row_height) as usize).saturating_sub(SPARE_ROWS) * columns;
+        let last = (((bar.value() + page) / row_height).ceil() as usize + SPARE_ROWS) * columns;
+        let last = last.min(count);
+
+        let needed = last.saturating_sub(first);
+        if canvas.tiles.borrow().len() < needed {
+            while canvas.tiles.borrow().len() < needed {
+                self.add_tile();
+            }
+            // Which tile shows each element depends on how many there are
+            for tile in canvas.tiles.borrow().iter() {
+                tile.stale.set(true);
+            }
+        }
+        let tiles = canvas.tiles.borrow();
+        let mut changed = false;
+        for tile in tiles.iter() {
+            let seen = !tile.stale.get() && (first..last).contains(&tile.index.get());
+            if !seen && tile.root.is_child_visible() {
+                tile.root.set_child_visible(false);
+                changed = true;
+            }
+        }
+        for index in first..last {
+            let tile = &tiles[index % tiles.len()];
+            if tile.stale.replace(false) || tile.index.get() != index {
+                tile.index.set(index);
+                (actions.fill)(tile, index);
+                self.mark(tile);
+            }
+            if !tile.root.is_child_visible() {
+                tile.root.set_child_visible(true);
+                changed = true;
+            }
+        }
+        if changed {
+            self.canvas.queue_allocate();
+        }
+    }
+
+    fn add_tile(&self) {
+        let root = ui::vbox(8);
+        root.add_css_class("p-tile");
+        let icon = gtk4::Image::new();
+        icon.set_pixel_size(self.icon_size);
+        root.append(&icon);
+        let name = ui::label("", "p-tile-name");
+        name.set_xalign(0.5);
+        name.set_max_width_chars(13);
+        root.append(&name);
+        root.set_child_visible(false);
+        root.set_parent(&self.canvas);
+        let tile = Rc::new(Tile {
+            root,
+            icon,
+            name,
+            index: Cell::new(0),
+            stale: Cell::new(true),
+        });
+
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        let (actions, which) = (self.actions.clone(), Rc::downgrade(&tile));
+        click.connect_released(move |g, _, x, y| {
+            // Pressed here but released somewhere else: changed their mind
+            let inside = g.widget().is_some_and(|w| w.contains(x, y));
+            let actions = actions.borrow().clone();
+            if let (true, Some(tile), Some(actions)) = (inside, which.upgrade(), actions) {
+                (actions.open)(tile.index.get());
+            }
+        });
+        tile.root.add_controller(click);
+
+        let options = gtk4::GestureClick::new();
+        options.set_button(3);
+        let (actions, which) = (self.actions.clone(), Rc::downgrade(&tile));
+        options.connect_pressed(move |g, _, x, y| {
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            let actions = actions.borrow().clone();
+            if let (Some(tile), Some(actions)) = (which.upgrade(), actions) {
+                (actions.options)(tile.index.get(), tile.root.upcast_ref(), x, y);
+            }
+        });
+        tile.root.add_controller(options);
+        self.canvas.imp().tiles.borrow_mut().push(tile);
+    }
+}
+
+/// Wheel scrolling that glides to its target instead of jumping.
+struct Glide {
+    /// Where the view is. Not read back from it: GTK may round it to whole pixels, and near the end the
+    /// steps are smaller than that, so it would never get there and redraw forever.
+    at: Cell<f64>,
+    target: Cell<f64>,
+    tick: RefCell<Option<gtk4::TickCallbackId>>,
+    last_us: Cell<i64>,
+}
+
+impl Glide {
+    fn attach(scroll: &gtk4::ScrolledWindow) -> Rc<Self> {
+        let me = Rc::new(Self {
+            at: Cell::new(0.0),
+            target: Cell::new(0.0),
+            tick: RefCell::new(None),
+            last_us: Cell::new(0),
+        });
+        let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let (glide, view) = (me.clone(), scroll.downgrade());
+        wheel.connect_scroll(move |wheel, _, dy| {
+            let Some(view) = view.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if wheel.unit() == gdk::ScrollUnit::Surface {
+                // A touchpad already says how many pixels to move, and GTK adds its inertia
+                glide.stop();
+                return glib::Propagation::Proceed;
+            }
+            // A notch of the wheel is ±1; some mice send fractions of it
+            let from = if glide.tick.borrow().is_some() { glide.target.get() } else { view.vadjustment().value() };
+            glide.go_to(&view, from + dy * 118.0);
+            glib::Propagation::Stop
+        });
+        scroll.add_controller(wheel);
+        me
+    }
+
+    /// Scrolls just enough to have everything from `top` to `bottom` in sight.
+    fn show(self: &Rc<Self>, view: &gtk4::ScrolledWindow, top: f64, bottom: f64) {
+        let bar = view.vadjustment();
+        let from = if self.tick.borrow().is_some() { self.target.get() } else { bar.value() };
+        let to = from.min(top).max(bottom - bar.page_size());
+        if to != from {
+            self.go_to(view, to);
+        }
+    }
+
+    fn go_to(self: &Rc<Self>, view: &gtk4::ScrolledWindow, to: f64) {
+        let bar = view.vadjustment();
+        let end = (bar.upper() - bar.page_size()).max(bar.lower());
+        self.target.set(to.clamp(bar.lower(), end));
+        if self.tick.borrow().is_none() {
+            self.at.set(bar.value());
+            self.last_us.set(0);
+            let me = self.clone();
+            let tick = view.add_tick_callback(move |view, clock| me.step(view, clock.frame_time()));
+            *self.tick.borrow_mut() = Some(tick);
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(tick) = self.tick.take() {
+            tick.remove();
+        }
+    }
+
+    fn step(&self, view: &gtk4::ScrolledWindow, now: i64) -> glib::ControlFlow {
+        let last = self.last_us.replace(now);
+        let frames = if last > 0 { ((now - last) as f64 / 16_666.7).clamp(0.4, 2.2) } else { 1.0 };
+        let bar = view.vadjustment();
+        let end = (bar.upper() - bar.page_size()).max(bar.lower());
+        let goal = self.target.get().clamp(bar.lower(), end);
+        let left = goal - self.at.get();
+        if left.abs() < 0.6 {
+            self.tick.take();
+            bar.set_value(goal);
+            return glib::ControlFlow::Break;
+        }
+        self.at.set(self.at.get() + left * (1.0 - 0.77f64.powf(frames)));
+        bar.set_value(self.at.get());
+        glib::ControlFlow::Continue
+    }
+}

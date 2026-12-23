@@ -1576,9 +1576,9 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
                 list_a.remove(&c);
             }
             let s = st_a.borrow();
-            let mut found = crate::app_search::search(s.apps.iter(), query);
+            let mut found = crate::app_search::search(&s.apps, query);
             found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-            for (_, a) in found.into_iter().take(60) {
+            for a in found.iter().take(60).map(|(_, i)| &s.apps[*i]) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.append(&make_app_icon(&a.icon, 30));
                 let nl = gtk4::Label::new(Some(&a.name));

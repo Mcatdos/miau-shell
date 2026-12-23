@@ -23,6 +23,7 @@ mod state;
 mod sys_control;
 mod taskbar;
 mod theme;
+mod tile_grid;
 mod tray;
 mod ui;
 mod wallpaper;
@@ -544,10 +545,13 @@ fn main() {
         {
             let st_kwin = shared.clone();
             glib::timeout_add_seconds_local(5, move || {
-                if kwin_glass_bridge::refresh_kwin_plugin_active() {
-                    kwin_glass_bridge::sync_config(&st_kwin.borrow().config);
-                    state::notify_visual_change(&st_kwin);
-                }
+                let st_kwin = st_kwin.clone();
+                glib::spawn_future_local(async move {
+                    if kwin_glass_bridge::watch_kwin_plugin_active().await {
+                        kwin_glass_bridge::sync_config(&st_kwin.borrow().config);
+                        state::notify_visual_change(&st_kwin);
+                    }
+                });
                 glib::ControlFlow::Continue
             });
         }

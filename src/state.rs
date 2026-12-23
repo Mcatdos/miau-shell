@@ -42,6 +42,22 @@ pub fn choose_renderer() {
     }
 }
 
+/// Makes `win` draw with the graphics card, unlike the rest of the shell. For what moves, scrolls and
+/// changes size: drawing on the CPU, GTK 4.24 tells KWin in every frame that the whole window changed
+/// (its two buffers keep marking each other as outdated), and KWin copies and blurs it all again.
+pub fn draw_with_gpu(win: &gtk4::Window) {
+    const KEY: &str = "gsk-renderer";
+    if win.is_realized() || !RENDERER_IS_OURS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let display = WidgetExt::display(win);
+    // GTK reads this as a C string when it gives a window its renderer, before GSK_RENDERER.
+    // Safety: glib keeps the array in a box, so the stored pointer is the one to its first byte.
+    unsafe { display.set_data(KEY, *b"gl\0") };
+    WidgetExt::realize(win);
+    unsafe { display.steal_data::<[u8; 3]>(KEY) };
+}
+
 /// Command that starts something for the user. Our renderer choice is not theirs to inherit.
 pub fn user_command(program: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
@@ -284,6 +300,7 @@ impl AppState {
         let changed = self.app_folders.changed();
         if changed {
             (self.apps, self.app_folders) = scan_applications();
+            crate::icons::forget_all();
         }
         changed
     }

@@ -405,6 +405,10 @@ void MiauLiquidGlassEffect::prePaintScreen(ScreenPrePaintData &data)
     ViewState &view = m_views[data.view];
     m_view = &view;
     view.fresh.clear();
+    view.redrawn.clear();
+    for (const auto &[who, where] : view.dirty) {
+        view.redrawn.insert(who);
+    }
     std::unordered_map<uint64_t, Rect> glass; // every glass on screen
     Region repaint; // the ones to make again, with what is behind
     std::unordered_set<uint64_t> present;
@@ -756,8 +760,10 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     // Making the glass needs its whole background painted in this frame. When KWin repaints only a
     // piece (an icon of the taskbar), what is behind did not change and the finished glass is reused.
     const Rect panel = viewport.mapToDeviceCoordinatesAligned(RectF(rx, ry, rw, rh)) & viewport.deviceRect();
+    // The same when the repaint covers it all just because the panel itself drew something: GTK marks
+    // the whole window as changed when it draws on the CPU.
     const bool complete = deviceRegion == Region::infinite() || (m_view && m_view->fresh.contains(key))
-        || deviceRegion.contains(panel);
+        || (deviceRegion.contains(panel) && !(m_view && m_view->redrawn.contains(w)));
     GlassCache scratch;
     GlassCache &cache = m_view ? m_view->cache[key] : scratch;
     if (!complete && cache.valid && cache.area == capLogical) {

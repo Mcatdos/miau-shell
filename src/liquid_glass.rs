@@ -525,6 +525,7 @@ pub struct ShellConfig {
     pub launcher_x: Option<f64>,
     #[serde(default)]
     pub launcher_y: Option<f64>,
+    pub launcher_size: Option<(i32, i32)>,
     #[serde(default)]
     pub launcher_sort: LauncherSort,
     #[serde(default)]
@@ -568,6 +569,7 @@ impl Default for ShellConfig {
             live_passthrough_alpha: default_live_passthrough(),
             launcher_x: None,
             launcher_y: None,
+            launcher_size: None,
             launcher_sort: LauncherSort::NameAsc,
             monitor_connector: None,
             secondary_dock: SecondaryDockConfig::default(),

@@ -87,6 +87,8 @@ private:
         // What changed since then, with the window it belongs to: only windows below a glass matter
         std::vector<std::pair<const KWin::EffectWindow *, KWin::RectF>> dirty;
         bool allDirty = true;
+        // Windows with new content of their own in this frame
+        std::unordered_set<const KWin::EffectWindow *> redrawn;
         // Glasses whose background is repainted in full in this frame
         std::unordered_set<uint64_t> fresh;
         // Per view: a panel near the edge between two monitors is cut differently in each one

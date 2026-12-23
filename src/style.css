@@ -1020,14 +1020,6 @@ scrollbar slider {
     border-radius: calc(9px * var(--round));
 }
 
-.p-grid,
-.p-grid > child,
-.p-grid > child:hover,
-.p-grid > child:selected {
-    padding: 0;
-    background: none;
-}
-
 .p-tile {
     margin: 2px;
     padding: 13px 4px 11px;
@@ -1035,7 +1027,7 @@ scrollbar slider {
 }
 
 .p-tile:hover,
-.p-grid > child:focus-visible .p-tile {
+.p-tile-selected {
     background: alpha(var(--fg), 0.11);
 }
 

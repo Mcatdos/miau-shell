@@ -237,18 +237,19 @@ impl SearchText {
     }
 }
 
-/// The applications that match, each with its score, in the order they came.
+/// Score and position of the applications that match, in the order they came.
 /// With nothing to look for, all of them with the same score.
-pub fn search<'a>(apps: impl Iterator<Item = &'a DesktopApp> + Clone, query: &str) -> Vec<(u32, &'a DesktopApp)> {
+pub fn search(apps: &[DesktopApp], query: &str) -> Vec<(u32, usize)> {
     let all: Vec<String> = words(query).split_whitespace().map(str::to_string).collect();
     if all.is_empty() {
-        return apps.map(|a| (0, a)).collect();
+        return (0..apps.len()).map(|i| (0, i)).collect();
     }
     let useful: Vec<String> = all.iter().filter(|w| !FILLER.contains(&w.as_str())).cloned().collect();
     let query = if useful.is_empty() { all } else { useful };
-    let look = |with_typos| -> Vec<(u32, &'a DesktopApp)> {
-        apps.clone()
-            .map(|a| (a.search.score(&query, with_typos), a))
+    let look = |with_typos| -> Vec<(u32, usize)> {
+        apps.iter()
+            .enumerate()
+            .map(|(i, a)| (a.search.score(&query, with_typos), i))
             .filter(|(score, _)| *score > 0)
             .collect()
     };
@@ -382,9 +383,9 @@ mod tests {
 
     fn names(query: &str) -> Vec<String> {
         let apps = some_apps();
-        let mut found = search(apps.iter(), query);
+        let mut found = search(&apps, query);
         found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        found.into_iter().map(|(_, a)| a.name.clone()).collect()
+        found.into_iter().map(|(_, i)| apps[i].name.clone()).collect()
     }
 
     #[test]

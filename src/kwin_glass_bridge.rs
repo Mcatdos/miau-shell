@@ -267,41 +267,91 @@ pub fn is_kwin_gpu_active() -> bool {
     KWIN_PLUGIN_ACTIVE.load(Ordering::Relaxed) && KWIN_GPU_ENABLED_BY_USER.load(Ordering::Relaxed)
 }
 
-/// Refreshes whether KWin currently has `miau_liquid_glass` active via D-Bus.
-/// Returns `true` if status changed.
+/// Every version of the effect has its own name: this and a suffix.
+const EFFECT: &str = "miau_liquid_glass";
+const EFFECTS_DIR: &str = "/usr/lib/qt6/plugins/kwin/effects/plugins";
+
+/// Asks KWin again whether the effect is running. Returns `true` if that changed.
 pub fn refresh_kwin_plugin_active() -> bool {
-    let active = query_kwin_effect_active();
-    let prev = KWIN_PLUGIN_ACTIVE.swap(active, Ordering::Relaxed);
-    prev != active
+    let before = KWIN_PLUGIN_ACTIVE.load(Ordering::Relaxed);
+    before != query_kwin_effect_active()
+}
+
+/// The same without making anyone wait: this runs every few seconds, and KWin takes long to answer
+/// just when it is busiest, in the middle of an animation.
+pub async fn watch_kwin_plugin_active() -> bool {
+    let before = KWIN_PLUGIN_ACTIVE.load(Ordering::Relaxed);
+    let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await else {
+        return false;
+    };
+    let ask = |(path, interface, method, args): Question| {
+        let bus = bus.clone();
+        async move {
+            let flags = gio::DBusCallFlags::NO_AUTO_START;
+            bus.call_future(Some("org.kde.KWin"), path, interface, method, Some(&args), None, flags, 4000)
+                .await
+                .ok()
+        }
+    };
+    // No answer is not a no: turning the glass off and on again would be seen
+    let Some(reply) = ask(loaded_effects()).await else {
+        return false;
+    };
+    let effect = effect_among(&reply);
+    let caps = match &effect {
+        Some(name) => ask(capabilities(name)).await,
+        None => None,
+    };
+    note_effect(effect.is_some(), caps);
+    before != effect.is_some()
 }
 
 pub fn query_kwin_effect_active() -> bool {
-    let active = effects_call("isEffectLoaded", &("miau_liquid_glass",).to_variant())
-        .and_then(|v| v.child_value(0).get::<bool>())
-        .unwrap_or(false);
-    let can_move = active
-        && effects_call("debug", &("miau_liquid_glass", "").to_variant())
-            .and_then(|v| v.child_value(0).get::<String>())
-            .is_some_and(|s| s.contains("caps=live"));
-    KWIN_CAN_MOVE.store(can_move, Ordering::Relaxed);
-    active
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
+    let ask = |(path, interface, method, args): Question| {
+        let flags = gio::DBusCallFlags::NO_AUTO_START;
+        bus.as_ref()?
+            .call_sync(Some("org.kde.KWin"), path, interface, method, Some(&args), None, flags, 500, gio::Cancellable::NONE)
+            .ok()
+    };
+    let effect = ask(loaded_effects()).and_then(|reply| effect_among(&reply));
+    let caps = effect.as_deref().and_then(|name| ask(capabilities(name)));
+    note_effect(effect.is_some(), caps);
+    effect.is_some()
 }
 
-/// Asks KWin directly: this runs every few seconds and must not start a process each time.
-fn effects_call(method: &str, args: &glib::Variant) -> Option<glib::Variant> {
-    let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
-    conn.call_sync(
-        Some("org.kde.KWin"),
-        "/Effects",
-        "org.kde.kwin.Effects",
-        method,
-        Some(args),
-        None,
-        gio::DBusCallFlags::NO_AUTO_START,
-        500,
-        gio::Cancellable::NONE,
-    )
-    .ok()
+/// Object, interface, method and arguments of a call to KWin.
+type Question = (&'static str, &'static str, &'static str, glib::Variant);
+
+fn loaded_effects() -> Question {
+    let args = ("org.kde.kwin.Effects", "loadedEffects").to_variant();
+    ("/Effects", "org.freedesktop.DBus.Properties", "Get", args)
+}
+
+fn capabilities(effect: &str) -> Question {
+    ("/Effects", "org.kde.kwin.Effects", "debug", (effect, "").to_variant())
+}
+
+fn effect_among(reply: &glib::Variant) -> Option<String> {
+    let names = reply.child_value(0).as_variant()?.get::<Vec<String>>()?;
+    names.into_iter().find(|name| name.starts_with(EFFECT))
+}
+
+fn note_effect(active: bool, caps: Option<glib::Variant>) {
+    KWIN_PLUGIN_ACTIVE.store(active, Ordering::Relaxed);
+    let caps = caps.and_then(|v| v.child_value(0).get::<String>());
+    if caps.is_some() || !active {
+        KWIN_CAN_MOVE.store(caps.is_some_and(|c| c.contains("caps=live")), Ordering::Relaxed);
+    }
+}
+
+/// Name of the installed effect.
+fn installed_effect() -> Option<String> {
+    fs::read_dir(EFFECTS_DIR)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".so").map(str::to_string))
+        .find(|name| name.starts_with(EFFECT))
 }
 
 /// Whether panels can be moved by KWin instead of being redrawn in every frame.
@@ -364,8 +414,11 @@ fn write_shm(w: &mut ShmWriter, change: impl FnOnce(&mut MiauGlassShm)) {
 }
 
 pub fn try_load_kwin_effect() -> bool {
+    let Some(effect) = installed_effect() else {
+        return false;
+    };
     let _ = Command::new("qdbus6")
-        .args(["org.kde.KWin", "/Effects", "loadEffect", "miau_liquid_glass"])
+        .args(["org.kde.KWin", "/Effects", "loadEffect", &effect])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -596,9 +649,7 @@ pub fn installed_plugin_version() -> Option<String> {
 
 pub fn check_kwin_plugin_status() -> KwinPluginStatus {
     let kwin_ver = running_kwin_version();
-    let so_exists =
-        Path::new("/usr/lib/qt6/plugins/kwin/effects/plugins/miau_liquid_glass.so").exists();
-    if !so_exists {
+    if installed_effect().is_none() {
         KWIN_PLUGIN_ACTIVE.store(false, Ordering::Relaxed);
         return KwinPluginStatus::NotInstalled(kwin_ver);
     }

@@ -6,21 +6,26 @@ use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::GlassPanelOptions;
 use crate::kwin_glass_bridge as kwin;
 use crate::liquid_glass::{DesktopWidgetKind, LauncherSort};
-use crate::popup::{Popup, PopupSpec};
+use crate::popup::{Popup, PopupSpec, Resizing};
 use crate::state::{notify_pins_change, notify_widgets_change, sync_dock_overlay, SharedState};
+use crate::tile_grid::{TileActions, TileGrid};
 use crate::ui;
 use gtk4::gdk;
-use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::rc::Rc;
 use std::time::Duration;
 
-const WIDTH: i32 = 620;
+const WIDTH: i32 = 680;
 const HEIGHT: i32 = 500;
-const COLUMNS: u32 = 5;
+/// Room for the header, two rows and three columns of applications.
+const SMALLEST_WIDTH: i32 = 384;
+const SMALLEST_HEIGHT: i32 = 330;
+/// Every column takes at least this; with more width there are more columns.
+const TILE_WIDTH: i32 = 116;
 const ICON: i32 = 44;
 /// Width of the context menu, to align it with the button that opens it.
 const MENU_WIDTH: i32 = 268;
@@ -28,17 +33,19 @@ const MENU_WIDTH: i32 = 268;
 #[derive(Clone)]
 pub struct Launcher {
     popup: Popup,
+    grid: TileGrid,
     state: SharedState,
     menu: GlassContextMenu,
     search: gtk4::SearchEntry,
     detail: gtk4::Label,
-    scroll: gtk4::ScrolledWindow,
-    /// What the grid shows, in order. The model only holds positions of this list.
-    shown: Rc<RefCell<Vec<DesktopApp>>>,
-    model: gio::ListStore,
+    /// What the grid shows, in order, as positions in the list of applications.
+    shown: Rc<RefCell<Vec<usize>>>,
     category: Rc<Cell<AppCategory>>,
     tabs: gtk4::Box,
-    glide: Rc<Glide>,
+    /// What the grid is showing the results of.
+    searched: Rc<RefCell<String>>,
+    /// The arrow keys are choosing an application.
+    walking: Rc<Cell<bool>>,
 }
 
 impl Launcher {
@@ -51,12 +58,11 @@ impl Launcher {
     ) -> Self {
         let root = ui::vbox(0);
         root.add_css_class("p-panel");
-        root.set_size_request(WIDTH, HEIGHT);
         root.append(&ui::grip());
 
         let (head, detail) = ui::header("Aplicaciones", " ");
         let sort = ui::icon_button("view-sort-ascending-symbolic", "Ordenar");
-        let center = ui::icon_button("zoom-fit-best-symbolic", "Volver al centro de la pantalla");
+        let center = ui::icon_button("zoom-fit-best-symbolic", "Volver al centro (otra vez: tamaño original)");
         let settings = ui::icon_button("configure-symbolic", "Ajustes de miau-shell");
         let power = ui::icon_button("system-shutdown-symbolic", "Apagar, reiniciar o cerrar sesión");
         for b in [&sort, &center, &settings, &power] {
@@ -67,15 +73,8 @@ impl Launcher {
         let search = gtk4::SearchEntry::new();
         search.add_css_class("p-search");
         search.set_placeholder_text(Some("Buscar una aplicación"));
+        search.set_search_delay(60);
         root.append(&search);
-
-        let model = gio::ListStore::new::<gtk4::StringObject>();
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vexpand(true)
-            .build();
-        scroll.add_css_class("p-scroll");
 
         let popup = Popup::new(
             app,
@@ -96,36 +95,40 @@ impl Launcher {
         );
         let me = Self {
             popup: popup.clone(),
+            grid: TileGrid::new(ICON),
             state: state.clone(),
             menu: menu.clone(),
             search: search.clone(),
             detail,
-            scroll: scroll.clone(),
             shown: Rc::new(RefCell::new(Vec::new())),
-            model,
             category: Rc::new(Cell::new(AppCategory::All)),
             tabs: ui::hbox(0),
-            glide: Glide::attach(&scroll),
+            searched: Rc::default(),
+            walking: Rc::new(Cell::new(false)),
         };
         me.tabs.append(&me.category_bar());
-        root.append(&me.tabs);
-        scroll.set_child(Some(&me.grid()));
-        root.append(&scroll);
+        root.append(&sideways(&me.tabs));
+        me.grid.set_actions(me.tile_actions());
+        root.append(&me.grid.scroll);
 
         {
             let me = me.clone();
             sort.connect_clicked(move |b| me.sort_menu(b));
         }
         {
-            let (popup, st) = (popup.clone(), state.clone());
+            let me = me.clone();
             center.connect_clicked(move |_| {
                 {
-                    let mut s = st.borrow_mut();
-                    s.config.launcher_x = None;
-                    s.config.launcher_y = None;
-                    s.config.save();
+                    let mut s = me.state.borrow_mut();
+                    let c = &mut s.config;
+                    if c.launcher_x.take().is_none() && c.launcher_y.take().is_none() {
+                        c.launcher_size = None;
+                    }
+                    c.launcher_y = None;
+                    c.save();
                 }
-                popup.center();
+                me.apply_size();
+                me.popup.center();
             });
         }
         {
@@ -145,19 +148,36 @@ impl Launcher {
         }
         {
             let me = me.clone();
-            search.connect_search_changed(move |_| me.refresh());
+            search.connect_search_changed(move |_| me.refresh(false));
         }
         {
             let me = me.clone();
             search.connect_activate(move |_| {
                 // `search-changed` comes a bit later: use what is written right now
-                me.refresh();
-                let first = me.shown.borrow().first().cloned();
-                if let Some(app) = first {
-                    me.hide();
-                    app.launch();
+                if *me.searched.borrow() != me.search.text() {
+                    me.refresh(false);
                 }
+                me.launch(me.grid.selected().unwrap_or(0));
             });
+        }
+        {
+            // The arrows walk through the applications without leaving the search box
+            let me = me.clone();
+            let keys = gtk4::EventControllerKey::new();
+            keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            keys.connect_key_pressed(move |_, key, _, _| {
+                let sideways = matches!(key, gdk::Key::Left | gdk::Key::Right);
+                if !sideways && !matches!(key, gdk::Key::Up | gdk::Key::Down) {
+                    return glib::Propagation::Proceed;
+                }
+                // Until the first one is chosen, left and right belong to the text
+                if (sideways && !me.walking.get()) || !me.grid.move_selection(key) {
+                    return glib::Propagation::Proceed;
+                }
+                me.walking.set(true);
+                glib::Propagation::Stop
+            });
+            search.add_controller(keys);
         }
 
         {
@@ -167,6 +187,19 @@ impl Launcher {
                 s.config.launcher_x = Some(x);
                 s.config.launcher_y = Some(y);
                 s.config.save();
+            });
+        }
+        {
+            let (apply, st) = (me.clone(), state.clone());
+            popup.make_resizable(Resizing {
+                smallest: Box::new(|| (SMALLEST_WIDTH, SMALLEST_HEIGHT)),
+                apply: Box::new(move |w, _| apply.fit_columns(w)),
+                done: Box::new(move |x, y, w, h| {
+                    let mut s = st.borrow_mut();
+                    (s.config.launcher_x, s.config.launcher_y) = (Some(x), Some(y));
+                    s.config.launcher_size = Some((w, h));
+                    s.config.save();
+                }),
             });
         }
         {
@@ -184,7 +217,7 @@ impl Launcher {
                 sync_dock_overlay(&me.state);
                 if !open {
                     me.menu.hide();
-                    me.model.remove_all();
+                    me.grid.clear();
                     me.shown.borrow_mut().clear();
                 }
             });
@@ -193,14 +226,40 @@ impl Launcher {
             let me = me.clone();
             let refresh: Rc<dyn Fn()> = Rc::new(move || {
                 if me.popup.is_visible() {
-                    me.refresh();
+                    me.refresh(true);
                 }
             });
             let mut s = state.borrow_mut();
             s.on_pins_change.push(refresh.clone());
             s.on_layout_change.push(refresh);
         }
+        {
+            // Once the session has settled: the launcher should find its icons ready
+            let me = me.clone();
+            glib::timeout_add_local_once(Duration::from_secs(5), move || {
+                me.popup.prepare();
+                me.warm_up_icons();
+            });
+        }
         me
+    }
+
+    fn warm_up_icons(&self) {
+        let names = self.state.borrow().apps.iter().map(|a| a.icon.clone()).collect();
+        crate::icons::warm_up(names, ICON);
+    }
+
+    /// The size chosen by the user, as long as it fits on this screen.
+    fn apply_size(&self) {
+        let (w, h) = self.state.borrow().config.launcher_size.unwrap_or((WIDTH, HEIGHT));
+        let (most_w, most_h) = self.popup.largest();
+        let (w, h) = (w.min(most_w), h.min(most_h));
+        self.fit_columns(w);
+        self.popup.set_size(w, h);
+    }
+
+    fn fit_columns(&self, w: i32) {
+        self.grid.set_columns(((w - 32) / TILE_WIDTH).max(1) as usize);
     }
 
     pub fn toggle(&self) {
@@ -210,7 +269,9 @@ impl Launcher {
         }
         if self.state.borrow_mut().refresh_apps() {
             notify_pins_change(&self.state);
+            self.warm_up_icons();
         }
+        self.apply_size();
         self.search.set_text("");
         if self.category.get() != AppCategory::All {
             // Left in "Juegos" last time, it would only search there
@@ -218,7 +279,7 @@ impl Launcher {
                 all.emit_clicked();
             }
         }
-        self.refresh();
+        self.refresh(false);
         let saved = {
             let c = &self.state.borrow().config;
             c.launcher_x.zip(c.launcher_y)
@@ -243,41 +304,41 @@ impl Launcher {
     }
 
     /// Fills the grid for the current search, category and order.
-    fn refresh(&self) {
+    /// `rebuild` also when it is the same list: something else about the applications changed.
+    fn refresh(&self, rebuild: bool) {
         let query = self.search.text().to_string();
+        *self.searched.borrow_mut() = query.clone();
         let searching = !query.trim().is_empty();
         let category = self.category.get();
         let s = self.state.borrow();
         let (sort, total) = (s.config.launcher_sort, s.apps.len());
-        let mut list = search(s.apps.iter(), &query);
+        let apps = &s.apps;
+        let mut list = search(apps, &query);
         let mut elsewhere = false;
         if category != AppCategory::All {
             // What is being looked for may be in another category: better there than nowhere
-            elsewhere = searching && !list.is_empty() && !list.iter().any(|(_, a)| a.category == category);
+            elsewhere = searching && !list.is_empty() && !list.iter().any(|(_, i)| apps[*i].category == category);
             if !elsewhere {
-                list.retain(|(_, a)| a.category == category);
+                list.retain(|(_, i)| apps[*i].category == category);
             }
         }
-        match sort {
-            LauncherSort::NameAsc => list.sort_by(|(_, a), (_, b)| a.name_lower.cmp(&b.name_lower)),
-            LauncherSort::NameDesc => list.sort_by(|(_, a), (_, b)| b.name_lower.cmp(&a.name_lower)),
-            LauncherSort::Recent => list.sort_by(|(_, a), (_, b)| {
-                b.modified_secs
-                    .cmp(&a.modified_secs)
-                    .then_with(|| a.name_lower.cmp(&b.name_lower))
-            }),
-            LauncherSort::Category => list.sort_by(|(_, a), (_, b)| {
-                a.category
-                    .short_label()
-                    .cmp(b.category.short_label())
-                    .then_with(|| a.name_lower.cmp(&b.name_lower))
-            }),
-        }
-        if searching {
-            // The closest first; the order above only settles ties, after the pinned ones
-            list.sort_by_cached_key(|(score, a)| std::cmp::Reverse((*score, s.is_pinned(&a.id))));
-        }
-        let list: Vec<DesktopApp> = list.into_iter().map(|(_, a)| a.clone()).collect();
+        list.sort_by(|(score_a, a), (score_b, b)| {
+            let (a, b) = (&apps[*a], &apps[*b]);
+            let by_name = || a.name_lower.cmp(&b.name_lower);
+            // The closest first; the order chosen for the grid only settles ties, after the pinned ones
+            let closest = if searching {
+                score_b.cmp(score_a).then_with(|| s.is_pinned(&b.id).cmp(&s.is_pinned(&a.id)))
+            } else {
+                Ordering::Equal
+            };
+            closest.then_with(|| match sort {
+                LauncherSort::NameAsc => by_name(),
+                LauncherSort::NameDesc => by_name().reverse(),
+                LauncherSort::Recent => b.modified_secs.cmp(&a.modified_secs).then_with(by_name),
+                LauncherSort::Category => a.category.short_label().cmp(b.category.short_label()).then_with(by_name),
+            })
+        });
+        let list: Vec<usize> = list.into_iter().map(|(_, i)| i).collect();
         drop(s);
         self.detail.set_text(&match list.len() {
             0 => "Nada coincide".to_string(),
@@ -286,13 +347,16 @@ impl Launcher {
             1 => "1 resultado".into(),
             n => format!("{n} resultados"),
         });
-        let positions: Vec<_> = (0..list.len())
-            .map(|i| gtk4::StringObject::new(&i.to_string()))
-            .collect();
-        *self.shown.borrow_mut() = list;
-        self.model.splice(0, self.model.n_items(), &positions);
-        self.glide.stop();
-        self.scroll.vadjustment().set_value(0.0);
+        self.walking.set(false);
+        if !rebuild && *self.shown.borrow() == list {
+            self.grid.to_top();
+        } else {
+            let count = list.len();
+            *self.shown.borrow_mut() = list;
+            self.grid.set_count(count);
+        }
+        // What Enter would open
+        self.grid.select(searching.then_some(0));
     }
 
     fn category_bar(&self) -> gtk4::Box {
@@ -300,7 +364,7 @@ impl Launcher {
         let me = self.clone();
         let bar = ui::choices(&names, 0, move |i| {
             me.category.set(AppCategory::FILTER_ALL[i]);
-            me.refresh();
+            me.refresh(false);
             // The click took the keyboard: give it back, to keep typing
             if me.popup.is_visible() {
                 me.search.grab_focus();
@@ -312,100 +376,47 @@ impl Launcher {
         bar
     }
 
-    /// Only the tiles on screen exist; they are reused while scrolling.
-    fn grid(&self) -> gtk4::GridView {
-        let factory = gtk4::SignalListItemFactory::new();
-        {
-            let me = self.clone();
-            factory.connect_setup(move |_, obj| {
-                if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {
-                    item.set_child(Some(&me.new_tile(item)));
-                }
-            });
-        }
-        {
-            let me = self.clone();
-            factory.connect_bind(move |_, obj| {
-                let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+    fn tile_actions(&self) -> TileActions {
+        let (fill, open, options) = (self.clone(), self.clone(), self.clone());
+        TileActions {
+            fill: Box::new(move |tile, index| {
+                let shown = fill.shown.borrow();
+                let state = fill.state.borrow();
+                let Some(app) = shown.get(index).and_then(|i| state.apps.get(*i)) else {
                     return;
                 };
-                let (Some(app), Some(tile)) = (me.app_at(item.position()), item.child()) else {
-                    return;
-                };
-                let img = tile.first_child().and_downcast::<gtk4::Image>();
-                let name = img.as_ref().and_then(|i| i.next_sibling()).and_downcast::<gtk4::Label>();
-                if let (Some(img), Some(name)) = (img, name) {
-                    crate::icons::set_icon(&img, &app.icon, ICON);
-                    name.set_text(&app.name);
-                }
-                let pinned = me.state.borrow().is_pinned(&app.id);
+                crate::icons::set_icon(&tile.icon, &app.icon, ICON);
+                tile.name.set_text(&app.name);
+                let pinned = state.is_pinned(&app.id);
                 if pinned {
-                    tile.add_css_class("p-tile-pinned");
+                    tile.root.add_css_class("p-tile-pinned");
                 } else {
-                    tile.remove_css_class("p-tile-pinned");
+                    tile.root.remove_css_class("p-tile-pinned");
                 }
-                tile.set_tooltip_text(Some(&format!(
+                tile.root.set_tooltip_text(Some(&format!(
                     "{}\n{} · {}{}",
                     app.name,
                     app.category.short_label(),
                     app.formatted_date(),
                     if pinned { " · fijada en la barra" } else { "" }
                 )));
-            });
+            }),
+            open: Box::new(move |index| open.launch(index)),
+            options: Box::new(move |index, tile, x, y| {
+                let at = tile.compute_point(&options.popup.win, &gtk4::graphene::Point::new(x as f32, y as f32));
+                if let (Some(p), Some(app)) = (at, options.app_at(index)) {
+                    options.app_menu(app, p.x() as i32, p.y() as i32);
+                }
+            }),
         }
-        let grid = gtk4::GridView::new(Some(gtk4::NoSelection::new(Some(self.model.clone()))), Some(factory));
-        grid.add_css_class("p-grid");
-        grid.set_min_columns(COLUMNS);
-        grid.set_max_columns(COLUMNS);
-        let me = self.clone();
-        // Enter on a tile reached with the arrow keys
-        grid.connect_activate(move |_, position| me.launch(position));
-        grid
     }
 
-    fn new_tile(&self, item: &gtk4::ListItem) -> gtk4::Box {
-        let tile = ui::vbox(8);
-        tile.add_css_class("p-tile");
-        let img = gtk4::Image::new();
-        img.set_pixel_size(ICON);
-        tile.append(&img);
-        let name = ui::label("", "p-tile-name");
-        name.set_xalign(0.5);
-        name.set_max_width_chars(13);
-        tile.append(&name);
-
-        let open = gtk4::GestureClick::new();
-        open.set_button(1);
-        let (me, slot) = (self.clone(), item.downgrade());
-        open.connect_released(move |_, _, _, _| {
-            if let Some(item) = slot.upgrade() {
-                me.launch(item.position());
-            }
-        });
-        tile.add_controller(open);
-
-        let options = gtk4::GestureClick::new();
-        options.set_button(3);
-        let (me, slot) = (self.clone(), item.downgrade());
-        options.connect_pressed(move |g, _, x, y| {
-            g.set_state(gtk4::EventSequenceState::Claimed);
-            let at = g.widget().and_then(|w| {
-                w.compute_point(&me.popup.win, &gtk4::graphene::Point::new(x as f32, y as f32))
-            });
-            let app = slot.upgrade().and_then(|i| me.app_at(i.position()));
-            if let (Some(p), Some(app)) = (at, app) {
-                me.app_menu(app, p.x() as i32, p.y() as i32);
-            }
-        });
-        tile.add_controller(options);
-        tile
+    fn app_at(&self, position: usize) -> Option<DesktopApp> {
+        let index = *self.shown.borrow().get(position)?;
+        self.state.borrow().apps.get(index).cloned()
     }
 
-    fn app_at(&self, position: u32) -> Option<DesktopApp> {
-        self.shown.borrow().get(position as usize).cloned()
-    }
-
-    fn launch(&self, position: u32) {
+    fn launch(&self, position: usize) {
         if let Some(app) = self.app_at(position) {
             self.menu.hide();
             self.hide();
@@ -445,7 +456,7 @@ impl Launcher {
                         s.config.launcher_sort = mode;
                         s.config.save();
                     }
-                    me.refresh();
+                    me.refresh(false);
                 }),
             });
         }
@@ -541,75 +552,30 @@ impl Launcher {
     }
 }
 
+/// Lets a row be narrower than its content: the wheel moves it sideways.
+fn sideways(row: &gtk4::Box) -> gtk4::ScrolledWindow {
+    let view = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::External)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .child(row)
+        .build();
+    view.add_css_class("p-scroll");
+    let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let bar = view.hadjustment();
+    wheel.connect_scroll(move |wheel, dx, dy| {
+        let step = if wheel.unit() == gdk::ScrollUnit::Surface { 1.0 } else { 60.0 };
+        bar.set_value(bar.value() + (dx + dy) * step);
+        glib::Propagation::Stop
+    });
+    view.add_controller(wheel);
+    view
+}
+
 fn header(icon: &str, title: &str, detail: Option<&str>) -> ContextMenuEntry {
     ContextMenuEntry::Header {
         icon: icon.into(),
         title: title.into(),
         subtitle: detail.map(Into::into),
-    }
-}
-
-/// Wheel scrolling that glides to its target instead of jumping.
-struct Glide {
-    target: Cell<f64>,
-    running: Cell<bool>,
-    last_us: Cell<i64>,
-}
-
-impl Glide {
-    fn attach(scroll: &gtk4::ScrolledWindow) -> Rc<Self> {
-        let me = Rc::new(Self {
-            target: Cell::new(0.0),
-            running: Cell::new(false),
-            last_us: Cell::new(0),
-        });
-        let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-        wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let (glide, view) = (me.clone(), scroll.downgrade());
-        wheel.connect_scroll(move |_, _, dy| {
-            let Some(view) = view.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            let adj = view.vadjustment();
-            let end = (adj.upper() - adj.page_size()).max(adj.lower());
-            if end <= adj.lower() + 0.5 {
-                return glib::Propagation::Proceed;
-            }
-            let from = if glide.running.get() { glide.target.get() } else { adj.value() };
-            // A notch of the wheel is ±1; touchpads send smaller steps
-            let step = if dy.abs() >= 0.85 { dy * 118.0 } else { dy * 64.0 };
-            glide.target.set((from + step).clamp(adj.lower(), end));
-            if !glide.running.replace(true) {
-                glide.last_us.set(0);
-                let glide = glide.clone();
-                view.add_tick_callback(move |view, clock| glide.step(view, clock.frame_time()));
-            }
-            glib::Propagation::Stop
-        });
-        scroll.add_controller(wheel);
-        me
-    }
-
-    fn stop(&self) {
-        self.running.set(false);
-    }
-
-    fn step(&self, view: &gtk4::ScrolledWindow, now: i64) -> glib::ControlFlow {
-        if !self.running.get() {
-            return glib::ControlFlow::Break;
-        }
-        let last = self.last_us.replace(now);
-        let frames = if last > 0 { ((now - last) as f64 / 16_666.7).clamp(0.4, 2.2) } else { 1.0 };
-        let adj = view.vadjustment();
-        let end = (adj.upper() - adj.page_size()).max(adj.lower());
-        let goal = self.target.get().clamp(adj.lower(), end);
-        let left = goal - adj.value();
-        if left.abs() < 0.6 {
-            adj.set_value(goal);
-            self.running.set(false);
-            return glib::ControlFlow::Break;
-        }
-        adj.set_value(adj.value() + left * (1.0 - 0.77f64.powf(frames)));
-        glib::ControlFlow::Continue
     }
 }

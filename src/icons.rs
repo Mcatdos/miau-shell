@@ -1,10 +1,11 @@
-use gtk4::gdk;
 use gtk4::prelude::*;
+use gtk4::{gdk, gio, glib};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 /// Reads the user's configured KDE Plasma icon theme from `~/.config/kdeglobals`,
 /// falling back to `kreadconfig6` and finally `breeze-dark`.
@@ -47,6 +48,7 @@ pub fn detect_kde_icon_theme() -> String {
 /// Applies the detected KDE icon theme to both GTK4 global Settings and the display's IconTheme,
 /// ensuring user icon dirs and pixmaps are in the search path.
 pub fn apply_kde_icon_theme() -> String {
+    forget_all();
     let theme = detect_kde_icon_theme();
 
     if let Some(settings) = gtk4::Settings::default() {
@@ -91,102 +93,209 @@ pub fn make_themed_icon(icon_name: &str, pixel_size: i32) -> gtk4::Image {
 /// Same, for an existing image (the launcher reuses its tiles while scrolling).
 pub fn set_icon(img: &gtk4::Image, icon_name: &str, pixel_size: i32) {
     img.set_pixel_size(pixel_size);
-    match resolve(icon_name) {
-        Resolved::File(path) => set_file(img, &path, pixel_size),
-        Resolved::Themed(name) => match themed_texture(&name, pixel_size) {
-            Some(texture) => img.set_paintable(Some(&texture)),
-            None => img.set_icon_name(Some(&name)),
-        },
+    let key = Key::new(icon_name, pixel_size);
+    let icon = cached(&key).unwrap_or_else(|| {
+        let icon = match locate(icon_name, pixel_size) {
+            Source::Bitmap(path) => match shrink_bitmap(&path, side(pixel_size)) {
+                Some(pixels) => Icon::Picture(pixels.into_texture()),
+                None => Icon::File(path),
+            },
+            Source::Vector(path) => match render_vector(&path, side(pixel_size)) {
+                Some(texture) => Icon::Picture(texture),
+                None => Icon::File(path),
+            },
+            Source::Themed(name) => Icon::Themed(name),
+        };
+        remember(key, icon.clone());
+        icon
+    });
+    match icon {
+        Icon::Picture(texture) => img.set_paintable(Some(&texture)),
+        Icon::Themed(name) => img.set_icon_name(Some(&name)),
+        Icon::File(path) => img.set_from_file(Some(path)),
     }
 }
 
-enum Resolved {
+/// Prepares icons before they are needed, a little at a time: reading and shrinking the pictures of
+/// every application takes about a second, which used to be spent while scrolling the launcher.
+pub fn warm_up(names: Vec<String>, pixel_size: i32) {
+    let work = async move {
+        for name in names {
+            let key = Key::new(&name, pixel_size);
+            if cached(&key).is_some() {
+                continue;
+            }
+            let icon = match locate(&name, pixel_size) {
+                Source::Bitmap(path) => {
+                    let (file, side) = (path.clone(), side(pixel_size));
+                    match gio::spawn_blocking(move || shrink_bitmap(&file, side)).await {
+                        Ok(Some(pixels)) => Icon::Picture(pixels.into_texture()),
+                        _ => Icon::File(path),
+                    }
+                }
+                // Only GTK knows how to draw these, and only in this thread
+                Source::Vector(path) => match render_vector(&path, side(pixel_size)) {
+                    Some(texture) => Icon::Picture(texture),
+                    None => Icon::File(path),
+                },
+                Source::Themed(name) => Icon::Themed(name),
+            };
+            remember(key, icon);
+            glib::timeout_future(Duration::from_millis(6)).await;
+        }
+        crate::state::trim_heap();
+    };
+    glib::MainContext::default().spawn_local_with_priority(glib::Priority::LOW, work);
+}
+
+/// Forgets every icon: the theme or the applications changed.
+pub fn forget_all() {
+    READY.with_borrow_mut(|r| r.icons.clear());
+}
+
+#[derive(Clone)]
+enum Icon {
+    /// Already at the size it is shown.
+    Picture(gdk::Texture),
+    /// Symbolic: GTK paints it with the color of the text.
+    Themed(String),
+    /// Could not be read here; GTK may know better.
     File(PathBuf),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    name: String,
+    size: i32,
+    /// Of icons given as a file: a notification may write another picture over the previous one.
+    modified: Option<SystemTime>,
+}
+
+impl Key {
+    fn new(name: &str, size: i32) -> Self {
+        let modified = name
+            .starts_with('/')
+            .then(|| fs::metadata(name).and_then(|m| m.modified()).ok())
+            .flatten();
+        Self { name: name.into(), size, modified }
+    }
+}
+
+/// Icons ready to be shown, with the last time each one was used.
+#[derive(Default)]
+struct Ready {
+    icons: HashMap<Key, (Icon, u64)>,
+    clock: u64,
+}
+
+/// About 8 KB each. Dropping them all when there were 200 made a launcher with more applications
+/// than that read its icons again and again while scrolling.
+const MAX_READY: usize = 1024;
+
+thread_local! {
+    static READY: RefCell<Ready> = RefCell::new(Ready::default());
+}
+
+fn cached(key: &Key) -> Option<Icon> {
+    READY.with_borrow_mut(|r| {
+        r.clock += 1;
+        let now = r.clock;
+        r.icons.get_mut(key).map(|(icon, used)| {
+            *used = now;
+            icon.clone()
+        })
+    })
+}
+
+fn remember(key: Key, icon: Icon) {
+    READY.with_borrow_mut(|r| {
+        if r.icons.len() >= MAX_READY {
+            let mut times: Vec<u64> = r.icons.values().map(|(_, used)| *used).collect();
+            let (_, oldest, _) = times.select_nth_unstable(MAX_READY / 4);
+            let oldest = *oldest;
+            r.icons.retain(|_, (_, used)| *used > oldest);
+        }
+        r.clock += 1;
+        let now = r.clock;
+        r.icons.insert(key, (icon, now));
+    });
+}
+
+enum Source {
+    Bitmap(PathBuf),
+    Vector(PathBuf),
     Themed(String),
 }
 
-fn resolve(icon_name: &str) -> Resolved {
-    if icon_name.is_empty() {
-        return Resolved::Themed("application-x-executable".into());
-    }
-    if icon_name.starts_with('/') && Path::new(icon_name).is_file() {
-        return Resolved::File(icon_name.into());
+/// Finds the file of an icon, or the name GTK has to draw it by.
+fn locate(icon_name: &str, pixel_size: i32) -> Source {
+    let name = if icon_name.is_empty() { "application-x-executable" } else { icon_name };
+    if name.starts_with('/') && Path::new(name).is_file() {
+        return file_source(name.into());
     }
     let Some(display) = gdk::Display::default() else {
-        return Resolved::Themed(icon_name.into());
+        return Source::Themed(name.into());
     };
     let theme = gtk4::IconTheme::for_display(&display);
-    let lower = icon_name.to_lowercase();
-    for name in [icon_name, &lower] {
-        if theme.has_icon(name) {
-            return Resolved::Themed(name.into());
-        }
+    let lower = name.to_lowercase();
+    // Try also without the reverse-DNS prefix (org.kde.dolphin -> dolphin)
+    let short = name.rsplit('.').next().unwrap_or(name);
+    let known = if theme.has_icon(name) {
+        name
+    } else if theme.has_icon(&lower) {
+        &lower
+    } else if let Some(pixmap) = find_in_pixmaps(name) {
+        return file_source(pixmap);
+    } else if theme.has_icon(short) {
+        short
+    } else {
+        name
+    };
+    if known.ends_with("-symbolic") {
+        return Source::Themed(known.into());
     }
-    if let Some(pixmap) = find_in_pixmaps(icon_name) {
-        return Resolved::File(pixmap);
-    }
-    // Try without the reverse-DNS prefix (org.kde.dolphin -> dolphin)
-    let short = icon_name.rsplit('.').next().unwrap_or(icon_name);
-    Resolved::Themed(if theme.has_icon(short) { short } else { icon_name }.into())
-}
-
-/// Icon of the theme as a picture. Not the symbolic ones: those take the color of the text.
-fn themed_texture(name: &str, pixel_size: i32) -> Option<gdk::Texture> {
-    if name.ends_with("-symbolic") {
-        return None;
-    }
-    let theme = gtk4::IconTheme::for_display(&gdk::Display::default()?);
     let found = theme.lookup_icon(
-        name,
+        known,
         &[],
         pixel_size,
         max_scale() as i32,
         gtk4::TextDirection::None,
         gtk4::IconLookupFlags::empty(),
     );
-    let path = found.file()?.path()?;
-    small_texture(&path, pixel_size)
-}
-
-fn set_file(img: &gtk4::Image, path: &Path, pixel_size: i32) {
-    match small_texture(path, pixel_size) {
-        Some(texture) => img.set_paintable(Some(&texture)),
-        None => img.set_from_file(Some(path)),
+    match found.file().and_then(|f| f.path()) {
+        Some(path) if !path.to_string_lossy().contains("-symbolic.") => file_source(path),
+        _ => Source::Themed(known.into()),
     }
 }
 
-thread_local! {
-    static SMALL: RefCell<HashMap<(PathBuf, i32), gdk::Texture>> = RefCell::new(HashMap::new());
-}
-
-/// Icon file as a picture of the size it is shown at. GTK would keep a 1024 px bitmap whole in memory
-/// (4 MB per application), and would trace every line of an SVG again in each redraw.
-fn small_texture(path: &Path, pixel_size: i32) -> Option<gdk::Texture> {
-    let key = (path.to_path_buf(), pixel_size);
-    if let Some(t) = SMALL.with_borrow(|c| c.get(&key).cloned()) {
-        return Some(t);
-    }
-    let side = pixel_size.max(1) as u32 * max_scale();
+fn file_source(path: PathBuf) -> Source {
     let is = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
-    let texture = if is("svg") || is("svgz") {
-        if path.to_string_lossy().contains("-symbolic.") {
-            return None;
-        }
-        render_vector(path, side)?
+    if is("svg") || is("svgz") {
+        Source::Vector(path)
     } else {
-        shrink_bitmap(path, side)?
-    };
-    SMALL.with_borrow_mut(|c| {
-        // About 10 KB each: enough for a whole launcher, and it never grows without limit
-        if c.len() >= 200 {
-            c.clear();
-        }
-        c.insert(key, texture.clone());
-    });
-    Some(texture)
+        Source::Bitmap(path)
+    }
 }
 
-fn shrink_bitmap(path: &Path, side: u32) -> Option<gdk::Texture> {
+/// Pixels per side of an icon shown at `pixel_size`.
+fn side(pixel_size: i32) -> u32 {
+    pixel_size.max(1) as u32 * max_scale()
+}
+
+struct Pixels {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+impl Pixels {
+    fn into_texture(self) -> gdk::Texture {
+        texture(self.w, self.h, self.w as usize * 4, gdk::MemoryFormat::R8g8b8a8, self.rgba)
+    }
+}
+
+/// GTK would keep a 1024 px bitmap whole in memory (4 MB per application).
+fn shrink_bitmap(path: &Path, side: u32) -> Option<Pixels> {
     let mut reader = image::ImageReader::open(path).ok()?;
     if reader.format().is_none() {
         reader = reader.with_guessed_format().ok()?;
@@ -199,11 +308,15 @@ fn shrink_bitmap(path: &Path, side: u32) -> Option<gdk::Texture> {
     }
     .into_rgba8();
     let (w, h) = small.dimensions();
-    Some(texture(w, h, w as usize * 4, gdk::MemoryFormat::R8g8b8a8, small.into_raw()))
+    Some(Pixels { w, h, rgba: small.into_raw() })
 }
 
+/// GTK would trace every line of an SVG again in each redraw.
 fn render_vector(path: &Path, side: u32) -> Option<gdk::Texture> {
-    let icon = gtk4::IconPaintable::for_file(&gtk4::gio::File::for_path(path), side as i32, 1);
+    if path.to_string_lossy().contains("-symbolic.") {
+        return None;
+    }
+    let icon = gtk4::IconPaintable::for_file(&gio::File::for_path(path), side as i32, 1);
     let snapshot = gtk4::Snapshot::new();
     icon.snapshot(&snapshot, side as f64, side as f64);
     let node = snapshot.to_node()?;
@@ -226,7 +339,7 @@ fn render_vector(path: &Path, side: u32) -> Option<gdk::Texture> {
 }
 
 fn texture(w: u32, h: u32, stride: usize, format: gdk::MemoryFormat, pixels: Vec<u8>) -> gdk::Texture {
-    let bytes = gtk4::glib::Bytes::from_owned(pixels);
+    let bytes = glib::Bytes::from_owned(pixels);
     gdk::MemoryTexture::new(w as i32, h as i32, format, &bytes, stride).upcast()
 }
 
