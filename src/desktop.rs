@@ -1575,8 +1575,10 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
             while let Some(c) = list_a.first_child() {
                 list_a.remove(&c);
             }
-            let apps = st_a.borrow().apps.clone();
-            for a in apps.into_iter().filter(|a| a.matches_query(query)).take(60) {
+            let s = st_a.borrow();
+            let mut found = crate::app_search::search(s.apps.iter(), query);
+            found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            for (_, a) in found.into_iter().take(60) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.append(&make_app_icon(&a.icon, 30));
                 let nl = gtk4::Label::new(Some(&a.name));

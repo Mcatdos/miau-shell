@@ -4,7 +4,7 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 
 ## Qué incluye
 - **Barra de tareas flotante (`gtk4-layer-shell`)** con refracción real de Cristal Líquido sobre tu fondo de pantalla actual (detecta el wallpaper de KDE Plasma o Hyprland automáticamente).
-- **Lanzador de aplicaciones** que lee tus `.desktop` instalados (`/usr/share/applications`, `~/.local/share/applications`, Flatpak) con búsqueda instantánea, lanzamiento independiente (`setsid`) y fijado/desfijado en la barra con clic derecho.
+- **Lanzador de aplicaciones** que lee tus `.desktop` instalados (`/usr/share/applications`, `~/.local/share/applications`, Flatpak) con búsqueda instantánea que ordena por parecido (nombre en español o inglés, siglas, tipo de app y palabras clave; perdona acentos y erratas), lanzamiento independiente (`setsid`) y fijado/desfijado en la barra con clic derecho.
 - **Menú de configuración de Cristal Líquido** portado de `LiquidGlassActivity.kt`:
   - Vista previa interactiva con 3 figuras arrastrables (`Mi fondo`, `Rejilla`, `Ondas`).
   - Tipos de fábrica (`Líquido`, `Escarchado`, `Burbuja`) + crear, renombrar, restablecer y eliminar.

@@ -1,9 +1,11 @@
+use crate::app_search::{SearchText, Searchable};
 use chrono::{DateTime, Local};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::UNIX_EPOCH;
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppCategory {
@@ -119,7 +121,7 @@ pub struct DesktopApp {
     pub terminal: bool,
     pub categories: String,
     pub category: AppCategory,
-    pub search_haystack: String,
+    pub search: Rc<SearchText>,
     /// Unix timestamp (seconds) of the newest modification between the `.desktop` file
     /// and its target executable (tracks install / update date).
     pub modified_secs: u64,
@@ -192,15 +194,6 @@ impl DesktopApp {
         });
     }
 
-    pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim();
-        if q.is_empty() {
-            return true;
-        }
-        let q_low = q.to_lowercase();
-        self.search_haystack.contains(&q_low)
-    }
-
     pub fn formatted_date(&self) -> String {
         if self.modified_secs == 0 {
             return String::new();
@@ -210,8 +203,27 @@ impl DesktopApp {
     }
 }
 
+/// The folders applications were read from and when each one last changed, to notice what gets
+/// installed or removed later.
+#[derive(Default)]
+pub struct AppFolders(Vec<(PathBuf, Option<SystemTime>)>);
+
+impl AppFolders {
+    fn add(&mut self, dir: &Path) {
+        self.0.push((dir.to_path_buf(), changed_at(dir)));
+    }
+
+    pub fn changed(&self) -> bool {
+        self.0.iter().any(|(dir, before)| changed_at(dir) != *before)
+    }
+}
+
+fn changed_at(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 /// Scans standard XDG + Flatpak `.desktop` directories and returns sorted launchable apps.
-pub fn scan_applications() -> Vec<DesktopApp> {
+pub fn scan_applications() -> (Vec<DesktopApp>, AppFolders) {
     let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
     if let Some(data_local) = dirs::data_local_dir() {
         dirs_to_scan.push(data_local.join("applications"));
@@ -223,13 +235,14 @@ pub fn scan_applications() -> Vec<DesktopApp> {
 
     let mut seen_ids = HashSet::new();
     let mut apps = Vec::new();
+    let mut folders = AppFolders::default();
 
     for dir in dirs_to_scan {
-        collect_desktop_files(&dir, &dir, &mut seen_ids, &mut apps);
+        collect_desktop_files(&dir, &dir, &mut seen_ids, &mut apps, &mut folders);
     }
 
     apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
-    apps
+    (apps, folders)
 }
 
 fn collect_desktop_files(
@@ -237,7 +250,10 @@ fn collect_desktop_files(
     dir: &Path,
     seen: &mut HashSet<String>,
     out: &mut Vec<DesktopApp>,
+    folders: &mut AppFolders,
 ) {
+    // Noted before reading it, and also when it does not exist: it may appear later
+    folders.add(dir);
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -246,7 +262,7 @@ fn collect_desktop_files(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_desktop_files(root, &path, seen, out);
+            collect_desktop_files(root, &path, seen, out, folders);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
@@ -269,6 +285,11 @@ fn collect_desktop_files(
 
 fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
     let text = fs::read_to_string(path).ok()?;
+    parse_desktop_entry(&text, id, file_mtime_secs(path))
+}
+
+/// `modified` is when the file changed, in seconds since 1970.
+pub fn parse_desktop_entry(text: &str, id: String, modified: u64) -> Option<DesktopApp> {
     let mut in_entry = false;
     let mut fields: HashMap<String, String> = HashMap::new();
 
@@ -339,20 +360,22 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
     let category = AppCategory::from_freedesktop(&categories);
 
     // Compute install/update timestamp from `.desktop` mtime and executable mtime
-    let desktop_mtime = file_mtime_secs(path);
     let bin_mtime = exec_binary_mtime(&exec);
-    let modified_secs = desktop_mtime.max(bin_mtime);
+    let modified_secs = modified.max(bin_mtime);
 
     let name_lower = name.to_lowercase();
-    let search_haystack = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        name_lower,
-        generic_name.to_lowercase(),
-        comment.to_lowercase(),
-        exec.to_lowercase(),
-        categories.to_lowercase(),
-        category.section_label().to_lowercase()
-    );
+    // Both languages: one may remember "System Monitor" and see "Monitor del sistema"
+    let field = |key: &str| fields.get(key).map(String::as_str).unwrap_or_default();
+    let search = Rc::new(SearchText::new(Searchable {
+        name: &name,
+        other_name: field("Name"),
+        id: &id,
+        exec: &exec,
+        kind: &format!("{generic_name} {}", field("GenericName")),
+        keywords: &format!("{} {}", field("Keywords[es]"), field("Keywords")),
+        category: &format!("{} {}", category.section_label(), category.short_label()),
+        description: &comment,
+    }));
 
     Some(DesktopApp {
         id,
@@ -366,7 +389,7 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
         terminal,
         categories,
         category,
-        search_haystack,
+        search,
         modified_secs,
     })
 }

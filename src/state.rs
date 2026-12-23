@@ -1,4 +1,4 @@
-use crate::apps::{pick_default_pinned, scan_applications, DesktopApp};
+use crate::apps::{pick_default_pinned, scan_applications, AppFolders, DesktopApp};
 use crate::icons::{apply_kde_icon_theme, make_themed_icon};
 use crate::liquid_glass::{DesktopWidgetConfig, DesktopWidgetKind, DispMapCache, ShellConfig};
 use crate::plasma_import::read_plasma_pinned_apps;
@@ -71,6 +71,7 @@ pub struct AppState {
     pub screen_w: u32,
     pub screen_h: u32,
     pub apps: Vec<DesktopApp>,
+    app_folders: AppFolders,
     pub kde_icon_theme: String,
     pub window_tracker: WindowTracker,
     pub open_windows: Vec<OpenWindow>,
@@ -115,7 +116,7 @@ impl AppState {
         primary_connector: Option<String>,
     ) -> SharedState {
         let kde_icon_theme = apply_kde_icon_theme();
-        let apps = scan_applications();
+        let (apps, app_folders) = scan_applications();
         if config.pinned_apps.is_empty() {
             let from_plasma = read_plasma_pinned_apps(&apps);
             config.pinned_apps = if !from_plasma.is_empty() {
@@ -153,6 +154,7 @@ impl AppState {
             screen_w,
             screen_h,
             apps,
+            app_folders,
             kde_icon_theme,
             window_tracker,
             open_windows,
@@ -275,6 +277,15 @@ impl AppState {
     pub fn reload_kde_icons(&mut self) -> String {
         self.kde_icon_theme = apply_kde_icon_theme();
         self.kde_icon_theme.clone()
+    }
+
+    /// Reads the applications again if something was installed or removed. Says whether it was.
+    pub fn refresh_apps(&mut self) -> bool {
+        let changed = self.app_folders.changed();
+        if changed {
+            (self.apps, self.app_folders) = scan_applications();
+        }
+        changed
     }
 
     pub fn app_by_id(&self, id: &str) -> Option<&DesktopApp> {

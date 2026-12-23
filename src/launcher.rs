@@ -1,5 +1,6 @@
 //! The drawer with every installed application.
 
+use crate::app_search::search;
 use crate::apps::{AppCategory, DesktopApp};
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::GlassPanelOptions;
@@ -36,6 +37,7 @@ pub struct Launcher {
     shown: Rc<RefCell<Vec<DesktopApp>>>,
     model: gio::ListStore,
     category: Rc<Cell<AppCategory>>,
+    tabs: gtk4::Box,
     glide: Rc<Glide>,
 }
 
@@ -102,9 +104,11 @@ impl Launcher {
             shown: Rc::new(RefCell::new(Vec::new())),
             model,
             category: Rc::new(Cell::new(AppCategory::All)),
+            tabs: ui::hbox(0),
             glide: Glide::attach(&scroll),
         };
-        root.append(&me.category_bar());
+        me.tabs.append(&me.category_bar());
+        root.append(&me.tabs);
         scroll.set_child(Some(&me.grid()));
         root.append(&scroll);
 
@@ -204,7 +208,16 @@ impl Launcher {
             self.hide();
             return;
         }
+        if self.state.borrow_mut().refresh_apps() {
+            notify_pins_change(&self.state);
+        }
         self.search.set_text("");
+        if self.category.get() != AppCategory::All {
+            // Left in "Juegos" last time, it would only search there
+            if let Some(all) = self.tabs.first_child().and_then(|bar| bar.first_child()).and_downcast::<gtk4::Button>() {
+                all.emit_clicked();
+            }
+        }
         self.refresh();
         let saved = {
             let c = &self.state.borrow().config;
@@ -232,34 +245,43 @@ impl Launcher {
     /// Fills the grid for the current search, category and order.
     fn refresh(&self) {
         let query = self.search.text().to_string();
+        let searching = !query.trim().is_empty();
         let category = self.category.get();
-        let (mut list, sort, total) = {
-            let s = self.state.borrow();
-            let list: Vec<DesktopApp> = s
-                .apps
-                .iter()
-                .filter(|a| a.matches_query(&query) && (category == AppCategory::All || a.category == category))
-                .cloned()
-                .collect();
-            (list, s.config.launcher_sort, s.apps.len())
-        };
+        let s = self.state.borrow();
+        let (sort, total) = (s.config.launcher_sort, s.apps.len());
+        let mut list = search(s.apps.iter(), &query);
+        let mut elsewhere = false;
+        if category != AppCategory::All {
+            // What is being looked for may be in another category: better there than nowhere
+            elsewhere = searching && !list.is_empty() && !list.iter().any(|(_, a)| a.category == category);
+            if !elsewhere {
+                list.retain(|(_, a)| a.category == category);
+            }
+        }
         match sort {
-            LauncherSort::NameAsc => list.sort_by(|a, b| a.name_lower.cmp(&b.name_lower)),
-            LauncherSort::NameDesc => list.sort_by(|a, b| b.name_lower.cmp(&a.name_lower)),
-            LauncherSort::Recent => list.sort_by(|a, b| {
+            LauncherSort::NameAsc => list.sort_by(|(_, a), (_, b)| a.name_lower.cmp(&b.name_lower)),
+            LauncherSort::NameDesc => list.sort_by(|(_, a), (_, b)| b.name_lower.cmp(&a.name_lower)),
+            LauncherSort::Recent => list.sort_by(|(_, a), (_, b)| {
                 b.modified_secs
                     .cmp(&a.modified_secs)
                     .then_with(|| a.name_lower.cmp(&b.name_lower))
             }),
-            LauncherSort::Category => list.sort_by(|a, b| {
+            LauncherSort::Category => list.sort_by(|(_, a), (_, b)| {
                 a.category
                     .short_label()
                     .cmp(b.category.short_label())
                     .then_with(|| a.name_lower.cmp(&b.name_lower))
             }),
         }
+        if searching {
+            // The closest first; the order above only settles ties, after the pinned ones
+            list.sort_by_cached_key(|(score, a)| std::cmp::Reverse((*score, s.is_pinned(&a.id))));
+        }
+        let list: Vec<DesktopApp> = list.into_iter().map(|(_, a)| a.clone()).collect();
+        drop(s);
         self.detail.set_text(&match list.len() {
             0 => "Nada coincide".to_string(),
+            n if elsewhere => format!("Nada en {} · {n} en otras categorías", category.short_label()),
             n if n == total => format!("{n} instaladas"),
             1 => "1 resultado".into(),
             n => format!("{n} resultados"),
@@ -279,6 +301,11 @@ impl Launcher {
         let bar = ui::choices(&names, 0, move |i| {
             me.category.set(AppCategory::FILTER_ALL[i]);
             me.refresh();
+            // The click took the keyboard: give it back, to keep typing
+            if me.popup.is_visible() {
+                me.search.grab_focus();
+                me.search.set_position(-1);
+            }
         });
         bar.set_homogeneous(false);
         bar.add_css_class("p-tabs");
