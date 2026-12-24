@@ -3,6 +3,7 @@ mod apps;
 mod bubble_physics;
 mod calc;
 mod calendar;
+mod capture;
 mod clipboard;
 mod context_menu;
 mod desktop;
@@ -180,7 +181,8 @@ fn main() {
         let disks = disks::Disks::watch();
         let phones = phone::Phones::watch();
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
-        let tools = tools::Tools::new(notif_center.clone(), osd.clone());
+        let capture = capture::Capture::new(app, shared.clone(), notif_center.clone());
+        let tools = tools::Tools::new(notif_center.clone(), osd.clone(), capture.clone());
         let quick_panel = quick_panel::QuickPanel::new(
             app,
             shared.clone(),
@@ -349,6 +351,7 @@ fn main() {
             let cb = clipboard_popup.clone();
             let tl = on_toggle_launcher.clone();
             let settings = on_open_settings.clone();
+            let shoot = capture.clone();
             let st_a = shared.clone();
             act.connect_activate(move |_, param| {
                 let mid = st_a.borrow().screen_w as i32 / 2;
@@ -356,6 +359,7 @@ fn main() {
                     Some("launcher") => return tl(),
                     Some("clipboard") => return cb.toggle_centered(),
                     Some("settings") => return settings(),
+                    Some("capture") => return shoot.choose(capture::Purpose::Picture),
                     Some("audio") => quick_panel::QuickTab::Audio,
                     Some("network") => quick_panel::QuickTab::Network,
                     Some("power") => quick_panel::QuickTab::Power,
@@ -653,7 +657,7 @@ fn main() {
         // Global Windows / Meta key tap + `Win + V` clipboard history listener
         let meta_listener = hotkey::MetaKeyListener::start();
         {
-            let (st, notifs) = (shared.clone(), notif_center.clone());
+            let (st, notifs, first) = (shared.clone(), notif_center.clone(), shared.clone());
             let clipboard = meta_listener.clipboard_trigger_count.clone();
             shortcuts::listen(move |pressed| match pressed {
                 shortcuts::Shortcut::Task(i) => {
@@ -674,10 +678,22 @@ fn main() {
                 }
                 shortcuts::Shortcut::ClearNotifications => notifs.clear_all(),
                 shortcuts::Shortcut::NextWallpaper => slides::next(&st),
+                shortcuts::Shortcut::Capture => capture.choose(capture::Purpose::Picture),
                 // The keyboard itself is watched too; whoever comes second is ignored
                 shortcuts::Shortcut::Clipboard => {
                     clipboard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+            }, move || {
+                let st = first.clone();
+                if st.borrow().config.capture_key_ours.is_some() {
+                    return;
+                }
+                glib::spawn_future_local(async move {
+                    if shortcuts::give_capture_key(true).await {
+                        st.borrow_mut().config.capture_key_ours = Some(true);
+                        st.borrow().config.save();
+                    }
+                });
             });
         }
         let last_meta = Rc::new(Cell::new(meta_listener.count()));

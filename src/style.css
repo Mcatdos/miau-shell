@@ -539,6 +539,35 @@ scrollbar slider {
     border-top: 1px solid alpha(var(--edge), 0.14);
 }
 
+.notif-preview {
+    border-radius: calc(10px * var(--round));
+    background: alpha(var(--fg), 0.06);
+}
+
+/* ── Screenshots ── */
+.shot-bar {
+    padding: 8px 10px;
+    border-radius: calc(18px * var(--round));
+    border: 1px solid alpha(var(--edge), 0.22);
+    background: alpha(var(--panel), 0.90);
+    color: var(--fg);
+}
+
+.shot-bar .p-choice {
+    min-width: 58px;
+    padding: 7px 4px;
+}
+
+.shot-size {
+    padding: 3px 9px;
+    border-radius: 8px;
+    background: alpha(var(--panel), 0.92);
+    color: var(--fg);
+    font-size: 12px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+}
+
 .notif-picture {
     border-radius: calc(10px * var(--round));
 }

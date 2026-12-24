@@ -2056,6 +2056,20 @@ pub fn build_settings_window(
 
             add_mode_row(&col_c, "Herramientas (capturas, grabar, plugins)", cur_sec.tools_mode, |ds, m| ds.tools_mode = m);
 
+            let ours = state_c.borrow().config.capture_key_ours.unwrap_or(true);
+            col_c.append(&make_switch_row("Win + Shift + S abre la captura de miau-shell (si no, Spectacle)", ours, {
+                let st = state_c.clone();
+                move |on| {
+                    let st = st.clone();
+                    gtk4::glib::spawn_future_local(async move {
+                        if crate::shortcuts::give_capture_key(on).await {
+                            st.borrow_mut().config.capture_key_ours = Some(on);
+                            st.borrow().config.save();
+                        }
+                    });
+                }
+            }));
+
             // Section 9: Show Desktop edge button
             col_c.append(&make_switch_row(
                 "9. Botón Mostrar escritorio (borde derecho)",

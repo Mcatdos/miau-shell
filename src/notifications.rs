@@ -118,6 +118,8 @@ pub struct Notice {
     pub app_name: String,
     pub icon: String,
     pub picture: Option<gdk::Texture>,
+    /// Something to look at, as wide as the notification.
+    pub preview: Option<gdk::Texture>,
     pub summary: String,
     pub body: String,
     /// Identifier and text of each button. "default" is the click on the notification itself.
@@ -575,6 +577,14 @@ impl NotificationCenter {
             bar.set_fraction(p.min(100) as f64 / 100.0);
             block.append(&bar);
         }
+        if let Some(p) = &notice.preview {
+            let view = gtk4::Picture::for_paintable(p);
+            view.add_css_class("notif-preview");
+            view.set_content_fit(gtk4::ContentFit::Contain);
+            view.set_can_shrink(true);
+            view.set_size_request(-1, p.height().clamp(40, 170));
+            block.append(&view);
+        }
         if let Some(live) = &notice.live {
             block.append(&live.view());
         }
@@ -838,6 +848,7 @@ fn notice_from(args: &glib::Variant) -> Notice {
         app_name: if origin.is_empty() { app_name } else { format!("{app_name} · {origin}") },
         icon: crate::wallpaper::path_from_uri(&icon).to_string_lossy().into_owned(),
         picture,
+        preview: None,
         summary: or(text(3), "Notificación"),
         live: None,
         body: strip_basic_markup(&text(4)),

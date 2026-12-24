@@ -1,6 +1,7 @@
 //! Screenshots, recordings and other small helpers, and the plugins the user writes.
 
 use crate::apps::run_command;
+use crate::capture::{Capture, Purpose, Whole};
 use crate::notifications::{Notice, NotificationCenter};
 use crate::osd::Osd;
 use gtk4::prelude::*;
@@ -19,7 +20,6 @@ const PANEL_GOES: Duration = Duration::from_millis(350);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shot {
     Region,
-    Screen,
     Window,
     Everything,
 }
@@ -59,6 +59,7 @@ pub struct PluginOption {
 struct Inner {
     notifs: NotificationCenter,
     osd: Osd,
+    capture: Capture,
     folder: PathBuf,
     plugins: RefCell<Vec<Plugin>>,
     /// Files that could not be understood, and why.
@@ -78,10 +79,11 @@ pub fn has(program: &str) -> bool {
 }
 
 impl Tools {
-    pub fn new(notifs: NotificationCenter, osd: Osd) -> Self {
+    pub fn new(notifs: NotificationCenter, osd: Osd, capture: Capture) -> Self {
         let me = Self(Rc::new(Inner {
             notifs,
             osd,
+            capture,
             folder: dirs::config_dir().unwrap_or_default().join("miau-shell/plugins"),
             plugins: RefCell::default(),
             broken: RefCell::default(),
@@ -107,15 +109,8 @@ impl Tools {
 
     // ---------------------------------------------------- pictures and films
 
-    /// Spectacle does it, and tells when it is ready.
     pub fn shoot(&self, what: Shot, wait: Duration) {
-        let how = match what {
-            Shot::Region => "--region",
-            Shot::Screen => "--current",
-            Shot::Window => "--activewindow",
-            Shot::Everything => "--fullscreen",
-        };
-        let osd = self.0.osd.clone();
+        let (osd, capture) = (self.0.osd.clone(), self.0.capture.clone());
         let left = wait.as_secs();
         for passed in 0..left {
             let osd = osd.clone();
@@ -127,9 +122,14 @@ impl Tools {
         if left > 0 {
             glib::timeout_add_local_once(wait, move || osd.hide());
         }
-        glib::timeout_add_local_once(wait + PANEL_GOES, move || run_command("spectacle", &[how]));
+        glib::timeout_add_local_once(wait + PANEL_GOES, move || match what {
+            Shot::Region => capture.choose(Purpose::Picture),
+            Shot::Window => capture.take(Whole::Window),
+            Shot::Everything => capture.take(Whole::Workspace),
+        });
     }
 
+    /// Spectacle records.
     pub fn film(&self, what: Film) {
         let how = match what {
             Film::Region => "r",
@@ -139,60 +139,14 @@ impl Tools {
         glib::timeout_add_local_once(PANEL_GOES, move || run_command("spectacle", &["--record", how]));
     }
 
-    /// Takes a part of the screen and copies what `read` finds in it.
-    fn read_from_screen(&self, title: &'static str, nothing: &'static str, read: impl FnOnce(&Path) -> Option<String> + Send + 'static) {
-        let notifs = self.0.notifs.clone();
-        glib::spawn_future_local(async move {
-            glib::timeout_future(PANEL_GOES).await;
-            let found = gio::spawn_blocking(move || {
-                let file = glib::user_runtime_dir().join(format!("miau-shell-leer-{}.png", std::process::id()));
-                let _ = std::fs::remove_file(&file);
-                // The user may take as long as needed to choose the part
-                let _ = crate::state::user_command("spectacle")
-                    .args(["--region", "--background", "--nonotify", "--output"])
-                    .arg(&file)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                // Nothing was chosen
-                if !file.is_file() {
-                    return None;
-                }
-                let text = read(&file).map(|t| t.trim().to_string()).unwrap_or_default();
-                let _ = std::fs::remove_file(&file);
-                Some(text)
-            })
-            .await;
-            let Ok(Some(text)) = found else {
-                return;
-            };
-            if text.is_empty() {
-                notifs.tell(notice(title, "edit-find", nothing, ""), |_| {});
-                return;
-            }
-            copy(&text);
-            let link = text.starts_with("https://") || text.starts_with("http://");
-            let mut n = notice(title, "edit-copy", "Copiado al portapapeles", &shorten(&text, 180));
-            if link {
-                n.actions = vec![("open".into(), "Abrir enlace".into())];
-            }
-            notifs.tell(n, move |_| crate::apps::open_uri(&text));
-        });
-    }
-
     pub fn read_text(&self) {
-        self.read_from_screen("Texto de la pantalla", "No encontré texto ahí", |file| {
-            let out = Command::new("tesseract").arg(file).args(["-", "-l", &languages()?]).stdin(Stdio::null()).stderr(Stdio::null()).output();
-            Some(String::from_utf8_lossy(&out.ok()?.stdout).into_owned())
-        });
+        let capture = self.0.capture.clone();
+        glib::timeout_add_local_once(PANEL_GOES, move || capture.choose(Purpose::Text));
     }
 
     pub fn read_code(&self) {
-        self.read_from_screen("Código QR", "No encontré ningún código ahí", |file| {
-            let out = Command::new("zbarimg").args(["--quiet", "--raw"]).arg(file).stdin(Stdio::null()).stderr(Stdio::null()).output();
-            Some(String::from_utf8_lossy(&out.ok()?.stdout).into_owned())
-        });
+        let capture = self.0.capture.clone();
+        glib::timeout_add_local_once(PANEL_GOES, move || capture.choose(Purpose::Code));
     }
 
     /// The next click takes the color of that point.
@@ -319,6 +273,39 @@ impl Tools {
         }
         crate::apps::show_folder(&folder.to_string_lossy());
     }
+}
+
+/// What there is written in a picture.
+pub fn read_file(file: &Path, purpose: Purpose) -> Option<String> {
+    let mut command = if purpose == Purpose::Text {
+        let mut c = Command::new("tesseract");
+        c.arg(file).args(["-", "-l", &languages()?]);
+        c
+    } else {
+        let mut c = Command::new("zbarimg");
+        c.args(["--quiet", "--raw"]).arg(file);
+        c
+    };
+    let out = command.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Copies what was read and says it.
+pub fn tell_text(notifs: &NotificationCenter, purpose: Purpose, text: Option<String>) {
+    let (title, nothing) = match purpose {
+        Purpose::Code => ("Código QR", "No encontré ningún código ahí"),
+        _ => ("Texto de la pantalla", "No encontré texto ahí"),
+    };
+    let Some(text) = text else {
+        notifs.tell(notice(title, "edit-find", nothing, ""), |_| {});
+        return;
+    };
+    copy(&text);
+    let mut n = notice(title, "edit-copy", "Copiado al portapapeles", &shorten(&text, 180));
+    if text.starts_with("https://") || text.starts_with("http://") {
+        n.actions = vec![("open".into(), "Abrir enlace".into())];
+    }
+    notifs.tell(n, move |_| crate::apps::open_uri(&text));
 }
 
 const HELP: &str = "Plugins de miau-shell\n\

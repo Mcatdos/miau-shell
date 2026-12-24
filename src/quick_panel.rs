@@ -951,7 +951,7 @@ impl QuickPanel {
             bar
         };
 
-        if tools::has("spectacle") {
+        {
             let wait = Rc::new(Cell::new(false));
             let title = ui::hbox(8);
             let name = ui::section("Capturar");
@@ -975,10 +975,11 @@ impl QuickPanel {
             };
             list.append(&bar(vec![
                 ("select-rectangular-symbolic", "Región", shoot(Shot::Region)),
-                ("video-display-symbolic", "Pantalla", shoot(Shot::Screen)),
                 ("window-symbolic", "Ventana", shoot(Shot::Window)),
                 ("view-fullscreen-symbolic", "Todo", shoot(Shot::Everything)),
             ]));
+        }
+        if tools::has("spectacle") {
             list.append(&ui::section("Grabar"));
             let film = |what: Film| -> Box<dyn Fn()> {
                 let tools = self.tools.clone();

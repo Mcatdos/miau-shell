@@ -293,10 +293,20 @@ pub fn read_launcher(path: &Path) -> Option<DesktopApp> {
     Some(DesktopApp { file: path.to_path_buf(), ..app })
 }
 
+/// Opens the folder of a file, with it selected.
+pub fn show_in_folder(uri: String) {
+    ask_file_manager("ShowItems", vec![uri]);
+}
+
 /// Shows the properties of some files, in the window of the file manager.
 pub fn show_properties(uris: Vec<String>) {
+    ask_file_manager("ShowItemProperties", uris);
+}
+
+fn ask_file_manager(method: &'static str, uris: Vec<String>) {
     use gtk4::gio;
     use gtk4::prelude::*;
+    let token = crate::state::activation_token().unwrap_or_default();
     gtk4::glib::spawn_future_local(async move {
         if let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await {
             let _ = bus
@@ -304,8 +314,8 @@ pub fn show_properties(uris: Vec<String>) {
                     Some("org.freedesktop.FileManager1"),
                     "/org/freedesktop/FileManager1",
                     "org.freedesktop.FileManager1",
-                    "ShowItemProperties",
-                    Some(&(uris, "").to_variant()),
+                    method,
+                    Some(&(uris, token).to_variant()),
                     None,
                     gio::DBusCallFlags::NONE,
                     20_000,

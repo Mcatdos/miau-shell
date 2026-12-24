@@ -545,6 +545,10 @@ pub struct ShellConfig {
     #[serde(default)]
     pub launcher_y: Option<f64>,
     pub launcher_size: Option<(i32, i32)>,
+    /// Who opens with Meta+Shift+S. Empty until the key has been given once: after that, what the user
+    /// changes in System Settings is respected.
+    #[serde(default)]
+    pub capture_key_ours: Option<bool>,
     #[serde(default)]
     pub weather_city: Option<crate::weather::City>,
     #[serde(default)]
@@ -601,6 +605,7 @@ impl Default for ShellConfig {
             live_passthrough_alpha: default_live_passthrough(),
             launcher_x: None,
             launcher_y: None,
+            capture_key_ours: None,
             weather_city: None,
             wallpaper_slides: None,
             dock_visibility: DockVisibility::Always,
