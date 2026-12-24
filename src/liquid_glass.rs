@@ -550,6 +550,8 @@ pub struct ShellConfig {
     #[serde(default)]
     pub capture_key_ours: Option<bool>,
     #[serde(default)]
+    pub recording: crate::recorder::RecordConfig,
+    #[serde(default)]
     pub weather_city: Option<crate::weather::City>,
     #[serde(default)]
     pub wallpaper_slides: Option<crate::slides::Slides>,
@@ -606,6 +608,7 @@ impl Default for ShellConfig {
             launcher_x: None,
             launcher_y: None,
             capture_key_ours: None,
+            recording: Default::default(),
             weather_city: None,
             wallpaper_slides: None,
             dock_visibility: DockVisibility::Always,

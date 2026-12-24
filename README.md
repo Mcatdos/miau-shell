@@ -14,8 +14,9 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 - **Iconos en el escritorio** con los archivos de tu carpeta Escritorio: abrir, mover, renombrar, papelera, copiar y pegar, seleccionar con un rectángulo y arrastrar desde o hacia Dolphin. Se colocan alrededor de los widgets.
 - **Tareas y servicios:** progreso de copias y descargas con pausa y cancelar, contadores sobre los iconos de la barra, acciones propias de cada app con clic derecho, KDE Connect, VPN, luz nocturna y aviso de micrófono o cámara en uso.
 - **Extras:** calculadora en el buscador del cajón (`16% de 350`, `√144`, `80 x 3`), clima de tu ciudad en el calendario o como widget (Open-Meteo; no se consulta nada hasta que eliges una), fondos que cambian solos, disposición de pantallas con vuelta automática si algo sale mal, escritorios virtuales y barra que se oculta o deja que la tapen.
-- **Capturas propias** con `Win+Shift+S`: la pantalla se congela, arrastras y queda copiada y guardada en Imágenes → Capturas de pantalla. También ventana, pantalla, todo, texto y QR. El atajo se le quita a Spectacle una sola vez (conserva Impr Pant) y se puede devolver en Ajustes.
-- **Herramientas:** capturas con espera de 5 s, grabaciones con Spectacle, GPU Screen Recorder, copiar un color, copiar texto de la pantalla (`tesseract` con `tesseract-data-spa`), leer códigos QR (`zbar`), emojis, "No dormirse" y tus propios plugins.
+- **Capturas propias** con `Win+Shift+S`: la pantalla se congela, arrastras y queda copiada y guardada en Imágenes → Capturas de pantalla. También ventana, pantalla, todo, texto y QR. El aviso tiene Copiar, Editar, Carpeta y Borrar, y se queda en el panel de notificaciones. El atajo se le quita a Spectacle una sola vez (conserva Impr Pant) y se puede devolver en Ajustes.
+- **Grabación de pantalla** con `Win+R` (región), `Win+Alt+R` (pantalla) y `Win+Ctrl+R` (ventana); el mismo atajo termina. Tiempo en la barra (clic: terminar, clic derecho: pausar), sonido, micrófono y puntero a elegir, y **repetición** que guarda los últimos segundos con `Win+Alt+G`. Graba [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) (`gpu-screen-recorder`), con la tarjeta gráfica y sin pasar los cuadros por la RAM; sin él, los botones abren Spectacle. Los videos van a Vídeos → Grabaciones de pantalla.
+- **Herramientas:** capturas con espera de 5 s, copiar un color, copiar texto de la pantalla (`tesseract` con `tesseract-data-spa`), leer códigos QR (`zbar`), emojis, "No dormirse" y tus propios plugins.
 - **Compilación en la nube (GitHub Actions)** usando `container: archlinux:latest` para generar binarios compatibles con CachyOS/Arch Linux sin gastar RAM ni disco local.
 
 ## Compilar en GitHub Actions y descargar
@@ -56,6 +57,6 @@ Cada panel se puede abrir desde fuera, por ejemplo con un atajo personalizado en
 ```bash
 gapplication action dev.obed.MiauShell panel "'audio'"
 ```
-Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `screens`, `tools`, `capture`, `clipboard` y `settings`.
+Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `screens`, `tools`, `capture`, `record`, `record-screen`, `record-window`, `record-pause`, `replay`, `clipboard` y `settings`.
 
 Los atajos que eran de Plasma (`Meta+1`…`Meta+9` para las apps de la barra, `Meta+V`, `Ctrl+F12` para ver el escritorio) funcionan igual y se cambian en Preferencias del sistema → Atajos de teclado → plasmashell.

@@ -25,6 +25,7 @@ mod plasma_import;
 mod popup;
 mod plasmoids;
 mod quick_panel;
+mod recorder;
 mod screens;
 mod settings;
 mod settings_theme;
@@ -181,8 +182,14 @@ fn main() {
         let disks = disks::Disks::watch();
         let phones = phone::Phones::watch();
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
-        let capture = capture::Capture::new(app, shared.clone(), notif_center.clone());
-        let tools = tools::Tools::new(notif_center.clone(), osd.clone(), capture.clone());
+        let recorder = recorder::Recorder::new(shared.clone(), notif_center.clone(), osd.clone());
+        let capture = capture::Capture::new(app, shared.clone(), notif_center.clone(), osd.clone(), recorder.clone());
+        let tools = tools::Tools::new(notif_center.clone(), osd.clone(), capture.clone(), recorder.clone());
+        // Once the desktop is up, not to make it wait
+        {
+            let recorder = recorder.clone();
+            glib::timeout_add_local_once(Duration::from_secs(6), move || recorder.resume_replay());
+        }
         let quick_panel = quick_panel::QuickPanel::new(
             app,
             shared.clone(),
@@ -352,6 +359,7 @@ fn main() {
             let tl = on_toggle_launcher.clone();
             let settings = on_open_settings.clone();
             let shoot = capture.clone();
+            let films = tools.clone();
             let st_a = shared.clone();
             act.connect_activate(move |_, param| {
                 let mid = st_a.borrow().screen_w as i32 / 2;
@@ -360,6 +368,11 @@ fn main() {
                     Some("clipboard") => return cb.toggle_centered(),
                     Some("settings") => return settings(),
                     Some("capture") => return shoot.choose(capture::Purpose::Picture),
+                    Some("record") => return films.film(tools::Film::Region),
+                    Some("record-screen") => return films.film(tools::Film::Screen),
+                    Some("record-window") => return films.film(tools::Film::Window),
+                    Some("record-pause") => return films.recorder().toggle_pause(),
+                    Some("replay") => return films.recorder().save_replay(),
                     Some("audio") => quick_panel::QuickTab::Audio,
                     Some("network") => quick_panel::QuickTab::Network,
                     Some("power") => quick_panel::QuickTab::Power,
@@ -406,7 +419,7 @@ fn main() {
             phones,
             osd.clone(),
             workspaces::Pager::watch(),
-            tools,
+            tools.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
@@ -633,6 +646,7 @@ fn main() {
         // and gently return freed glibc pages every 60s so long-running sessions stay <80 MiB!
         glib::timeout_add_seconds_local_once(2, || {
             state::trim_heap();
+            state::release_code_soon();
         });
         glib::timeout_add_seconds_local(60, || {
             state::trim_heap();
@@ -679,18 +693,28 @@ fn main() {
                 shortcuts::Shortcut::ClearNotifications => notifs.clear_all(),
                 shortcuts::Shortcut::NextWallpaper => slides::next(&st),
                 shortcuts::Shortcut::Capture => capture.choose(capture::Purpose::Picture),
+                shortcuts::Shortcut::RecordRegion => tools.film(tools::Film::Region),
+                shortcuts::Shortcut::RecordScreen => tools.film(tools::Film::Screen),
+                shortcuts::Shortcut::RecordWindow => tools.film(tools::Film::Window),
+                shortcuts::Shortcut::SaveReplay => tools.recorder().save_replay(),
                 // The keyboard itself is watched too; whoever comes second is ignored
                 shortcuts::Shortcut::Clipboard => {
                     clipboard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }, move || {
                 let st = first.clone();
-                if st.borrow().config.capture_key_ours.is_some() {
-                    return;
-                }
                 glib::spawn_future_local(async move {
-                    if shortcuts::give_capture_key(true).await {
+                    let has = |keys: Option<bool>| keys.is_some();
+                    let (captures, records) = {
+                        let c = &st.borrow().config;
+                        (has(c.capture_key_ours), has(c.recording.keys_ours))
+                    };
+                    if !captures && shortcuts::give_keys(shortcuts::Keys::Capture, true).await {
                         st.borrow_mut().config.capture_key_ours = Some(true);
+                        st.borrow().config.save();
+                    }
+                    if !records && recorder::available() && shortcuts::give_keys(shortcuts::Keys::Record, true).await {
+                        st.borrow_mut().config.recording.keys_ours = Some(true);
                         st.borrow().config.save();
                     }
                 });

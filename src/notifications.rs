@@ -62,6 +62,8 @@ const NOTIF_XML: &str = r#"
 
 /// Toasts on screen at the same time; older ones stay in the panel only.
 const MAX_TOASTS: usize = 3;
+/// Notifications that keep the picture of what they tell about; it is 200 KB each.
+const MAX_PREVIEWS: usize = 6;
 /// Side of the picture of a notification (contact photo, album cover...).
 const PICTURE: i32 = 40;
 
@@ -424,6 +426,9 @@ impl NotificationCenter {
             if !item.notice.transient {
                 inn.items.insert(0, item.clone());
                 inn.items.truncate(40);
+                for old in inn.items.iter_mut().filter(|i| i.notice.preview.is_some()).skip(MAX_PREVIEWS) {
+                    old.notice.preview = None;
+                }
             }
             inn.push_seq += 1;
             let seq = inn.push_seq;
@@ -601,7 +606,12 @@ impl NotificationCenter {
         }
         let buttons = gtk4::FlowBox::new();
         buttons.set_selection_mode(gtk4::SelectionMode::None);
-        buttons.set_max_children_per_line(3);
+        // Four fit in one line, and look better than three and one
+        let four = notice.actions.iter().filter(|(k, _)| k != "default").count() == 4;
+        buttons.set_max_children_per_line(if four { 4 } else { 3 });
+        if four {
+            buttons.add_css_class("notif-four");
+        }
         buttons.set_column_spacing(6);
         buttons.set_row_spacing(6);
         buttons.set_homogeneous(true);

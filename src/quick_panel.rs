@@ -8,6 +8,7 @@ use crate::kwin_glass_bridge as kwin;
 use crate::notifications::{picture_of, NotificationCenter};
 use crate::phone::{Phone, Phones};
 use crate::popup::{Popup, PopupSpec};
+use crate::recorder::{self, RecordConfig, Stage};
 use crate::screens::{self, Screen};
 use crate::state::SharedState;
 use crate::sys_control::{
@@ -979,21 +980,25 @@ impl QuickPanel {
                 ("view-fullscreen-symbolic", "Todo", shoot(Shot::Everything)),
             ]));
         }
-        if tools::has("spectacle") {
+        let ours = recorder::available();
+        if ours || tools::has("spectacle") {
             list.append(&ui::section("Grabar"));
-            let film = |what: Film| -> Box<dyn Fn()> {
-                let tools = self.tools.clone();
-                Box::new(move || tools.film(what))
-            };
-            let mut films = vec![
-                ("select-rectangular-symbolic", "Región", film(Film::Region)),
-                ("media-record-symbolic", "Pantalla", film(Film::Screen)),
-                ("window-symbolic", "Ventana", film(Film::Window)),
-            ];
-            if tools::has("gsr-ui-cli") {
-                films.push(("camera-video-symbolic", "Más…", Box::new(|| crate::apps::run_command("gsr-ui-cli", &["toggle-show"]))));
+            if self.tools.recorder().status().is_some() {
+                self.add_recording(&list);
+            } else {
+                let film = |what: Film| -> Box<dyn Fn()> {
+                    let tools = self.tools.clone();
+                    Box::new(move || tools.film(what))
+                };
+                list.append(&bar(vec![
+                    ("select-rectangular-symbolic", "Región", film(Film::Region)),
+                    ("window-symbolic", "Ventana", film(Film::Window)),
+                    ("media-record-symbolic", "Pantalla", film(Film::Screen)),
+                ]));
             }
-            list.append(&bar(films));
+        }
+        if ours {
+            self.add_record_options(&list);
         }
 
         list.append(&ui::section("Utilidades"));
@@ -1085,6 +1090,118 @@ impl QuickPanel {
         });
         list.append(&b);
         self.body.append(&ui::scroll(&list, 520));
+    }
+
+    /// How long it is, and what can be done with it.
+    fn add_recording(&self, list: &gtk4::Box) {
+        let recorder = self.tools.recorder().clone();
+        let row = ui::hbox(8);
+        row.add_css_class("p-block");
+        let dot = ui::icon("media-record-symbolic", 18);
+        dot.add_css_class("rec-dot");
+        row.append(&dot);
+        let text = ui::label("", "p-name");
+        text.add_css_class("rec-time");
+        text.set_hexpand(true);
+        row.append(&text);
+        let pause = ui::text_button("Pausar");
+        let stop = ui::text_button("Terminar");
+        stop.add_css_class("p-btn-main");
+        row.append(&pause);
+        row.append(&stop);
+        let show = {
+            // Weak: the recorder keeps this for as long as the shell lives
+            let (recorder, text, pause) = (recorder.clone(), text.downgrade(), pause.downgrade());
+            move || {
+                let (Some((stage, length)), Some(text), Some(pause)) = (recorder.status(), text.upgrade(), pause.upgrade()) else {
+                    return;
+                };
+                text.set_text(&match stage {
+                    Stage::Preparing => "Preparando…".to_string(),
+                    Stage::Saving => "Guardando…".to_string(),
+                    Stage::Running | Stage::Paused => recorder::clock(length),
+                });
+                pause.set_label(if stage == Stage::Paused { "Continuar" } else { "Pausar" });
+                pause.set_sensitive(matches!(stage, Stage::Running | Stage::Paused));
+            }
+        };
+        show();
+        // The rest of the changes build the panel again
+        let shown = row.downgrade();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            if shown.upgrade().is_none_or(|r| r.root().is_none()) {
+                return glib::ControlFlow::Break;
+            }
+            show();
+            glib::ControlFlow::Continue
+        });
+        {
+            let recorder = recorder.clone();
+            pause.connect_clicked(move |_| recorder.toggle_pause());
+        }
+        let me = self.clone();
+        stop.connect_clicked(move |_| {
+            me.hide();
+            recorder.stop();
+        });
+        list.append(&row);
+    }
+
+    fn add_record_options(&self, list: &gtk4::Box) {
+        let recorder = self.tools.recorder();
+        let config = recorder.config();
+        let toggles = ui::hbox(6);
+        toggles.add_css_class("p-slider-row");
+        toggles.set_homogeneous(true);
+        toggles.set_margin_top(6);
+        type Set = fn(&mut RecordConfig, bool);
+        let options: [(&str, bool, Set); 3] = [
+            ("Sonido", config.sound, |c, on| c.sound = on),
+            ("Micrófono", config.microphone, |c, on| c.microphone = on),
+            ("Puntero", config.pointer, |c, on| c.pointer = on),
+        ];
+        for (name, on, set) in options {
+            let b = gtk4::ToggleButton::with_label(name);
+            b.add_css_class("p-btn");
+            b.set_active(on);
+            b.set_tooltip_text(Some("Para la próxima grabación"));
+            let recorder = recorder.clone();
+            b.connect_toggled(move |b| {
+                recorder.set_config(|c| set(c, b.is_active()));
+                recorder.restart_replay();
+            });
+            toggles.append(&b);
+        }
+        list.append(&toggles);
+
+        let detail = format!("Últimos {}", recorder::seconds_text(config.replay_seconds));
+        let row = ui::row(Some(&ui::icon("media-seek-backward-symbolic", 18)), "Repetición", &detail);
+        row.add_css_class("p-block");
+        let on = recorder.is_replaying();
+        if on {
+            let save = ui::text_button("Guardar");
+            save.add_css_class("p-btn-main");
+            save.set_valign(gtk4::Align::Center);
+            save.set_tooltip_text(Some("Win + Alt + G"));
+            let (me, recorder) = (self.clone(), recorder.clone());
+            save.connect_clicked(move |_| {
+                me.hide();
+                recorder.save_replay();
+            });
+            row.append(&save);
+        }
+        let sw = gtk4::Switch::new();
+        sw.set_valign(gtk4::Align::Center);
+        sw.set_active(on);
+        let recorder = recorder.clone();
+        sw.connect_state_set(move |_, on| {
+            // Later: the panel is built again, with this switch in it
+            let recorder = recorder.clone();
+            glib::idle_add_local_once(move || recorder.set_replay(on));
+            glib::Propagation::Proceed
+        });
+        row.append(&sw);
+        list.append(&row);
     }
 
     // -------------------------------------------------------------- screens

@@ -2,6 +2,8 @@
 //! and saved. KWin gives the pictures.
 
 use crate::notifications::{Notice, NotificationCenter};
+use crate::osd::Osd;
+use crate::recorder::{self, Recorder, What};
 use crate::state::{draw_with_gpu, trim_heap, SharedState};
 use crate::ui;
 use chrono::Local;
@@ -30,6 +32,8 @@ pub enum Purpose {
     Text,
     /// Copy what a QR or bar code says.
     Code,
+    /// Record it from now on.
+    Film,
 }
 
 /// What to take, when nothing has to be chosen by dragging.
@@ -74,9 +78,10 @@ impl Pixels {
         (data.len() >= stride * (height - 1) + width * 4).then_some(Self { width, height, stride, bgr: format <= 6, data })
     }
 
-    fn texture(&self) -> gdk::Texture {
+    fn texture(self: &Arc<Self>) -> gdk::Texture {
         let format = if self.bgr { gdk::MemoryFormat::B8g8r8a8Premultiplied } else { gdk::MemoryFormat::R8g8b8a8Premultiplied };
-        let bytes = glib::Bytes::from(&self.data);
+        // The same memory, not a copy: it is several megabytes
+        let bytes = glib::Bytes::from_owned(Shared(self.clone()));
         gdk::MemoryTexture::new(self.width as i32, self.height as i32, format, &bytes, self.stride).upcast()
     }
 
@@ -86,26 +91,37 @@ impl Pixels {
 
     /// A part of it, with its transparency if it has any (the corners of a window).
     fn cut(&self, a: Area) -> image::DynamicImage {
+        let pixels = || {
+            (a.y..a.y + a.h).flat_map(|row| {
+                let start = row * self.stride + a.x * 4;
+                self.data[start..start + a.w * 4].chunks_exact(4)
+            })
+        };
+        let color = |p: &[u8]| if self.bgr { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] };
+        const SIZE: &str = "as many pixels as it says";
+        if pixels().all(|p| p[3] == 255) {
+            let mut rgb = Vec::with_capacity(a.w * a.h * 3);
+            pixels().for_each(|p| rgb.extend(color(p)));
+            return image::RgbImage::from_raw(a.w as u32, a.h as u32, rgb).expect(SIZE).into();
+        }
         let mut rgba = Vec::with_capacity(a.w * a.h * 4);
-        let mut opaque = true;
-        for row in a.y..a.y + a.h {
-            let start = row * self.stride + a.x * 4;
-            for p in self.data[start..start + a.w * 4].chunks_exact(4) {
-                let (r, g, b) = if self.bgr { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
-                let alpha = p[3];
-                opaque &= alpha == 255;
-                // KWin has already multiplied the colors by the alpha
-                let plain = |c: u8| if alpha == 0 { 0 } else { (c as u32 * 255 / alpha as u32).min(255) as u8 };
-                rgba.extend([plain(r), plain(g), plain(b), alpha]);
-            }
+        for p in pixels() {
+            let alpha = p[3];
+            // KWin has already multiplied the colors by the alpha
+            let plain = |c: u8| if alpha == 0 { 0 } else { (c as u32 * 255 / alpha as u32).min(255) as u8 };
+            rgba.extend(color(p).map(plain));
+            rgba.push(alpha);
         }
-        let picture = image::RgbaImage::from_raw(a.w as u32, a.h as u32, rgba).expect("as many pixels as it says");
-        let picture = image::DynamicImage::ImageRgba8(picture);
-        if opaque {
-            image::DynamicImage::ImageRgb8(picture.into_rgb8())
-        } else {
-            picture
-        }
+        image::RgbaImage::from_raw(a.w as u32, a.h as u32, rgba).expect(SIZE).into()
+    }
+}
+
+/// Lets GTK draw the picture straight from where KWin left it.
+struct Shared(Arc<Pixels>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.data
     }
 }
 
@@ -238,6 +254,8 @@ struct Inner {
     app: gtk4::Application,
     state: SharedState,
     notifs: NotificationCenter,
+    osd: Osd,
+    recorder: Recorder,
     /// While the user chooses.
     windows: RefCell<Vec<gtk4::Window>>,
     busy: Cell<bool>,
@@ -250,11 +268,13 @@ struct Inner {
 pub struct Capture(Rc<Inner>);
 
 impl Capture {
-    pub fn new(app: &gtk4::Application, state: SharedState, notifs: NotificationCenter) -> Self {
+    pub fn new(app: &gtk4::Application, state: SharedState, notifs: NotificationCenter, osd: Osd, recorder: Recorder) -> Self {
         Self(Rc::new(Inner {
             app: app.clone(),
             state,
             notifs,
+            osd,
+            recorder,
             windows: RefCell::default(),
             busy: Cell::new(false),
             purpose: Cell::new(Purpose::Picture),
@@ -337,6 +357,7 @@ impl Capture {
         }
         // The pictures are several megabytes each
         glib::timeout_add_local_once(Duration::from_millis(400), trim_heap);
+        crate::state::release_code_soon();
     }
 
     fn freeze(&self, monitor: &gdk::Monitor, name: String, pixels: Arc<Pixels>) {
@@ -360,6 +381,7 @@ impl Capture {
         layers.set_child(Some(&frozen));
 
         let (bar, hint) = self.toolbar(&name);
+        let place = monitor.clone();
         layers.add_overlay(&bar);
         // Follows the corner of what is being chosen
         let size = gtk4::Label::new(None);
@@ -414,12 +436,16 @@ impl Capture {
                     let real = to_pixels(&a, (frozen.width(), frozen.height()), &pixels);
                     let purpose = me.0.purpose.get();
                     me.close();
-                    me.deliver(pixels.clone(), real, purpose);
+                    if purpose == Purpose::Film {
+                        me.film(recorder::region_of(&place, a.x(), a.y(), a.width(), a.height()));
+                    } else {
+                        me.deliver(pixels.clone(), real, purpose);
+                    }
                 } else {
                     frozen.choose(None);
                     bar.set_visible(true);
                     size.set_visible(false);
-                    hint.set_text("Arrastra para elegir qué parte quieres · Esc para salir");
+                    hint.set_text(explain(me.0.purpose.get()));
                 }
             });
         }
@@ -453,8 +479,21 @@ impl Capture {
     /// Closes everything and takes something whole, once the windows are gone.
     fn from_toolbar(&self, what: Whole) {
         self.close();
+        if self.0.purpose.get() == Purpose::Film {
+            return match what {
+                Whole::Screen(name) => self.film(What::Screen(name)),
+                Whole::Window => self.film(What::Window),
+                Whole::Workspace => {}
+            };
+        }
         let me = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(180), move || me.take(what));
+    }
+
+    /// Records it, once the frozen screen is gone.
+    fn film(&self, what: What) {
+        let recorder = self.0.recorder.clone();
+        glib::timeout_add_local_once(Duration::from_millis(250), move || recorder.start(what));
     }
 
     fn toolbar(&self, screen: &str) -> (gtk4::Box, gtk4::Label) {
@@ -464,7 +503,10 @@ impl Capture {
         root.set_valign(gtk4::Align::Start);
         root.set_margin_top(22);
         let row = ui::hbox(4);
-        let hint = gtk4::Label::new(Some("Arrastra para elegir · Enter toma toda la pantalla · Esc para salir"));
+        let hint = gtk4::Label::new(Some(match self.0.purpose.get() {
+            Purpose::Film => "Arrastra para grabar una parte · Enter graba toda la pantalla · Esc para salir",
+            _ => "Arrastra para elegir · Enter toma toda la pantalla · Esc para salir",
+        }));
         hint.add_css_class("p-detail");
         let button = |icon: &str, text: &str| {
             let b = gtk4::Button::new();
@@ -487,6 +529,10 @@ impl Capture {
         if crate::tools::has("zbarimg") {
             purposes.push((Purpose::Code, button("view-barcode-qr", "QR")));
         }
+        if recorder::available() && self.0.recorder.status().is_none() {
+            purposes.push((Purpose::Film, button("media-record-symbolic", "Grabar")));
+        }
+        let mut everything = None;
         for (i, (purpose, b)) in purposes.iter().enumerate() {
             if *purpose == self.0.purpose.get() {
                 b.add_css_class("p-choice-on");
@@ -495,15 +541,20 @@ impl Capture {
             if i == 0 {
                 for (icon, text, what) in &wholes {
                     let b = button(icon, text);
-                    let (me, what) = (self.clone(), what.clone());
-                    b.connect_clicked(move |_| me.from_toolbar(what.clone()));
+                    let (me, run) = (self.clone(), what.clone());
+                    b.connect_clicked(move |_| me.from_toolbar(run.clone()));
                     row.append(&b);
+                    if *what == Whole::Workspace {
+                        // One recording is one screen
+                        b.set_visible(self.0.purpose.get() != Purpose::Film);
+                        everything = Some(b.downgrade());
+                    }
                 }
             }
         }
         let weak: Vec<_> = purposes.iter().map(|(p, b)| (*p, b.downgrade())).collect();
         for (purpose, b) in &purposes {
-            let (me, purpose, all, hint) = (self.clone(), *purpose, weak.clone(), hint.clone());
+            let (me, purpose, all, hint, everything) = (self.clone(), *purpose, weak.clone(), hint.clone(), everything.clone());
             b.connect_clicked(move |_| {
                 me.0.purpose.set(purpose);
                 for (p, b) in all.iter().filter_map(|(p, b)| Some((p, b.upgrade()?))) {
@@ -513,11 +564,10 @@ impl Capture {
                         b.remove_css_class("p-choice-on");
                     }
                 }
-                hint.set_text(match purpose {
-                    Purpose::Picture => "Arrastra para elegir qué parte quieres · Esc para salir",
-                    Purpose::Text => "Arrastra sobre las palabras que quieres copiar",
-                    Purpose::Code => "Arrastra alrededor del código",
-                });
+                hint.set_text(explain(purpose));
+                if let Some(b) = everything.as_ref().and_then(|b| b.upgrade()) {
+                    b.set_visible(purpose != Purpose::Film);
+                }
             });
         }
         let close = ui::icon_button("window-close-symbolic", "Salir");
@@ -554,9 +604,7 @@ impl Capture {
                 let mut png = Vec::new();
                 picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
                 let name = format!("Captura de pantalla_{}", Local::now().format("%Y%m%d_%H%M%S"));
-                let file = (1..)
-                    .map(|n| folder.join(if n == 1 { format!("{name}.png") } else { format!("{name}_{n}.png") }))
-                    .find(|p| !p.exists())?;
+                let file = crate::tools::free_name(&folder, &name, "png");
                 let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, &png));
                 let small = picture.resize(PREVIEW, 170, image::imageops::FilterType::Triangle).into_rgba8();
                 copy_picture(png);
@@ -573,44 +621,21 @@ impl Capture {
     }
 
     fn tell(&self, file: Option<PathBuf>, small: image::RgbaImage) {
-        let (w, h) = small.dimensions();
-        let bytes = glib::Bytes::from_owned(small.into_raw());
-        let preview = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8, &bytes, w as usize * 4);
         let mut notice = Notice {
             app_name: "Capturas".into(),
             icon: "camera-photo".into(),
-            preview: Some(preview.upcast()),
-            transient: true,
+            preview: Some(crate::tools::to_texture(small).upcast()),
             ..Default::default()
         };
         let Some(file) = file else {
             notice.summary = "Captura copiada".into();
             notice.body = "No se pudo guardar en el disco".into();
+            notice.transient = true;
             self.0.notifs.tell(notice, |_| {});
             return;
         };
         notice.summary = "Captura copiada y guardada".into();
-        notice.actions = vec![
-            ("default".into(), String::new()),
-            ("edit".into(), "Editar".into()),
-            ("folder".into(), "Carpeta".into()),
-            ("delete".into(), "Borrar".into()),
-        ];
-        self.0.notifs.tell(notice, move |action| {
-            let path = file.to_string_lossy().into_owned();
-            let uri = gio::File::for_path(&file).uri().to_string();
-            match action {
-                "edit" if crate::tools::has("spectacle") => crate::apps::run_command("spectacle", &["--edit-existing", &path]),
-                "folder" => crate::apps::show_in_folder(uri),
-                "delete" => {
-                    let file = gio::File::for_path(&file);
-                    glib::spawn_future_local(async move {
-                        let _ = file.trash_future(glib::Priority::DEFAULT).await;
-                    });
-                }
-                _ => crate::apps::open_uri(&uri),
-            }
-        });
+        crate::tools::tell_file(&self.0.notifs, &self.0.osd, notice, file, crate::tools::FileKind::Picture);
     }
 }
 
@@ -631,6 +656,15 @@ fn monitors() -> Vec<(gdk::Monitor, String)> {
             Some((m, name))
         })
         .collect()
+}
+
+fn explain(purpose: Purpose) -> &'static str {
+    match purpose {
+        Purpose::Picture => "Arrastra para elegir qué parte quieres · Esc para salir",
+        Purpose::Text => "Arrastra sobre las palabras que quieres copiar",
+        Purpose::Code => "Arrastra alrededor del código",
+        Purpose::Film => "Arrastra para grabar una parte, o elige Ventana o Pantalla",
+    }
 }
 
 /// The same folder Spectacle uses, so that all of them are together.

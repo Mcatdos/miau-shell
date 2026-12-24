@@ -10,6 +10,7 @@ use crate::osd::Osd;
 use crate::overflow_drawer::OverflowDrawer;
 use crate::phone::Phones;
 use crate::quick_panel::{QuickPanel, QuickTab};
+use crate::recorder::{self, Stage};
 use crate::state::{
     make_app_icon, notify_layout_change, notify_pins_change, notify_widgets_change, SharedState,
 };
@@ -397,7 +398,18 @@ pub fn build_taskbar(
         let ua1 = update_arrows.clone();
         hadj.connect_value_changed(move |_| ua1());
         let ua2 = update_arrows.clone();
-        hadj.connect_changed(move |_| ua2());
+        let waiting = Rc::new(Cell::new(false));
+        // This comes while GTK is giving each part its place: what is shown or hidden meanwhile gets none,
+        // and the whole bar stays out of place
+        hadj.connect_changed(move |_| {
+            if !waiting.replace(true) {
+                let (ua2, waiting) = (ua2.clone(), waiting.clone());
+                glib::idle_add_local_once(move || {
+                    waiting.set(false);
+                    ua2();
+                });
+            }
+        });
     }
 
     bar.append(&left_arrow);
@@ -809,6 +821,80 @@ pub fn build_taskbar(
         });
     }
     sys_pill.prepend(&spy_btn);
+
+    // A recording in progress: how long it is, and a click ends it
+    let rec_btn = gtk4::Button::new();
+    rec_btn.add_css_class("sys-btn");
+    rec_btn.set_valign(gtk4::Align::Center);
+    let rec_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let rec_icon = gtk4::Image::from_icon_name("media-record-symbolic");
+    rec_icon.add_css_class("rec-dot");
+    let rec_lbl = gtk4::Label::new(None);
+    rec_lbl.add_css_class("sys-bat-pct");
+    rec_lbl.add_css_class("rec-time");
+    rec_box.append(&rec_icon);
+    rec_box.append(&rec_lbl);
+    rec_btn.set_child(Some(&rec_box));
+    // The last seconds are being kept: a click saves them
+    let replay_btn = gtk4::Button::new();
+    replay_btn.add_css_class("sys-btn");
+    replay_btn.set_valign(gtk4::Align::Center);
+    let replay_icon = gtk4::Image::from_icon_name("media-seek-backward-symbolic");
+    replay_btn.set_child(Some(&replay_icon));
+    {
+        let recorder = tools.recorder().clone();
+        let time = {
+            let (recorder, label) = (recorder.clone(), rec_lbl.clone());
+            Rc::new(move || {
+                if let Some((stage, length)) = recorder.status() {
+                    label.set_text(&match stage {
+                        Stage::Preparing | Stage::Saving => "…".to_string(),
+                        _ => recorder::clock(length),
+                    });
+                }
+            })
+        };
+        let sync = {
+            let (recorder, time) = (recorder.clone(), time.clone());
+            let (btn, icon, replay) = (rec_btn.clone(), rec_icon.clone(), replay_btn.clone());
+            move || {
+                let status = recorder.status();
+                btn.set_visible(status.is_some());
+                let paused = status.is_some_and(|(stage, _)| stage == Stage::Paused);
+                icon.set_icon_name(Some(if paused { "media-playback-pause-symbolic" } else { "media-record-symbolic" }));
+                btn.set_tooltip_text(Some(match status.map(|(stage, _)| stage) {
+                    Some(Stage::Preparing) => "Preparando la grabación · Clic: cancelar",
+                    Some(Stage::Saving) => "Guardando la grabación",
+                    Some(Stage::Paused) => "Grabación en pausa · Clic: terminar · Clic derecho: continuar",
+                    _ => "Grabando la pantalla · Clic: terminar · Clic derecho: pausar",
+                }));
+                replay.set_visible(recorder.is_replaying());
+                let kept = recorder::seconds_text(recorder.config().replay_seconds);
+                replay.set_tooltip_text(Some(&format!("Repetición encendida · Clic: guardar los últimos {kept}")));
+                time();
+            }
+        };
+        sync();
+        recorder.connect_changed(sync);
+        recorder.connect_tick(move || time());
+        {
+            let recorder = recorder.clone();
+            rec_btn.connect_clicked(move |_| recorder.stop());
+        }
+        {
+            let recorder = recorder.clone();
+            replay_btn.connect_clicked(move |_| recorder.save_replay());
+        }
+        let right = gtk4::GestureClick::new();
+        right.set_button(3);
+        right.connect_pressed(move |g, _, _, _| {
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            recorder.toggle_pause();
+        });
+        rec_btn.add_controller(right);
+    }
+    sys_pill.prepend(&replay_btn);
+    sys_pill.prepend(&rec_btn);
 
     // Notifications + Media button (with unread badge)
     let notif_btn = gtk4::Button::new();
@@ -1462,7 +1548,7 @@ pub fn build_taskbar(
         let bat_ic_l = bat_icon.clone();
         let bat_lbl_l = bat_lbl.clone();
         let notif_ic_l = notif_icon.clone();
-        let extra_icons = [disk_icon.clone(), phone_icon.clone(), mic_icon.clone(), cam_icon.clone()];
+        let extra_icons = [disk_icon.clone(), phone_icon.clone(), mic_icon.clone(), cam_icon.clone(), rec_icon.clone(), replay_icon.clone()];
         let clip_btn_l = clip_btn.clone();
         let tools_btn_l = tools_btn.clone();
         let widgets_btn_l = widgets_btn.clone();

@@ -4,6 +4,7 @@ use crate::apps::run_command;
 use crate::capture::{Capture, Purpose, Whole};
 use crate::notifications::{Notice, NotificationCenter};
 use crate::osd::Osd;
+use crate::recorder::{self, Recorder, What};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 use serde::Deserialize;
@@ -60,6 +61,7 @@ struct Inner {
     notifs: NotificationCenter,
     osd: Osd,
     capture: Capture,
+    recorder: Recorder,
     folder: PathBuf,
     plugins: RefCell<Vec<Plugin>>,
     /// Files that could not be understood, and why.
@@ -79,11 +81,12 @@ pub fn has(program: &str) -> bool {
 }
 
 impl Tools {
-    pub fn new(notifs: NotificationCenter, osd: Osd, capture: Capture) -> Self {
+    pub fn new(notifs: NotificationCenter, osd: Osd, capture: Capture, recorder: Recorder) -> Self {
         let me = Self(Rc::new(Inner {
             notifs,
             osd,
             capture,
+            recorder: recorder.clone(),
             folder: dirs::config_dir().unwrap_or_default().join("miau-shell/plugins"),
             plugins: RefCell::default(),
             broken: RefCell::default(),
@@ -94,7 +97,15 @@ impl Tools {
         }));
         me.read_plugins();
         me.watch_folder();
+        {
+            let me = me.clone();
+            recorder.connect_changed(move || me.changed());
+        }
         me
+    }
+
+    pub fn recorder(&self) -> &Recorder {
+        &self.0.recorder
     }
 
     pub fn connect_changed(&self, cb: impl Fn() + 'static) {
@@ -129,14 +140,23 @@ impl Tools {
         });
     }
 
-    /// Spectacle records.
+    /// Begins to record, or ends if it was recording. Without GPU Screen Recorder, Spectacle does it.
     pub fn film(&self, what: Film) {
-        let how = match what {
-            Film::Region => "r",
-            Film::Screen => "s",
-            Film::Window => "w",
-        };
-        glib::timeout_add_local_once(PANEL_GOES, move || run_command("spectacle", &["--record", how]));
+        if self.0.recorder.status().is_some() {
+            return self.0.recorder.stop();
+        }
+        let me = self.clone();
+        glib::timeout_add_local_once(PANEL_GOES, move || {
+            let ours = recorder::available();
+            match what {
+                Film::Region if ours => me.0.capture.choose(Purpose::Film),
+                Film::Screen if ours => me.0.recorder.start_screen(),
+                Film::Window if ours => me.0.recorder.start(What::Window),
+                Film::Region => run_command("spectacle", &["--record", "r"]),
+                Film::Screen => run_command("spectacle", &["--record", "s"]),
+                Film::Window => run_command("spectacle", &["--record", "w"]),
+            }
+        });
     }
 
     pub fn read_text(&self) {
@@ -427,6 +447,90 @@ fn notice(from: &str, icon: &str, summary: &str, body: &str) -> Notice {
     }
 }
 
+/// The first name that is not taken.
+pub fn free_name(folder: &Path, name: &str, extension: &str) -> PathBuf {
+    let numbered = |n: u32| folder.join(if n == 1 { format!("{name}.{extension}") } else { format!("{name}_{n}.{extension}") });
+    (1..).map(numbered).find(|p| !p.exists()).expect("there is always another number")
+}
+
+pub fn to_texture(picture: image::RgbaImage) -> gdk::MemoryTexture {
+    let (w, h) = picture.dimensions();
+    let bytes = glib::Bytes::from_owned(picture.into_raw());
+    gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8, &bytes, w as usize * 4)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Picture,
+    Video,
+}
+
+/// Tells about a file that has just been saved, with buttons for what one does with it. It stays in the
+/// panel, to copy it again later.
+pub fn tell_file(notifs: &NotificationCenter, osd: &Osd, mut notice: Notice, file: PathBuf, kind: FileKind) {
+    let mut add = |id: &str, text: &str| notice.actions.push((id.into(), text.into()));
+    add("default", "");
+    add("copy", "Copiar");
+    if kind == FileKind::Picture && has("spectacle") {
+        add("edit", "Editar");
+    }
+    add("folder", "Carpeta");
+    add("delete", "Borrar");
+    notice.resident = true;
+    let (center, osd, me) = (notifs.clone(), osd.clone(), Rc::new(Cell::new(0)));
+    let id = me.clone();
+    me.set(notifs.tell(notice, move |action| {
+        if !file.exists() {
+            osd.message("dialog-warning-symbolic", "Ese archivo ya no está");
+            return center.remove(id.get());
+        }
+        let uri = gio::File::for_path(&file).uri().to_string();
+        match action {
+            "copy" => {
+                let (osd, file) = (osd.clone(), file.clone());
+                crate::ui::background(move || copy_file(&file, kind), move |done| {
+                    if done {
+                        osd.message("edit-copy-symbolic", if kind == FileKind::Picture { "Captura copiada" } else { "Video copiado" });
+                    }
+                });
+            }
+            "edit" => run_command("spectacle", &["--edit-existing", &file.to_string_lossy()]),
+            "folder" => crate::apps::show_in_folder(uri),
+            "delete" => {
+                let (center, osd, id, file) = (center.clone(), osd.clone(), id.get(), gio::File::for_path(&file));
+                glib::spawn_future_local(async move {
+                    match file.trash_future(glib::Priority::DEFAULT).await {
+                        Ok(()) => center.remove(id),
+                        Err(_) => osd.message("dialog-warning-symbolic", "No se pudo mover a la papelera"),
+                    }
+                });
+            }
+            _ => crate::apps::open_uri(&uri),
+        }
+    }));
+}
+
+/// Pictures are copied as such, to paste them in a chat or a drawing. Videos as files, like the file
+/// manager does. The file itself is what `wl-copy` reads: it never passes through here.
+fn copy_file(file: &Path, kind: FileKind) -> bool {
+    let mut command = Command::new("wl-copy");
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    if kind == FileKind::Picture {
+        let Ok(input) = std::fs::File::open(file) else {
+            return false;
+        };
+        return command.args(["--type", "image/png"]).stdin(input).status().is_ok_and(|s| s.success());
+    }
+    let uri = format!("{}\r\n", gio::File::for_path(file).uri());
+    let Ok(mut child) = command.args(["--type", "text/uri-list"]).stdin(Stdio::piped()).spawn() else {
+        return false;
+    };
+    if let Some(mut input) = child.stdin.take() {
+        let _ = input.write_all(uri.as_bytes());
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
 /// GTK only copies from the window that has the keyboard, and there is none here.
 pub fn copy(text: &str) {
     let text = text.to_string();
@@ -452,6 +556,16 @@ mod tests {
         assert_eq!((p.name.as_str(), p.every, p.icon.as_str()), ("mio", 5, "application-x-addon"));
         assert_eq!(parse("{\n\"run\": }", "x"), Err("línea 2: no se entiende".into()));
         assert!(parse(r#"{"name": "nada"}"#, "x").is_err());
+    }
+
+    #[test]
+    fn names_that_are_taken() {
+        let folder = std::env::temp_dir().join(format!("miau-nombres-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(free_name(&folder, "a", "mp4"), folder.join("a.mp4"));
+        std::fs::write(folder.join("a.mp4"), "").unwrap();
+        assert_eq!(free_name(&folder, "a", "mp4"), folder.join("a_2.mp4"));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

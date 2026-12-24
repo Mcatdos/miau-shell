@@ -480,6 +480,15 @@ scrollbar slider {
     color: #F97316;
 }
 
+.rec-dot,
+.light-glass-text .rec-dot {
+    color: #EF4444;
+}
+
+.rec-time {
+    font-feature-settings: "tnum";
+}
+
 /* ── Counters and progress over the icons of the taskbar ── */
 .task-count {
     margin: -5px -6px 0 0;
@@ -993,6 +1002,10 @@ scrollbar slider {
     color: var(--fg);
     font-size: 12.5px;
     font-weight: 500;
+}
+
+.notif-four .p-btn {
+    padding: 0 4px;
 }
 
 .p-btn:hover {

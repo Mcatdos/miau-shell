@@ -433,6 +433,7 @@ impl Popup {
                 WidgetExt::unrealize(&win);
             }
             trim_heap();
+            crate::state::release_code_soon();
         });
     }
 

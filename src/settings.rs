@@ -2062,13 +2062,16 @@ pub fn build_settings_window(
                 move |on| {
                     let st = st.clone();
                     gtk4::glib::spawn_future_local(async move {
-                        if crate::shortcuts::give_capture_key(on).await {
+                        if crate::shortcuts::give_keys(crate::shortcuts::Keys::Capture, on).await {
                             st.borrow_mut().config.capture_key_ours = Some(on);
                             st.borrow().config.save();
                         }
                     });
                 }
             }));
+            if crate::recorder::available() {
+                add_recording_rows(&col_c, &state_c);
+            }
 
             // Section 9: Show Desktop edge button
             col_c.append(&make_switch_row(
@@ -2252,6 +2255,43 @@ fn make_chips_row(title: &str, options: &[&str], active: Option<usize>, on_pick:
         row.append(&chip);
     }
     row
+}
+
+/// How the screen is recorded. What changes most often is in the panel of tools.
+fn add_recording_rows(col: &gtk4::Box, state: &SharedState) {
+    use crate::recorder::{Quality, RecordConfig};
+    let now = state.borrow().config.recording.clone();
+    let set = |change: fn(&mut RecordConfig, usize)| {
+        let state = state.clone();
+        move |i: usize| {
+            let mut st = state.borrow_mut();
+            change(&mut st.config.recording, i);
+            st.config.save();
+        }
+    };
+    const FPS: [u32; 3] = [30, 60, 120];
+    const SECONDS: [u32; 4] = [15, 30, 60, 300];
+    col.append(&make_section_label("Grabación de pantalla"));
+    let names = Quality::ALL.map(|(_, name)| name);
+    let active = Quality::ALL.iter().position(|(q, _)| *q == now.quality);
+    col.append(&make_chips_row("Calidad", &names, active, set(|c, i| c.quality = Quality::ALL[i].0)));
+    let active = FPS.iter().position(|f| *f == now.fps);
+    col.append(&make_chips_row("Cuadros por segundo", &["30", "60", "120"], active, set(|c, i| c.fps = FPS[i])));
+    let active = SECONDS.iter().position(|s| *s == now.replay_seconds);
+    let times = ["15 s", "30 s", "1 min", "5 min"];
+    col.append(&make_chips_row("Repetición instantánea", &times, active, set(|c, i| c.replay_seconds = SECONDS[i])));
+    let tracks = set(|c, on| c.two_tracks = on == 1);
+    col.append(&make_switch_row("Micrófono en una pista aparte, para editar", now.two_tracks, move |on| tracks(on as usize)));
+    let st = state.clone();
+    col.append(&make_switch_row("Win + R y sus variantes graban con miau-shell (si no, Spectacle)", now.keys_ours.unwrap_or(true), move |on| {
+        let st = st.clone();
+        gtk4::glib::spawn_future_local(async move {
+            if crate::shortcuts::give_keys(crate::shortcuts::Keys::Record, on).await {
+                st.borrow_mut().config.recording.keys_ours = Some(on);
+                st.borrow().config.save();
+            }
+        });
+    }));
 }
 
 /// Asks for the folder with the wallpapers and shows the first one.

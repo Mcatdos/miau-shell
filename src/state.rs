@@ -15,6 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
     fn mallopt(param: i32, value: i32) -> i32;
+    fn madvise(start: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
 }
 
 /// Tunes glibc malloc before GTK/Wayland spawn threads so temporary buffers return
@@ -72,6 +73,56 @@ pub fn trim_heap() {
     unsafe {
         let _ = malloc_trim(0);
     }
+}
+
+/// A while after the last call, gives back the parts of the program and its libraries that are in memory
+/// just because they were used once: the graphics driver alone brings 25 MB to start. What is needed again
+/// comes from the disk cache by itself, in microseconds.
+pub fn release_code_soon() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    let turn = TURN.fetch_add(1, Relaxed) + 1;
+    glib::timeout_add_local_once(std::time::Duration::from_secs(8), move || {
+        if TURN.load(Relaxed) == turn {
+            std::thread::spawn(release_code);
+        }
+    });
+}
+
+fn release_code() {
+    const DONTNEED: i32 = 4;
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+    for (start, length) in untouched(&maps) {
+        // Safety: they are read-only and identical to the file they come from, which is read again when needed
+        unsafe { madvise(start as *mut _, length, DONTNEED) };
+    }
+}
+
+/// Start and length of the big pieces of files that nobody can have changed in memory.
+fn untouched(maps: &str) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut now = None;
+    let mut present = 0;
+    for line in maps.lines() {
+        let mut words = line.split_ascii_whitespace();
+        let (Some(first), Some(second)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if let Some((start, end)) = first.split_once('-') {
+            let range = usize::from_str_radix(start, 16).ok().zip(usize::from_str_radix(end, 16).ok());
+            let of_a_file = line.split_ascii_whitespace().nth(5).is_some_and(|f| f.starts_with('/'));
+            now = range.filter(|_| of_a_file && matches!(second, "r--p" | "r-xp"));
+            present = 0;
+        } else if first == "Rss:" {
+            present = second.parse().unwrap_or(0);
+        } else if first == "Anonymous:" {
+            // Those pages are ours: the addresses the loader wrote in them would be lost
+            if let Some((start, end)) = now.take().filter(|_| second == "0" && present >= 512) {
+                found.push((start, end - start));
+            }
+        }
+    }
+    found
 }
 
 pub type SharedState = Rc<RefCell<AppState>>;
@@ -631,4 +682,28 @@ pub fn rgb_buf_to_texture(buf: RgbBuf) -> gdk::MemoryTexture {
 
 pub fn make_app_icon(icon_name: &str, pixel_size: i32) -> gtk4::Image {
     make_themed_icon(icon_name, pixel_size)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn only_what_can_be_read_again_is_released() {
+        let piece = |range: &str, perms: &str, file: &str, rss: u32, anonymous: u32| {
+            format!("{range} {perms} 00000000 08:01 12 {file}\nSize: 4000 kB\nRss: {rss} kB\nAnonymous: {anonymous} kB\nVmFlags: rd mr\n")
+        };
+        let maps = [
+            piece("1000-3000", "r-xp", "/usr/lib/a.so", 2000, 0),
+            piece("3000-4000", "r--p", "/usr/lib/a.so", 2000, 8),
+            piece("4000-5000", "rw-p", "/usr/lib/a.so", 2000, 0),
+            piece("5000-6000", "r--p", "/usr/lib/small.so", 100, 0),
+            piece("6000-7000", "r--s", "/usr/share/cache", 2000, 0),
+            piece("7000-8000", "r-xp", "", 2000, 0),
+            piece("8000-9000", "r--p", "/usr/lib/b.so", 600, 0),
+        ];
+        assert_eq!(untouched(&maps.concat()), [(0x1000, 0x2000), (0x8000, 0x1000)]);
+        release_code();
+        assert_eq!("still".to_uppercase(), "STILL");
+    }
 }
