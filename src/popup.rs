@@ -506,6 +506,11 @@ impl Popup {
         crate::state::draw_with_gpu(&self.win);
 
         let (x, y, w, h) = self.layout();
+        if self.is_visible() {
+            // Another panel in the same window: it takes its place at once, without coming in again
+            self.bubble.settle_at(x, y, w, h);
+            return;
+        }
         self.bubble.pop_in_at(x, y, w, h);
         self.win.present();
     }

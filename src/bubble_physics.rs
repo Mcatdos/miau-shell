@@ -387,6 +387,12 @@ impl BubbleDragHandle {
         }
     }
 
+    /// Like `reshape`, forgetting where the user had dragged it.
+    pub fn settle_at(&self, x: f64, y: f64, w: f64, h: f64) {
+        self.motion.borrow_mut().moved_by_user = false;
+        self.reshape(x, y, w, h);
+    }
+
     /// Smoothly glides the panel to `(nx, ny)` with soap-bubble physics (e.g. "Centrar" button!).
     pub fn glide_to(&self, nx: f64, ny: f64, w: f64, h: f64) {
         let start_loop = {
@@ -508,9 +514,12 @@ impl BubbleDragHandle {
                 if !st.anim_running || st.anim_gen != gen {
                     FrameAction::Stop
                 } else {
-                    // Refresh actual size once GTK finishes layout
-                    let rw = panel_l.width();
-                    let rh = panel_l.height();
+                    // The size asked for, if there is one: after changing the content, the real one is
+                    // still the old one until the next layout
+                    let (rw, rh) = match panel_l.size_request() {
+                        (w, h) if w > 0 && h > 0 => (w, h),
+                        _ => (panel_l.width(), panel_l.height()),
+                    };
                     if rw > 40 && rh > 40 {
                         st.w = rw as f64;
                         st.h = rh as f64;

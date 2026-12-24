@@ -161,6 +161,11 @@ impl Launcher {
             });
         }
         {
+            // With something written, the box keeps Esc for itself
+            let popup = popup.clone();
+            search.connect_stop_search(move |_| popup.hide());
+        }
+        {
             // The arrows walk through the applications without leaving the search box
             let me = me.clone();
             let keys = gtk4::EventControllerKey::new();

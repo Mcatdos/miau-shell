@@ -231,13 +231,20 @@ impl OverflowDrawer {
             c_card.add_css_class("p-card");
             let t_lbl = gtk4::Label::new(Some(&now.format("%H:%M").to_string()));
             t_lbl.add_css_class("p-name");
-            let d_lbl = gtk4::Label::new(Some(&now.format("%A %d/%m/%Y").to_string()));
+            let d_lbl = gtk4::Label::new(Some(&crate::calendar::long_date(now.date_naive())));
             d_lbl.add_css_class("p-detail");
             d_lbl.set_hexpand(true);
             d_lbl.set_halign(gtk4::Align::End);
             c_card.append(&t_lbl);
             c_card.append(&d_lbl);
-            self.content_box.append(&c_card);
+            let open = crate::ui::row_button(&c_card);
+            open.set_tooltip_text(Some("Abrir el calendario"));
+            let (qp, popup) = (quick_panel.clone(), self.popup.clone());
+            open.connect_clicked(move |_| {
+                popup.hide();
+                qp.show_at(QuickTab::Calendar, anchor_x);
+            });
+            self.content_box.append(&open);
         }
 
         // 4. Collapsed Quick Actions (Launcher, Clipboard, Widgets, Settings)

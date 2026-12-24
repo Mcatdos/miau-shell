@@ -1,5 +1,6 @@
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::kwin_capture::capture_window_thumbnail;
+use crate::kwin_glass_bridge as kwin;
 use crate::state::{make_app_icon, rgb_buf_to_texture, trim_heap, SharedState};
 use crate::wallpaper::RgbBuf;
 use crate::windows::OpenWindow;
@@ -87,25 +88,8 @@ impl WindowPreviewPopup {
         win.set_child(Some(&glass.overlay));
 
         // Sync WindowPreview full-window glass slot with KWin GPU shader
-        win.connect_show(|_| {
-            crate::kwin_glass_bridge::set_panel_rect(
-                crate::kwin_glass_bridge::SLOT_PREVIEW,
-                crate::kwin_glass_bridge::WIN_PREVIEW,
-                2,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                18.0,
-                1.0,
-                1.0,
-                0.0,
-                1.0,
-            );
-        });
-        win.connect_hide(|_| {
-            crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_PREVIEW);
-        });
+        win.connect_show(|_| kwin::hold_whole_window(kwin::SLOT_PREVIEW, kwin::WIN_PREVIEW));
+        win.connect_hide(|_| kwin::release_whole_window(kwin::SLOT_PREVIEW));
 
         let popup = Self {
             win: win.clone(),

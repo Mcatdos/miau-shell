@@ -127,6 +127,42 @@ pub struct DesktopApp {
     pub modified_secs: u64,
 }
 
+/// Opens a folder in the file manager.
+pub fn show_folder(path: &str) {
+    use gtk4::gio;
+    use gtk4::prelude::*;
+    let uri = gio::File::for_path(path).uri().to_string();
+    let token = crate::state::activation_token().unwrap_or_default();
+    gtk4::glib::spawn_future_local(async move {
+        let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await else {
+            return;
+        };
+        // The file manager runs on its own, not as something started by the shell
+        let asked = bus
+            .call_future(
+                Some("org.freedesktop.FileManager1"),
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1",
+                "ShowFolders",
+                Some(&(vec![uri.clone()], token).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                20_000,
+            )
+            .await;
+        if asked.is_err() {
+            std::thread::spawn(move || {
+                let _ = crate::state::user_command("systemd-run")
+                    .args(["--user", "--scope", "--quiet", "--collect", "--", "xdg-open", &uri])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+        }
+    });
+}
+
 impl DesktopApp {
     /// Launches the application in its own systemd user scope (just like PlasmaShell/kstart)
     /// so launched apps (Brave, Discord, games) NEVER pollute `miau-shell.service`'s cgroup RAM,

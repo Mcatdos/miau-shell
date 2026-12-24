@@ -677,6 +677,8 @@ impl ClipboardPopup {
                 *p_c.query.borrow_mut() = e.text().to_string();
                 p_c.rebuild_list();
             });
+            let p_esc = popup.clone();
+            search_entry.connect_stop_search(move |_| p_esc.hide());
             let p_act = popup.clone();
             search_entry.connect_activate(move |e| {
                 // `search-changed` is delayed: Enter right after typing must use the current text

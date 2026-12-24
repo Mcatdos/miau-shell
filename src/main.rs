@@ -1,9 +1,11 @@
 mod app_search;
 mod apps;
 mod bubble_physics;
+mod calendar;
 mod clipboard;
 mod context_menu;
 mod desktop;
+mod disks;
 mod glass_panel;
 mod hotkey;
 mod icons;
@@ -12,6 +14,7 @@ mod kwin_glass_bridge;
 mod launcher;
 mod liquid_glass;
 mod notifications;
+mod osd;
 mod overflow_drawer;
 mod plasma_import;
 mod popup;
@@ -19,6 +22,7 @@ mod plasmoids;
 mod quick_panel;
 mod settings;
 mod settings_theme;
+mod shortcuts;
 mod state;
 mod sys_control;
 mod taskbar;
@@ -162,12 +166,74 @@ fn main() {
             }
             _ => {}
         }
+        let disks = disks::Disks::watch();
+        let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
         let quick_panel = quick_panel::QuickPanel::new(
             app,
             shared.clone(),
             primary_mon.as_ref(),
             notif_center.clone(),
+            disks.clone(),
         );
+        {
+            let (notifs, all) = (notif_center.clone(), disks.clone());
+            // Volume and notification about it: it goes away with what was plugged in
+            let told: Rc<RefCell<Vec<(String, u32)>>> = Rc::default();
+            {
+                let (notifs, all, told) = (notif_center.clone(), disks.clone(), told.clone());
+                disks.connect_changed(move || {
+                    let here = all.volumes();
+                    let gone: Vec<u32> = told.borrow().iter().filter(|(k, _)| !here.iter().any(|v| v.key() == k)).map(|t| t.1).collect();
+                    told.borrow_mut().retain(|(_, id)| !gone.contains(id));
+                    for id in gone {
+                        notifs.remove(id);
+                    }
+                });
+            }
+            disks.connect_added(move |v| {
+                let notice = notifications::Notice {
+                    app_name: "Unidades".into(),
+                    icon: v.icon.trim_end_matches("-symbolic").into(),
+                    summary: v.name.clone(),
+                    body: "Lista para usarse".into(),
+                    actions: vec![("open".into(), "Abrir".into()), ("eject".into(), "Expulsar".into())],
+                    transient: true,
+                    ..Default::default()
+                };
+                // The password is asked for in the panel
+                if v.locked {
+                    return;
+                }
+                let key = v.key().to_string();
+                let (all, v, answers) = (all.clone(), v.clone(), notifs.clone());
+                let id = notifs.tell(notice, move |action| {
+                    let (all, v, answers, open) = (all.clone(), v.clone(), answers.clone(), action == "open");
+                    glib::spawn_future_local(async move {
+                        let said = if open {
+                            all.open(&v, None).await.map(|at| {
+                                apps::show_folder(&at);
+                                None
+                            })
+                        } else {
+                            all.eject(&v).await.map(|()| Some("Ya puedes quitarla".to_string()))
+                        };
+                        if let Some(body) = said.unwrap_or_else(Some) {
+                            let (summary, icon) = (v.name, v.icon.trim_end_matches("-symbolic").into());
+                            let done = notifications::Notice {
+                                app_name: "Unidades".into(),
+                                icon,
+                                summary,
+                                body,
+                                transient: true,
+                                ..Default::default()
+                            };
+                            answers.tell(done, |_| {});
+                        }
+                    });
+                });
+                told.borrow_mut().push((key, id));
+            });
+        }
         let overflow_drawer =
             overflow_drawer::OverflowDrawer::new(app, shared.clone(), primary_mon.as_ref());
         let win_preview =
@@ -280,6 +346,8 @@ fn main() {
                     Some("power") => quick_panel::QuickTab::Power,
                     Some("bluetooth") => quick_panel::QuickTab::Bluetooth,
                     Some("notifications") => quick_panel::QuickTab::Notifications,
+                    Some("disks") => quick_panel::QuickTab::Disks,
+                    Some("calendar") => quick_panel::QuickTab::Calendar,
                     _ => return,
                 };
                 qp.toggle_at(tab, mid);
@@ -311,6 +379,8 @@ fn main() {
             win_preview.clone(),
             clipboard_popup.clone(),
             notif_center.clone(),
+            disks,
+            osd.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
@@ -558,6 +628,33 @@ fn main() {
 
         // Global Windows / Meta key tap + `Win + V` clipboard history listener
         let meta_listener = hotkey::MetaKeyListener::start();
+        {
+            let (st, notifs) = (shared.clone(), notif_center.clone());
+            let clipboard = meta_listener.clipboard_trigger_count.clone();
+            shortcuts::listen(move |pressed| match pressed {
+                shortcuts::Shortcut::Task(i) => {
+                    let press = st.borrow().press_task.clone();
+                    if let Some(press) = press {
+                        press(i);
+                    }
+                }
+                shortcuts::Shortcut::ShowDesktop => st.borrow().window_tracker.toggle_show_desktop(),
+                shortcuts::Shortcut::DoNotDisturb => {
+                    let on = !notifs.is_dnd();
+                    notifs.set_dnd(on);
+                    if on {
+                        osd.message("notifications-disabled-symbolic", "No molestar activado");
+                    } else {
+                        osd.message("preferences-desktop-notification-symbolic", "No molestar desactivado");
+                    }
+                }
+                shortcuts::Shortcut::ClearNotifications => notifs.clear_all(),
+                // The keyboard itself is watched too; whoever comes second is ignored
+                shortcuts::Shortcut::Clipboard => {
+                    clipboard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
         let last_meta = Rc::new(Cell::new(meta_listener.count()));
         let last_meta_fire = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
         let last_clip_key = Rc::new(Cell::new(meta_listener.clipboard_count()));

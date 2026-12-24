@@ -192,6 +192,14 @@ scrollbar slider {
     padding-right: 6px;
 }
 
+.dock-clock-btn {
+    border-radius: calc(10px * var(--round));
+}
+
+.dock-clock-btn:hover {
+    background: alpha(var(--fg), 0.14);
+}
+
 .dock-time {
     font-weight: 700;
     font-size: 13px;
@@ -422,16 +430,55 @@ scrollbar slider {
     background: transparent;
 }
 
+/* It opens over windows and widgets: some body of its own keeps their text from showing through. */
 .notif-toast-box {
     padding: 12px 14px;
     border-radius: calc(18px * var(--round));
-    background: transparent;
-    border: none;
+    background: alpha(var(--panel), 0.62);
 }
 
-.light-glass-text .notif-toast-box {
-    background: transparent;
+.notif-toast + .notif-toast {
+    margin-top: 6px;
+    padding-top: 12px;
+    border-top: 1px solid alpha(var(--edge), 0.14);
+}
+
+.notif-picture {
+    border-radius: calc(10px * var(--round));
+}
+
+/* ── Volume, brightness... ── */
+.level {
+    padding: 13px 18px;
+    color: var(--fg);
+}
+
+.level-text {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.level-value {
+    font-size: 13px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+}
+
+.level-bar trough,
+.level-bar progress {
+    min-width: 6px;
+    min-height: 6px;
+    margin: 0;
     border: none;
+    border-radius: 9999px;
+}
+
+.level-bar trough {
+    background: alpha(var(--fg), 0.20);
+}
+
+.level-bar progress {
+    background: var(--accent);
 }
 
 .wprev-shell {
@@ -1039,6 +1086,56 @@ scrollbar slider {
 .p-tile-pinned .p-tile-name {
     color: var(--accent-text);
     font-weight: 600;
+}
+
+/* ── Calendar ── */
+.cal-bar {
+    margin: 0 2px 6px 8px;
+}
+
+.cal-grid {
+    margin: 0 2px;
+}
+
+.cal-weekday {
+    padding-bottom: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: alpha(var(--fg), 0.55);
+}
+
+.cal-day {
+    min-width: 34px;
+    min-height: 34px;
+    margin: 1px;
+    padding: 0;
+    border: none;
+    border-radius: calc(11px * var(--round));
+    background: none;
+    box-shadow: none;
+    color: var(--fg);
+    font-size: 13px;
+    font-weight: 500;
+    font-feature-settings: "tnum";
+}
+
+.cal-day:hover {
+    background: alpha(var(--fg), 0.12);
+}
+
+.cal-other {
+    color: alpha(var(--fg), 0.36);
+}
+
+.cal-picked {
+    background: alpha(var(--accent), 0.28);
+}
+
+.cal-today,
+.cal-today:hover {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 700;
 }
 
 /* ── Context menu ──

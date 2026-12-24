@@ -1,5 +1,6 @@
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_themed_icon;
+use crate::kwin_glass_bridge as kwin;
 use crate::state::{trim_heap, SharedState};
 use chrono::Local;
 use gtk4::gdk;
@@ -8,7 +9,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use crate::ui;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -47,20 +48,68 @@ const NOTIF_XML: &str = r#"
       <arg type='u' name='id'/>
       <arg type='s' name='action_key'/>
     </signal>
+    <signal name='ActivationToken'>
+      <arg type='u' name='id'/>
+      <arg type='s' name='activation_token'/>
+    </signal>
+    <signal name='NotificationReplied'>
+      <arg type='u' name='id'/>
+      <arg type='s' name='text'/>
+    </signal>
   </interface>
 </node>
 "#;
 
+/// Toasts on screen at the same time; older ones stay in the panel only.
+const MAX_TOASTS: usize = 3;
+/// Side of the picture of a notification (contact photo, album cover...).
+const PICTURE: i32 = 40;
+
+/// What an application (or the shell itself) wants to tell.
+#[derive(Clone, Debug, Default)]
+pub struct Notice {
+    pub app_name: String,
+    pub icon: String,
+    pub picture: Option<gdk::Texture>,
+    pub summary: String,
+    pub body: String,
+    /// Identifier and text of each button. "default" is the click on the notification itself.
+    pub actions: Vec<(String, String)>,
+    /// The user may write an answer; this is the text of the empty field.
+    pub reply: Option<String>,
+    /// From 0 to 100.
+    pub progress: Option<u32>,
+    /// Stays on screen until it is closed, also with "do not disturb".
+    pub critical: bool,
+    /// Not worth keeping in the panel.
+    pub transient: bool,
+    /// Its buttons can be used more than once.
+    pub resident: bool,
+}
+
+impl Notice {
+    fn has_actions(&self) -> bool {
+        !self.actions.is_empty() || self.reply.is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NotificationItem {
     pub id: u32,
-    pub app_name: String,
-    pub app_icon: String,
-    pub summary: String,
-    pub body: String,
+    pub notice: Notice,
     pub time_str: String,
     pub unread: bool,
 }
+
+struct Toast {
+    id: u32,
+    /// Push it belongs to, because an id can be used again.
+    seq: u64,
+    row: gtk4::Box,
+}
+
+/// Gets the identifier of the button that was pressed.
+type OnAction = Rc<dyn Fn(&str)>;
 
 struct NotifInner {
     items: Vec<NotificationItem>,
@@ -72,13 +121,14 @@ struct NotifInner {
     toast_win: gtk4::Window,
     toast_box: gtk4::Box,
     toast_glass: GlassPanel,
-    toast_gen: u64,
-    /// Id shown in the toast right now.
-    toast_id: u32,
+    /// The newest one goes first.
+    toasts: Vec<Toast>,
     conn: Option<gio::DBusConnection>,
     /// Notifications whose `NotificationClosed` was not sent yet -> push counter.
     open: HashMap<u32, u64>,
     push_seq: u64,
+    /// The ones of the shell itself.
+    ours: HashMap<u32, OnAction>,
 }
 
 /// `NotificationClosed` reasons from the freedesktop specification.
@@ -90,6 +140,8 @@ const CLOSED_BY_CALL: u32 = 3;
 pub struct NotificationCenter {
     inner: Rc<RefCell<NotifInner>>,
     state: SharedState,
+    /// The pointer is over the toasts, or the user is writing in one: they do not go away.
+    busy: Rc<Cell<bool>>,
 }
 
 impl NotificationCenter {
@@ -139,32 +191,15 @@ impl NotificationCenter {
         toast_box.set_size_request(330, -1);
 
         // Sync Notification toast full-window glass slot with KWin GPU shader
-        toast_win.connect_show(|_| {
-            crate::kwin_glass_bridge::set_panel_rect(
-                crate::kwin_glass_bridge::SLOT_NOTIFICATION,
-                crate::kwin_glass_bridge::WIN_NOTIFICATION,
-                2,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                18.0,
-                1.0,
-                1.0,
-                0.0,
-                1.0,
-            );
-        });
+        toast_win.connect_show(|_| kwin::hold_whole_window(kwin::SLOT_NOTIFICATION, kwin::WIN_NOTIFICATION));
 
         // Free toast child widgets & cached glass texture when hidden -> 0 idle RAM!
         {
             let tb_h = toast_box.clone();
             let tg_h = toast_glass.clone();
             toast_win.connect_hide(move |_| {
-                crate::kwin_glass_bridge::clear_slot(crate::kwin_glass_bridge::SLOT_NOTIFICATION);
-                while let Some(c) = tb_h.first_child() {
-                    tb_h.remove(&c);
-                }
+                kwin::release_whole_window(kwin::SLOT_NOTIFICATION);
+                ui::clear(&tb_h);
                 tg_h.clear_cache();
                 trim_heap();
             });
@@ -204,17 +239,35 @@ impl NotificationCenter {
                 on_change: Vec::new(),
                 _owner_id: None,
                 _reg_id: None,
-                toast_win,
+                toast_win: toast_win.clone(),
                 toast_box,
                 toast_glass,
-                toast_gen: 0,
-                toast_id: 0,
+                toasts: Vec::new(),
                 conn: None,
                 open: HashMap::new(),
                 push_seq: 0,
+                ours: HashMap::new(),
             })),
             state,
+            busy: Rc::default(),
         };
+        let pointer = gtk4::EventControllerMotion::new();
+        {
+            let busy = center.busy.clone();
+            pointer.connect_enter(move |_, _, _| busy.set(true));
+            let busy = center.busy.clone();
+            let win = toast_win.clone();
+            pointer.connect_leave(move |_| busy.set(win.keyboard_mode() != KeyboardMode::None));
+        }
+        toast_win.add_controller(pointer);
+        {
+            let me = center.clone();
+            toast_win.connect_hide(move |_| {
+                me.busy.set(false);
+                me.typing(false);
+                me.inner.borrow_mut().toasts.clear();
+            });
+        }
 
         center.register_dbus_service();
         center
@@ -242,9 +295,11 @@ impl NotificationCenter {
                         match method {
                             "GetCapabilities" => {
                                 let caps: Vec<&str> = vec![
+                                    "actions",
                                     "body",
                                     "body-markup",
                                     "icon-static",
+                                    "inline-reply",
                                     "persistence",
                                 ];
                                 inv.return_value(Some(&(caps,).to_variant()));
@@ -256,30 +311,9 @@ impl NotificationCenter {
                                 ));
                             }
                             "Notify" => {
-                                let app_name = params
-                                    .child_value(0)
-                                    .str()
-                                    .unwrap_or("Sistema")
-                                    .to_string();
-                                let replaces_id =
-                                    params.child_value(1).get::<u32>().unwrap_or(0);
-                                let app_icon =
-                                    params.child_value(2).str().unwrap_or("").to_string();
-                                let summary =
-                                    params.child_value(3).str().unwrap_or("").to_string();
-                                let body =
-                                    params.child_value(4).str().unwrap_or("").to_string();
-                                let expire_timeout =
-                                    params.child_value(7).get::<i32>().unwrap_or(-1);
-
-                                let id = c_call.push_notification(
-                                    app_name,
-                                    replaces_id,
-                                    app_icon,
-                                    summary,
-                                    body,
-                                    expire_timeout,
-                                );
+                                let replaces_id = params.child_value(1).get::<u32>().unwrap_or(0);
+                                let timeout = params.child_value(7).get::<i32>().unwrap_or(-1);
+                                let id = c_call.push(notice_from(&params), replaces_id, timeout);
                                 inv.return_value(Some(&(id,).to_variant()));
                             }
                             "CloseNotification" => {
@@ -305,16 +339,15 @@ impl NotificationCenter {
         self.inner.borrow_mut()._owner_id = Some(owner_id);
     }
 
-    pub fn push_notification(
-        &self,
-        app_name: String,
-        replaces_id: u32,
-        app_icon: String,
-        summary: String,
-        body: String,
-        expire_timeout: i32,
-    ) -> u32 {
-        let (id, show_toast, item, seq) = {
+    /// Shows something of the shell itself. `on_action` gets the button that was pressed.
+    pub fn tell(&self, notice: Notice, on_action: impl Fn(&str) + 'static) -> u32 {
+        let id = self.push(notice, 0, -1);
+        self.inner.borrow_mut().ours.insert(id, Rc::new(on_action));
+        id
+    }
+
+    fn push(&self, notice: Notice, replaces_id: u32, expire_timeout: i32) -> u32 {
+        let (item, seq, dnd) = {
             let mut inn = self.inner.borrow_mut();
             let id = if replaces_id > 0 {
                 // Never hand out later an id that a client is already using
@@ -327,123 +360,272 @@ impl NotificationCenter {
                 inn.next_id = inn.next_id.wrapping_add(1).max(1);
                 id
             };
-            let clean_body = strip_basic_markup(&body);
-            let item = NotificationItem {
-                id,
-                app_name: if app_name.trim().is_empty() {
-                    "Sistema".into()
-                } else {
-                    app_name
-                },
-                app_icon: crate::wallpaper::path_from_uri(&app_icon)
-                    .to_string_lossy()
-                    .into_owned(),
-                summary: if summary.trim().is_empty() {
-                    "Notificación".into()
-                } else {
-                    summary
-                },
-                body: clean_body,
-                time_str: Local::now().format("%H:%M").to_string(),
-                unread: true,
-            };
+            let time_str = Local::now().format("%H:%M").to_string();
+            let item = NotificationItem { id, notice, time_str, unread: true };
             inn.items.retain(|it| it.id != id);
-            inn.items.insert(0, item.clone());
-            if inn.items.len() > 40 {
+            if !item.notice.transient {
+                inn.items.insert(0, item.clone());
                 inn.items.truncate(40);
             }
             inn.push_seq += 1;
             let seq = inn.push_seq;
             inn.open.insert(id, seq);
-            (id, !inn.dnd, item, seq)
+            (item, seq, inn.dnd)
         };
 
-        let ms = if expire_timeout > 500 && expire_timeout <= 20_000 {
-            expire_timeout as u64
-        } else {
-            5000
+        let id = item.id;
+        let notice = &item.notice;
+        let stays = notice.critical || expire_timeout == 0 && notice.has_actions();
+        let ms = match expire_timeout {
+            501.. => (expire_timeout as u64).min(20_000),
+            _ if notice.has_actions() => 8000,
+            _ => 5000,
         };
-        if show_toast {
-            self.show_toast(&item, ms);
+        if !dnd || notice.critical {
+            self.show_toast(&item, seq);
         }
-        // The item stays in the panel, but for its sender it is over (`notify-send --wait`)
-        let me = self.clone();
-        glib::timeout_add_local_once(Duration::from_millis(ms), move || {
-            let current = me.inner.borrow().open.get(&id) == Some(&seq);
-            if current {
-                me.emit_closed(id, CLOSED_EXPIRED);
-            }
-        });
+        if !stays {
+            // With buttons, its sender must keep listening while it is in the panel. Without them it is
+            // over already (`notify-send --wait`)
+            let ends = !notice.has_actions() || notice.transient;
+            self.expire_in(id, seq, ms, ends);
+        }
         self.emit_change();
         id
     }
 
-    fn show_toast(&self, item: &NotificationItem, timeout_ms: u64) {
-        let (win, tbox, glass, my_gen) = {
-            let mut inn = self.inner.borrow_mut();
-            inn.toast_gen = inn.toast_gen.wrapping_add(1);
-            inn.toast_id = item.id;
-            (
-                inn.toast_win.clone(),
-                inn.toast_box.clone(),
-                inn.toast_glass.clone(),
-                inn.toast_gen,
-            )
-        };
+    fn expire_in(&self, id: u32, seq: u64, ms: u64, ends: bool) {
+        let me = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(ms), move || {
+            let on_screen = me.inner.borrow().toasts.iter().any(|t| t.seq == seq);
+            if on_screen && me.busy.get() {
+                me.expire_in(id, seq, 1000, ends);
+                return;
+            }
+            if on_screen {
+                me.drop_toast(id);
+            }
+            let current = me.inner.borrow().open.get(&id) == Some(&seq);
+            if current && ends {
+                me.inner.borrow_mut().ours.remove(&id);
+                me.emit_closed(id, CLOSED_EXPIRED);
+            }
+        });
+    }
 
-        let dark = self.state.borrow().config.dark;
-        if dark {
+    fn show_toast(&self, item: &NotificationItem, seq: u64) {
+        let (win, tbox, glass) = {
+            let inn = self.inner.borrow();
+            (inn.toast_win.clone(), inn.toast_box.clone(), inn.toast_glass.clone())
+        };
+        if self.state.borrow().config.dark {
             win.remove_css_class("light-glass-text");
         } else {
             win.add_css_class("light-glass-text");
         }
 
-        while let Some(c) = tbox.first_child() {
-            tbox.remove(&c);
-        }
-
-        let icon_name = if item.app_icon.is_empty() {
-            "preferences-desktop-notification"
-        } else {
-            &item.app_icon
-        };
-        let row = ui::hbox(12);
-        let img = make_themed_icon(icon_name, 32);
-        img.set_valign(gtk4::Align::Start);
-        row.append(&img);
+        let row = ui::vbox(8);
+        row.add_css_class("notif-toast");
+        let top = ui::hbox(12);
+        top.append(&picture_of(&item.notice, 32));
         let text = ui::vbox(2);
         text.set_hexpand(true);
-        text.append(&ui::label(&item.app_name, "p-detail"));
-        text.append(&ui::paragraph(&item.summary, "p-name"));
-        if !item.body.is_empty() {
-            let body = ui::paragraph(&item.body, "p-text");
+        text.append(&ui::label(&item.notice.app_name, "p-detail"));
+        text.append(&ui::paragraph(&item.notice.summary, "p-name"));
+        if !item.notice.body.is_empty() {
+            let body = ui::paragraph(&item.notice.body, "p-text");
             body.set_lines(3);
             body.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             text.append(&body);
         }
-        row.append(&text);
+        top.append(&text);
         let close = ui::icon_button("window-close-symbolic", "Cerrar");
         close.set_valign(gtk4::Align::Start);
         {
-            let (win, me, id) = (win.clone(), self.clone(), item.id);
+            let (me, id) = (self.clone(), item.id);
             close.connect_clicked(move |_| {
-                win.set_visible(false);
-                me.emit_closed(id, CLOSED_DISMISSED);
+                me.drop_toast(id);
+                // It stays in the panel, with its buttons working
+                let over = !me.items().iter().any(|i| i.id == id && i.notice.has_actions());
+                if over {
+                    me.emit_closed(id, CLOSED_DISMISSED);
+                }
             });
         }
-        row.append(&close);
-        tbox.append(&row);
+        top.append(&close);
+        row.append(&top);
+        self.add_actions(&row, item);
 
+        // The same notification again takes the place of the old one
+        let old = {
+            let mut inn = self.inner.borrow_mut();
+            let place = inn.toasts.iter().position(|t| t.id == item.id);
+            let old = place.map(|i| inn.toasts.remove(i).row);
+            inn.toasts.insert(0, Toast { id: item.id, seq, row: row.clone() });
+            let mut old: Vec<gtk4::Box> = old.into_iter().collect();
+            while inn.toasts.len() > MAX_TOASTS {
+                old.extend(inn.toasts.pop().map(|t| t.row));
+            }
+            old
+        };
+        for r in old {
+            ui::clear(&r);
+            tbox.remove(&r);
+        }
+        tbox.prepend(&row);
         glass.sync_style();
         win.present();
+    }
 
-        let inner_t = self.inner.clone();
-        let w_t = win.clone();
-        glib::timeout_add_local_once(Duration::from_millis(timeout_ms), move || {
-            if inner_t.borrow().toast_gen == my_gen {
-                w_t.set_visible(false);
+    fn drop_toast(&self, id: u32) {
+        let (row, empty, win, tbox) = {
+            let mut inn = self.inner.borrow_mut();
+            let Some(i) = inn.toasts.iter().position(|t| t.id == id) else {
+                return;
+            };
+            let row = inn.toasts.remove(i).row;
+            (row, inn.toasts.is_empty(), inn.toast_win.clone(), inn.toast_box.clone())
+        };
+        if empty {
+            win.set_visible(false);
+        } else {
+            ui::clear(&row);
+            tbox.remove(&row);
+        }
+    }
+
+    /// Lets the toasts take the keyboard while an answer is being written.
+    fn typing(&self, on: bool) {
+        let win = self.inner.borrow().toast_win.clone();
+        if win.is_layer_window() {
+            win.set_keyboard_mode(if on { KeyboardMode::Exclusive } else { KeyboardMode::None });
+        }
+        if on {
+            self.busy.set(true);
+        }
+    }
+
+    /// Adds to `block`, which shows the notification, its progress, buttons and answer field, and makes
+    /// a click on it do what the application wants.
+    pub fn add_actions(&self, block: &gtk4::Box, item: &NotificationItem) {
+        let notice = &item.notice;
+        if let Some(p) = notice.progress {
+            let bar = gtk4::ProgressBar::new();
+            bar.add_css_class("level-bar");
+            bar.set_fraction(p.min(100) as f64 / 100.0);
+            block.append(&bar);
+        }
+        let id = item.id;
+        if notice.actions.iter().any(|(key, _)| key == "default") {
+            let click = gtk4::GestureClick::new();
+            let me = self.clone();
+            click.connect_released(move |g, _, _, _| {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+                me.invoke(id, "default");
+            });
+            block.add_controller(click);
+            block.set_cursor_from_name(Some("pointer"));
+        }
+        let buttons = gtk4::FlowBox::new();
+        buttons.set_selection_mode(gtk4::SelectionMode::None);
+        buttons.set_max_children_per_line(3);
+        buttons.set_column_spacing(6);
+        buttons.set_row_spacing(6);
+        buttons.set_homogeneous(true);
+        let add = |b: &gtk4::Button| {
+            buttons.insert(b, -1);
+            if let Some(cell) = b.parent() {
+                cell.set_focusable(false);
             }
-        });
+        };
+        if let Some(hint) = &notice.reply {
+            let label = notice.actions.iter().find(|(key, _)| key == "inline-reply").map(|(_, l)| l.as_str());
+            let b = ui::text_button(label.filter(|l| !l.is_empty()).unwrap_or("Responder"));
+            let entry = gtk4::Entry::new();
+            entry.add_css_class("p-entry");
+            entry.set_placeholder_text(Some(if hint.is_empty() { "Escribe tu respuesta" } else { hint }));
+            entry.set_secondary_icon_name(Some("document-send-symbolic"));
+            entry.set_visible(false);
+            let send = {
+                let me = self.clone();
+                move |e: &gtk4::Entry| {
+                    let text = e.text().to_string();
+                    if !text.trim().is_empty() {
+                        me.typing(false);
+                        me.reply(id, &text);
+                    }
+                }
+            };
+            entry.connect_icon_press({
+                let send = send.clone();
+                move |e, _| send(e)
+            });
+            entry.connect_activate(send);
+            let (me, field) = (self.clone(), entry.clone());
+            b.connect_clicked(move |b| {
+                let on_toast = b.root().and_downcast::<gtk4::Window>() == Some(me.inner.borrow().toast_win.clone());
+                if on_toast {
+                    me.typing(true);
+                }
+                field.set_visible(true);
+                field.grab_focus();
+            });
+            add(&b);
+            block.append(&buttons);
+            block.append(&entry);
+        } else {
+            block.append(&buttons);
+        }
+        for (key, label) in notice.actions.iter().filter(|(k, l)| k != "default" && k != "inline-reply" && !l.is_empty()) {
+            let b = ui::text_button(label);
+            let (me, key) = (self.clone(), key.clone());
+            b.connect_clicked(move |_| me.invoke(id, &key));
+            add(&b);
+        }
+        buttons.set_visible(buttons.first_child().is_some());
+    }
+
+    /// The user pressed one of the buttons.
+    fn invoke(&self, id: u32, action: &str) {
+        let ours = self.inner.borrow().ours.get(&id).cloned();
+        match ours {
+            Some(run) => run(action),
+            None => {
+                // Lets the application come to the front
+                if let Some(token) = crate::state::activation_token() {
+                    self.signal("ActivationToken", &(id, token).to_variant());
+                }
+                self.signal("ActionInvoked", &(id, action).to_variant());
+            }
+        }
+        self.answered(id);
+    }
+
+    fn reply(&self, id: u32, text: &str) {
+        self.signal("NotificationReplied", &(id, text).to_variant());
+        self.answered(id);
+    }
+
+    fn answered(&self, id: u32) {
+        let stays = self.inner.borrow().items.iter().any(|i| i.id == id && i.notice.resident);
+        if !stays {
+            // Later: the button that was pressed is inside of what goes away
+            let me = self.clone();
+            glib::idle_add_local_once(move || me.close(id, CLOSED_DISMISSED));
+        }
+    }
+
+    fn signal(&self, name: &str, args: &glib::Variant) {
+        let conn = self.inner.borrow().conn.clone();
+        if let Some(conn) = conn {
+            let _ = conn.emit_signal(
+                None,
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                name,
+                Some(args),
+            );
+        }
     }
 
     pub fn items(&self) -> Vec<NotificationItem> {
@@ -490,14 +672,12 @@ impl NotificationCenter {
     }
 
     fn close(&self, id: u32, reason: u32) {
-        let toast = {
+        {
             let mut inn = self.inner.borrow_mut();
             inn.items.retain(|it| it.id != id);
-            (inn.toast_id == id).then(|| inn.toast_win.clone())
-        };
-        if let Some(win) = toast {
-            win.set_visible(false);
+            inn.ours.remove(&id);
         }
+        self.drop_toast(id);
         self.emit_closed(id, reason);
         self.emit_change();
     }
@@ -506,6 +686,7 @@ impl NotificationCenter {
         let (win, open) = {
             let mut inn = self.inner.borrow_mut();
             inn.items.clear();
+            inn.ours.clear();
             let open: Vec<u32> = inn.open.keys().copied().collect();
             (inn.toast_win.clone(), open)
         };
@@ -518,21 +699,8 @@ impl NotificationCenter {
 
     /// Sends `NotificationClosed` at most once per notification.
     fn emit_closed(&self, id: u32, reason: u32) {
-        let conn = {
-            let mut inn = self.inner.borrow_mut();
-            if inn.open.remove(&id).is_none() {
-                return;
-            }
-            inn.conn.clone()
-        };
-        if let Some(conn) = conn {
-            let _ = conn.emit_signal(
-                None,
-                "/org/freedesktop/Notifications",
-                "org.freedesktop.Notifications",
-                "NotificationClosed",
-                Some(&(id, reason).to_variant()),
-            );
+        if self.inner.borrow_mut().open.remove(&id).is_some() {
+            self.signal("NotificationClosed", &(id, reason).to_variant());
         }
     }
 
@@ -546,6 +714,97 @@ impl NotificationCenter {
             cb();
         }
     }
+}
+
+/// The picture of the notification, or the icon of who sends it.
+pub fn picture_of(notice: &Notice, icon_size: i32) -> gtk4::Image {
+    let img = match &notice.picture {
+        Some(p) => {
+            let img = gtk4::Image::from_paintable(Some(p));
+            img.set_pixel_size(PICTURE);
+            img.add_css_class("notif-picture");
+            img
+        }
+        None if notice.icon.is_empty() => make_themed_icon("preferences-desktop-notification", icon_size),
+        None => make_themed_icon(&notice.icon, icon_size),
+    };
+    img.set_valign(gtk4::Align::Start);
+    img
+}
+
+/// Reads the arguments of `Notify`.
+fn notice_from(args: &glib::Variant) -> Notice {
+    let text = |i: usize| args.child_value(i).str().unwrap_or_default().to_string();
+    let hints = glib::VariantDict::new(Some(&args.child_value(6)));
+    let hint = |name: &str| hints.lookup_value(name, None);
+    let hint_text = |name: &str| hint(name).and_then(|v| v.str().map(str::to_string)).unwrap_or_default();
+    let hint_flag = |name: &str| hint(name).is_some_and(|v| v.get::<bool>().unwrap_or(false));
+    let or = |a: String, b: &str| if a.trim().is_empty() { b.to_string() } else { a };
+
+    let list = args.child_value(5).get::<Vec<String>>().unwrap_or_default();
+    let actions: Vec<(String, String)> = list
+        .chunks_exact(2)
+        // An underscore marks the letter of a shortcut
+        .map(|c| (c[0].clone(), c[1].replace('_', "")))
+        .collect();
+    let picture = ["image-data", "image_data", "icon_data"].iter().find_map(|n| picture_from(&hint(n)?));
+    let path = or(hint_text("image-path"), &hint_text("image_path"));
+    let icon = or(or(text(2), &path), &hint_text("desktop-entry"));
+    // KDE Connect says here which phone it comes from
+    let origin = hint_text("x-kde-origin-name");
+    let app_name = or(text(0), "Sistema");
+    Notice {
+        app_name: if origin.is_empty() { app_name } else { format!("{app_name} · {origin}") },
+        icon: crate::wallpaper::path_from_uri(&icon).to_string_lossy().into_owned(),
+        picture,
+        summary: or(text(3), "Notificación"),
+        body: strip_basic_markup(&text(4)),
+        reply: actions.iter().any(|(k, _)| k == "inline-reply").then(|| hint_text("x-kde-reply-placeholder-text")),
+        actions,
+        progress: hint("value").and_then(|v| v.get::<i32>()).map(|v| v.clamp(0, 100) as u32),
+        critical: hint("urgency").and_then(|v| v.get::<u8>()) == Some(2),
+        transient: hint_flag("transient"),
+        resident: hint_flag("resident"),
+    }
+}
+
+/// `image-data`: width, height, bytes per row, alpha, bits, channels and the pixels. It is kept small,
+/// because up to forty of them stay in the panel.
+fn picture_from(v: &glib::Variant) -> Option<gdk::Texture> {
+    let (w, h, stride, alpha, bits, channels, data) = v.get::<(i32, i32, i32, bool, i32, i32, Vec<u8>)>()?;
+    let n = if alpha { 4 } else { 3 };
+    if w <= 0 || h <= 0 || bits != 8 || channels != n || stride < w.checked_mul(n)? {
+        return None;
+    }
+    if (data.len() as i64) < stride as i64 * (h as i64 - 1) + (w * n) as i64 {
+        return None;
+    }
+    // Twice the size it is shown at, for screens with scaling
+    let step = (w.max(h) as f64 / (PICTURE * 2) as f64).max(1.0);
+    let (tw, th) = (((w as f64 / step) as i32).max(1), ((h as f64 / step) as i32).max(1));
+    let mut out = Vec::with_capacity((tw * th * n) as usize);
+    for y in 0..th {
+        for x in 0..tw {
+            // Average of the square of pixels that this one stands for
+            let span = |i: i32, max: i32| {
+                let from = (i as f64 * step) as i32;
+                from..(((i + 1) as f64 * step) as i32).clamp(from + 1, max)
+            };
+            for c in 0..n {
+                let (mut sum, mut count) = (0u32, 0u32);
+                for sy in span(y, h) {
+                    for sx in span(x, w) {
+                        sum += data[(sy * stride + sx * n + c) as usize] as u32;
+                        count += 1;
+                    }
+                }
+                out.push((sum / count.max(1)) as u8);
+            }
+        }
+    }
+    let format = if alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
+    let bytes = glib::Bytes::from_owned(out);
+    Some(gdk::MemoryTexture::new(tw, th, format, &bytes, (tw * n) as usize).upcast())
 }
 
 /// Removes markup tags and decodes entities. A `<` that does not open a tag ("2 < 3") is text.
@@ -579,6 +838,35 @@ fn strip_basic_markup(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::strip_basic_markup as strip;
+    use super::{notice_from, picture_from};
+    use gtk4::prelude::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn what_applications_send() {
+        let hints: HashMap<&str, gtk4::glib::Variant> = HashMap::from([
+            ("urgency", 2u8.to_variant()),
+            ("desktop-entry", "org.telegram.desktop".to_variant()),
+            ("x-kde-reply-placeholder-text", "Mensaje".to_variant()),
+            ("value", 140i32.to_variant()),
+        ]);
+        let actions = vec!["default", "", "inline-reply", "Responder", "leido", "_Marcar"];
+        let args = ("Telegram", 0u32, "", "Ana", "<b>Hola</b>", actions, hints, -1i32).to_variant();
+        let n = notice_from(&args);
+        assert_eq!((n.icon.as_str(), n.body.as_str()), ("org.telegram.desktop", "Hola"));
+        assert_eq!((n.critical, n.progress, n.reply.as_deref()), (true, Some(100), Some("Mensaje")));
+        assert_eq!(n.actions[2], ("leido".to_string(), "Marcar".to_string()));
+    }
+
+    #[test]
+    fn pictures_are_checked_and_made_small() {
+        let image = |w: i32, h: i32, stride: i32, data: Vec<u8>| (w, h, stride, false, 8i32, 3i32, data).to_variant();
+        let p = picture_from(&image(400, 200, 1200, vec![90; 1200 * 200])).unwrap();
+        assert_eq!((p.width(), p.height()), (80, 40));
+        assert!(picture_from(&image(400, 200, 1200, vec![90; 100])).is_none());
+        assert!(picture_from(&image(-1, 200, 1200, vec![])).is_none());
+        assert!(picture_from(&image(i32::MAX, 1, 4, vec![0; 16])).is_none());
+    }
 
     #[test]
     fn markup() {

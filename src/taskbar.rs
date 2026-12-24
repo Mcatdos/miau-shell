@@ -1,9 +1,11 @@
 use crate::clipboard::ClipboardPopup;
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::disks::Disks;
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_first_available_icon;
 use crate::liquid_glass::{DesktopWidgetKind, SectionMode};
 use crate::notifications::NotificationCenter;
+use crate::osd::Osd;
 use crate::overflow_drawer::OverflowDrawer;
 use crate::quick_panel::{QuickPanel, QuickTab};
 use crate::state::{
@@ -35,6 +37,8 @@ pub fn build_taskbar(
     win_preview: WindowPreviewPopup,
     clipboard_popup: ClipboardPopup,
     notifs: NotificationCenter,
+    disks: Disks,
+    osd: Osd,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -642,11 +646,13 @@ pub fn build_taskbar(
             sys_control::bump_default_sink_volume(delta);
             let vic2 = vic_w.clone();
             let vbtn2 = vbtn_w.clone();
+            let osd = osd.clone();
             glib::timeout_add_local_once(Duration::from_millis(90), move || {
                 let (Some(vic), Some(vbtn)) = (vic2.upgrade(), vbtn2.upgrade()) else {
                     return;
                 };
                 let (pct, muted) = sys_control::fetch_default_volume_fast();
+                osd.volume(pct, muted);
                 vic.set_icon_name(Some(sys_control::volume_icon_name(pct, muted)));
                 let st_txt = if muted {
                     format!("Audio: Silenciado ({pct}%) · Rueda para ajustar")
@@ -708,6 +714,30 @@ pub fn build_taskbar(
         });
     }
     sys_pill.append(&bat_btn);
+
+    // Only while there is something to take out
+    let disk_btn = gtk4::Button::new();
+    disk_btn.add_css_class("sys-btn");
+    disk_btn.set_valign(gtk4::Align::Center);
+    let disk_icon = gtk4::Image::from_icon_name("drive-removable-media-usb-symbolic");
+    disk_btn.set_child(Some(&disk_icon));
+    {
+        let (qp, st, win, menu) = (quick_panel.clone(), state.clone(), win.clone(), ctx_menu.clone());
+        disk_btn.connect_clicked(move |b| {
+            menu.hide();
+            let (sx, _) = compute_dock_anchor(&st, &win, b);
+            qp.toggle_at(QuickTab::Disks, sx);
+        });
+        let (btn, d) = (disk_btn.clone(), disks.clone());
+        let sync = move || {
+            let names: Vec<String> = d.volumes().into_iter().map(|v| v.name).collect();
+            btn.set_visible(!names.is_empty());
+            btn.set_tooltip_text(Some(&format!("Unidades: {}", names.join(", "))));
+        };
+        sync();
+        disks.connect_changed(sync);
+    }
+    sys_pill.append(&disk_btn);
 
     // Notifications + Media button (with unread badge)
     let notif_btn = gtk4::Button::new();
@@ -786,6 +816,15 @@ pub fn build_taskbar(
             })
         };
         trigger_poll();
+        {
+            // The volume keys: do not wait for the next turn. The answer may be on its way already
+            let (tp, busy) = (trigger_poll.clone(), busy.clone());
+            state.borrow_mut().on_status_change.push(Rc::new(move || {
+                if !busy.get() {
+                    tp();
+                }
+            }));
+        }
 
         let tp = trigger_poll.clone();
         let w_weak1 = win.downgrade();
@@ -927,12 +966,32 @@ pub fn build_taskbar(
     clock_box.append(&time_lbl);
     clock_box.append(&date_lbl);
     bar.append(&clock_box);
+    {
+        clock_box.add_css_class("dock-clock-btn");
+        let click = gtk4::GestureClick::new();
+        let (qp, st, win, menu) = (quick_panel.clone(), state.clone(), win.clone(), ctx_menu.clone());
+        let (clip, clock) = (clipboard_popup.clone(), clock_box.downgrade());
+        click.connect_released(move |_, _, _, _| {
+            if let Some(clock) = clock.upgrade() {
+                menu.hide();
+                clip.hide();
+                let (sx, _) = compute_dock_anchor(&st, &win, &clock);
+                qp.toggle_at(QuickTab::Calendar, sx);
+            }
+        });
+        clock_box.add_controller(click);
+    }
 
     let update_clock = {
         let time_lbl = time_lbl.clone();
         let date_lbl = date_lbl.clone();
+        let today = Cell::new(None);
+        let clock_box = clock_box.clone();
         move || {
             let now = Local::now();
+            if today.replace(Some(now.date_naive())) != Some(now.date_naive()) {
+                clock_box.set_tooltip_text(Some(&crate::calendar::long_date(now.date_naive())));
+            }
             time_lbl.set_text(&now.format("%H:%M").to_string());
             date_lbl.set_text(&now.format("%d/%m").to_string());
         }
@@ -1235,6 +1294,7 @@ pub fn build_taskbar(
         let bat_ic_l = bat_icon.clone();
         let bat_lbl_l = bat_lbl.clone();
         let notif_ic_l = notif_icon.clone();
+        let disk_ic_l = disk_icon.clone();
         let clip_btn_l = clip_btn.clone();
         let widgets_btn_l = widgets_btn.clone();
         let clock_box_l = clock_box.clone();
@@ -1291,6 +1351,7 @@ pub fn build_taskbar(
             bt_ic_l.set_pixel_size((sys_px - 1).max(11));
             bat_ic_l.set_pixel_size(sys_px);
             notif_ic_l.set_pixel_size(sys_px);
+            disk_ic_l.set_pixel_size(sys_px);
             if !sec.sys_show_bat_text {
                 bat_lbl_l.set_visible(false);
             } else if !bat_lbl_l.text().is_empty() {
@@ -1422,6 +1483,22 @@ pub fn build_taskbar(
             }
         })
     };
+
+    {
+        let strip = tasks_strip.clone();
+        state.borrow_mut().press_task = Some(Rc::new(move |wanted| {
+            let mut child = strip.first_child();
+            let mut tasks = std::iter::from_fn(|| {
+                let c = child.take()?;
+                child = c.next_sibling();
+                Some(c)
+            })
+            .filter_map(|c| c.downcast::<gtk4::Button>().ok());
+            if let Some(task) = tasks.nth(wanted) {
+                task.emit_clicked();
+            }
+        }));
+    }
 
     // Rebuild pinned apps + grouped open windows with PlasmaShell-style Liquid Glass context menus & live hover previews!
     let last_tasks_fp = Rc::new(Cell::new(0u64));
@@ -2306,7 +2383,7 @@ fn compute_dock_anchor_center(
 fn compute_dock_anchor(
     state: &SharedState,
     win: &gtk4::ApplicationWindow,
-    btn: &gtk4::Button,
+    btn: &impl IsA<gtk4::Widget>,
 ) -> (i32, i32) {
     let (sw, sh, mb) = {
         let st = state.borrow();

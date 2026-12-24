@@ -966,6 +966,8 @@ fn build_single_desktop_widget(
 
     let remove_btn = gtk4::Button::with_label("×");
     remove_btn.add_css_class("desktop-widget-close");
+    // When the last window closes the keyboard comes here: Enter must not remove a widget
+    remove_btn.set_focusable(false);
     remove_btn.set_tooltip_text(Some("Quitar del escritorio"));
     {
         let st_r = state.clone();

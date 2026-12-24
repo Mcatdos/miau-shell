@@ -1,10 +1,11 @@
 //! Panels that open from the icons of the taskbar: sound, network, energy, Bluetooth and notices.
 //! Each icon has its own; they share one window because only one is open at a time.
 
+use crate::disks::{size_text, Disks, Volume};
 use crate::glass_panel::GlassPanelOptions;
 use crate::icons::make_themed_icon;
 use crate::kwin_glass_bridge as kwin;
-use crate::notifications::NotificationCenter;
+use crate::notifications::{picture_of, NotificationCenter};
 use crate::popup::{Popup, PopupSpec};
 use crate::state::SharedState;
 use crate::sys_control::{
@@ -28,6 +29,8 @@ pub enum QuickTab {
     Power,
     Bluetooth,
     Notifications,
+    Disks,
+    Calendar,
 }
 
 #[derive(Clone)]
@@ -36,6 +39,7 @@ pub struct QuickPanel {
     body: gtk4::Box,
     showing: Rc<Cell<QuickTab>>,
     notifs: NotificationCenter,
+    disks: Disks,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
 }
@@ -46,6 +50,7 @@ impl QuickPanel {
         state: SharedState,
         monitor: Option<&gdk::Monitor>,
         notifs: NotificationCenter,
+        disks: Disks,
     ) -> Self {
         let root = ui::vbox(0);
         root.add_css_class("p-panel");
@@ -76,6 +81,7 @@ impl QuickPanel {
             body: body.clone(),
             showing: Rc::new(Cell::new(QuickTab::Audio)),
             notifs: notifs.clone(),
+            disks: disks.clone(),
             opening_at: Rc::new(Cell::new(None)),
         };
         popup.connect_visibility(move |open| {
@@ -88,6 +94,14 @@ impl QuickPanel {
             let p = panel.clone();
             notifs.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Notifications {
+                    p.load();
+                }
+            });
+        }
+        {
+            let p = panel.clone();
+            disks.connect_changed(move || {
+                if p.is_visible() && p.showing.get() == QuickTab::Disks {
                     p.load();
                 }
             });
@@ -158,6 +172,16 @@ impl QuickPanel {
             }
             QuickTab::Notifications => {
                 self.fetch(QuickTab::Notifications, sys_control::fetch_mpris_info, Self::build_notifications)
+            }
+            QuickTab::Disks => {
+                let mounted: Vec<_> = self.disks.volumes().into_iter().filter_map(|v| v.mounted_at).collect();
+                let free = move || mounted.into_iter().map(|at| (Volume::free(&at), at)).collect::<Vec<_>>();
+                self.fetch(QuickTab::Disks, free, Self::build_disks)
+            }
+            QuickTab::Calendar => {
+                ui::clear(&self.body);
+                crate::calendar::build(&self.body);
+                self.content_ready();
             }
         }
     }
@@ -641,9 +665,10 @@ impl QuickPanel {
             let block = ui::vbox(3);
             block.add_css_class("p-block");
             let top = ui::hbox(8);
-            let icon = if item.app_icon.is_empty() { "preferences-desktop-notification" } else { &item.app_icon };
-            top.append(&make_themed_icon(icon, 16));
-            let app = ui::label(&item.app_name, "p-detail");
+            if item.notice.picture.is_none() {
+                top.append(&picture_of(&item.notice, 16));
+            }
+            let app = ui::label(&item.notice.app_name, "p-detail");
             app.set_hexpand(true);
             top.append(&app);
             top.append(&ui::label(&item.time_str, "p-detail"));
@@ -652,10 +677,19 @@ impl QuickPanel {
             close.connect_clicked(move |_| n.remove(id));
             top.append(&close);
             block.append(&top);
-            block.append(&ui::paragraph(&item.summary, "p-name"));
-            if !item.body.is_empty() {
-                block.append(&ui::paragraph(&item.body, "p-text"));
+            let text = ui::vbox(3);
+            text.set_hexpand(true);
+            text.append(&ui::paragraph(&item.notice.summary, "p-name"));
+            if !item.notice.body.is_empty() {
+                text.append(&ui::paragraph(&item.notice.body, "p-text"));
             }
+            let middle = ui::hbox(10);
+            if item.notice.picture.is_some() {
+                middle.append(&picture_of(&item.notice, 16));
+            }
+            middle.append(&text);
+            block.append(&middle);
+            self.notifs.add_actions(&block, &item);
             list.append(&block);
         }
         self.body.append(&ui::scroll(&list, LIST_HEIGHT));
@@ -691,6 +725,100 @@ impl QuickPanel {
         }
         row.append(&controls);
         row
+    }
+}
+
+impl QuickPanel {
+    // ---------------------------------------------------------------- disks
+
+    /// `free` is the free space of each place where something is mounted.
+    fn build_disks(&self, free: Vec<(Option<u64>, String)>) {
+        let volumes = self.disks.volumes();
+        let detail = match volumes.len() {
+            0 => "No hay nada conectado".to_string(),
+            1 => "1 unidad conectada".into(),
+            n => format!("{n} unidades conectadas"),
+        };
+        let (head, status) = ui::header("Unidades", &detail);
+        self.body.append(&head);
+        let list = ui::vbox(0);
+        if volumes.is_empty() {
+            list.append(&ui::empty("Aquí aparecen tus memorias USB, tarjetas y discos externos."));
+        }
+        for v in volumes {
+            let size = size_text(v.size);
+            let detail = match &v.mounted_at {
+                _ if v.locked => format!("{size} · cifrada"),
+                None => size,
+                Some(at) => match free.iter().find(|(_, p)| p == at) {
+                    Some((Some(f), _)) => format!("{} libres de {size}", size_text(*f)),
+                    _ => format!("{size} · abierta"),
+                },
+            };
+            let content = ui::row(Some(&ui::icon(v.icon, 20)), &v.name, &detail);
+            let open = ui::row_button(&content);
+            open.set_hexpand(true);
+            open.set_tooltip_text(Some("Abrir en el administrador de archivos"));
+            let line = ui::hbox(2);
+            line.append(&open);
+            if v.mounted_at.is_some() || !v.locked {
+                let eject = ui::icon_button("media-eject-symbolic", "Expulsar");
+                let (me, v, status) = (self.clone(), v.clone(), status.clone());
+                eject.connect_clicked(move |b| {
+                    b.set_sensitive(false);
+                    status.set_text(&format!("Expulsando {}…", v.name));
+                    let (me, v, status, b) = (me.clone(), v.clone(), status.clone(), b.clone());
+                    glib::spawn_future_local(async move {
+                        let done = me.disks.eject(&v).await;
+                        b.set_sensitive(true);
+                        status.set_text(&match done {
+                            Ok(()) => format!("Ya puedes quitar {}", v.name),
+                            Err(e) => e,
+                        });
+                    });
+                });
+                line.append(&eject);
+            }
+            list.append(&line);
+            let me = self.clone();
+            if v.locked {
+                let field = gtk4::PasswordEntry::new();
+                field.add_css_class("p-entry");
+                field.set_show_peek_icon(true);
+                field.set_visible(false);
+                field.set_margin_start(8);
+                field.set_margin_end(8);
+                list.append(&field);
+                open.connect_clicked({
+                    let (me, field) = (me.clone(), field.clone());
+                    move |_| {
+                        field.set_visible(true);
+                        field.grab_focus();
+                        me.popup.refit();
+                    }
+                });
+                let status = status.clone();
+                field.connect_activate(move |f| me.open_volume(&v, Some(f.text().to_string()), &status));
+                continue;
+            }
+            let status = status.clone();
+            open.connect_clicked(move |_| me.open_volume(&v, None, &status));
+        }
+        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+    }
+
+    fn open_volume(&self, v: &Volume, password: Option<String>, status: &gtk4::Label) {
+        status.set_text(&format!("Abriendo {}…", v.name));
+        let (me, v, status) = (self.clone(), v.clone(), status.clone());
+        glib::spawn_future_local(async move {
+            match me.disks.open(&v, password.as_deref()).await {
+                Ok(at) => {
+                    crate::apps::show_folder(&at);
+                    me.hide();
+                }
+                Err(e) => status.set_text(&e),
+            }
+        });
     }
 }
 

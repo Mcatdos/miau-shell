@@ -559,6 +559,22 @@ pub fn set_panel_rect(
     });
 }
 
+/// How many windows use each slot as a whole.
+static WHOLE_WINDOWS: [AtomicU32; SLOT_WIDGETS_START] = [const { AtomicU32::new(0) }; SLOT_WIDGETS_START];
+
+/// Glass for a window that is all panel. Several can share a slot: the effect paints each one.
+pub fn hold_whole_window(slot: usize, win_id: u32) {
+    WHOLE_WINDOWS[slot].fetch_add(1, Ordering::Relaxed);
+    set_panel_rect(slot, win_id, 2, 0.0, 0.0, 0.0, 0.0, 18.0, 1.0, 1.0, 0.0, 1.0);
+}
+
+/// That window has closed.
+pub fn release_whole_window(slot: usize) {
+    if WHOLE_WINDOWS[slot].fetch_sub(1, Ordering::Relaxed) == 1 {
+        clear_slot(slot);
+    }
+}
+
 /// Hides/clears a floating panel slot when its window hides.
 pub fn clear_slot(slot: usize) {
     if slot >= MIAU_MAX_RECTS {

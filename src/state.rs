@@ -106,6 +106,10 @@ pub struct AppState {
     pub on_monitor_change: Vec<Rc<dyn Fn(&gdk::Monitor)>>,
     pub on_secondary_change: Vec<Rc<dyn Fn()>>,
     pub on_dock_overlay_change: Vec<Rc<dyn Fn(bool)>>,
+    /// Volume, network, energy... may have changed.
+    pub on_status_change: Vec<Rc<dyn Fn()>>,
+    /// Does the same as a click on that application of the taskbar, counting from 0.
+    pub press_task: Option<Rc<dyn Fn(usize)>>,
 }
 
 /// Whether that monitor is connected right now. Windows of an unplugged monitor stay in memory and
@@ -189,6 +193,8 @@ impl AppState {
             on_monitor_change: Vec::new(),
             on_secondary_change: Vec::new(),
             on_dock_overlay_change: Vec::new(),
+            on_status_change: Vec::new(),
+            press_task: None,
         }))
     }
 
@@ -517,6 +523,20 @@ pub fn notify_windows_change(state: &SharedState) {
     for cb in callbacks {
         cb();
     }
+}
+
+pub fn notify_status_change(state: &SharedState) {
+    let callbacks = state.borrow().on_status_change.clone();
+    for cb in callbacks {
+        cb();
+    }
+}
+
+/// Permission for another program to come to the front, for having been asked with a click here.
+pub fn activation_token() -> Option<String> {
+    let context = gdk::Display::default()?.app_launch_context();
+    let token = context.startup_notify_id(None::<&gtk4::gio::AppInfo>, &[])?;
+    Some(token.to_string())
 }
 
 pub fn notify_monitor_change(state: &SharedState, mon: &gdk::Monitor) {
