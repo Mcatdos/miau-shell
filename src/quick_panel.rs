@@ -13,6 +13,7 @@ use crate::state::SharedState;
 use crate::sys_control::{
     self, AudioDevice, AudioSnapshot, BluetoothSnapshot, MediaInfo, NetworkSnapshot, PowerSnapshot, WifiNetwork,
 };
+use crate::tools::{self, Film, Shot, Tools};
 use crate::ui;
 use gtk4::gdk;
 use gtk4::glib;
@@ -35,6 +36,7 @@ pub enum QuickTab {
     Calendar,
     Phone,
     Screens,
+    Tools,
 }
 
 #[derive(Clone)]
@@ -46,6 +48,7 @@ pub struct QuickPanel {
     disks: Disks,
     phones: Phones,
     state: SharedState,
+    tools: Tools,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
 }
@@ -58,6 +61,7 @@ impl QuickPanel {
         notifs: NotificationCenter,
         disks: Disks,
         phones: Phones,
+        tools: Tools,
     ) -> Self {
         let root = ui::vbox(0);
         root.add_css_class("p-panel");
@@ -91,6 +95,7 @@ impl QuickPanel {
             disks: disks.clone(),
             phones: phones.clone(),
             state: state.clone(),
+            tools: tools.clone(),
             opening_at: Rc::new(Cell::new(None)),
         };
         popup.connect_visibility(move |open| {
@@ -117,6 +122,12 @@ impl QuickPanel {
             let p = panel.clone();
             phones.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Phone {
+                    p.load();
+                }
+            });
+            let p = panel.clone();
+            tools.connect_changed(move || {
+                if p.is_visible() && p.showing.get() == QuickTab::Tools {
                     p.load();
                 }
             });
@@ -194,6 +205,7 @@ impl QuickPanel {
                 self.fetch(QuickTab::Disks, free, Self::build_disks)
             }
             QuickTab::Screens => self.fetch(QuickTab::Screens, screens::read, Self::build_screens),
+            QuickTab::Tools => self.fetch(QuickTab::Tools, tools::missing_for_text, Self::build_tools),
             QuickTab::Phone => {
                 ui::clear(&self.body);
                 self.build_phones();
@@ -910,6 +922,168 @@ impl QuickPanel {
             open.connect_clicked(move |_| me.open_volume(&v, None, &status));
         }
         self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+    }
+
+    // ---------------------------------------------------------------- tools
+
+    /// `missing` is what has to be installed to read text from the screen.
+    fn build_tools(&self, missing: Option<&'static str>) {
+        self.body.append(&ui::header("Herramientas", "").0);
+        let list = ui::vbox(0);
+        // Buttons side by side, each one closes the panel and does its thing
+        let bar = |options: Vec<(&str, &str, Box<dyn Fn()>)>| {
+            let bar = ui::hbox(4);
+            bar.set_homogeneous(true);
+            for (icon, text, run) in options {
+                let b = gtk4::Button::new();
+                b.add_css_class("p-choice");
+                let inner = ui::vbox(5);
+                inner.append(&ui::icon(icon, 18));
+                inner.append(&gtk4::Label::new(Some(text)));
+                b.set_child(Some(&inner));
+                let me = self.clone();
+                b.connect_clicked(move |_| {
+                    me.hide();
+                    run();
+                });
+                bar.append(&b);
+            }
+            bar
+        };
+
+        if tools::has("spectacle") {
+            let wait = Rc::new(Cell::new(false));
+            let title = ui::hbox(8);
+            let name = ui::section("Capturar");
+            name.set_hexpand(true);
+            title.append(&name);
+            let later = gtk4::ToggleButton::with_label("En 5 s");
+            later.add_css_class("p-btn");
+            later.set_valign(gtk4::Align::End);
+            later.set_tooltip_text(Some("Espera cinco segundos, para que abras un menú o prepares la ventana"));
+            {
+                let wait = wait.clone();
+                later.connect_toggled(move |b| wait.set(b.is_active()));
+            }
+            title.append(&later);
+            // Out of the way of the scroll bar
+            title.set_margin_end(10);
+            list.append(&title);
+            let shoot = |what: Shot| -> Box<dyn Fn()> {
+                let (tools, wait) = (self.tools.clone(), wait.clone());
+                Box::new(move || tools.shoot(what, Duration::from_secs(if wait.get() { 5 } else { 0 })))
+            };
+            list.append(&bar(vec![
+                ("select-rectangular-symbolic", "Región", shoot(Shot::Region)),
+                ("video-display-symbolic", "Pantalla", shoot(Shot::Screen)),
+                ("window-symbolic", "Ventana", shoot(Shot::Window)),
+                ("view-fullscreen-symbolic", "Todo", shoot(Shot::Everything)),
+            ]));
+            list.append(&ui::section("Grabar"));
+            let film = |what: Film| -> Box<dyn Fn()> {
+                let tools = self.tools.clone();
+                Box::new(move || tools.film(what))
+            };
+            let mut films = vec![
+                ("select-rectangular-symbolic", "Región", film(Film::Region)),
+                ("media-record-symbolic", "Pantalla", film(Film::Screen)),
+                ("window-symbolic", "Ventana", film(Film::Window)),
+            ];
+            if tools::has("gsr-ui-cli") {
+                films.push(("camera-video-symbolic", "Más…", Box::new(|| crate::apps::run_command("gsr-ui-cli", &["toggle-show"]))));
+            }
+            list.append(&bar(films));
+        }
+
+        list.append(&ui::section("Utilidades"));
+        let add = |icon: &str, name: &str, detail: &str, run: Box<dyn Fn()>| {
+            let b = ui::row_button(&ui::row(Some(&ui::icon(icon, 18)), name, detail));
+            let me = self.clone();
+            b.connect_clicked(move |_| {
+                me.hide();
+                run();
+            });
+            list.append(&b);
+        };
+        let with = |run: fn(&Tools)| -> Box<dyn Fn()> {
+            let tools = self.tools.clone();
+            Box::new(move || run(&tools))
+        };
+        add("color-picker-symbolic", "Copiar un color", "Haz clic en cualquier punto de la pantalla", with(Tools::pick_color));
+        match missing {
+            None => add("edit-find-symbolic", "Copiar texto de la pantalla", "También de imágenes y videos", with(Tools::read_text)),
+            Some(package) => {
+                let command = format!("sudo pacman -S {package}");
+                let detail = format!("Falta {package}: clic y copio la orden");
+                add("edit-find-symbolic", "Copiar texto de la pantalla", &detail, Box::new(move || tools::copy(&command)));
+            }
+        }
+        if tools::has("zbarimg") {
+            add("view-barcode-qr", "Leer un código QR", "De cualquier parte de la pantalla", with(Tools::read_code));
+        }
+        if tools::has("plasma-emojier") {
+            add("face-smile-symbolic", "Emojis", "", Box::new(|| crate::apps::run_command("plasma-emojier", &[])));
+        }
+        {
+            let row = ui::row(Some(&ui::icon("view-visible-symbolic", 18)), "No dormirse", "Ni la pantalla ni el equipo");
+            row.add_css_class("p-block");
+            let sw = gtk4::Switch::new();
+            sw.set_valign(gtk4::Align::Center);
+            sw.set_active(self.tools.is_awake());
+            let tools = self.tools.clone();
+            sw.connect_state_set(move |_, on| {
+                tools.stay_awake(on);
+                glib::Propagation::Proceed
+            });
+            row.append(&sw);
+            list.append(&row);
+        }
+
+        list.append(&ui::section("Tus plugins"));
+        for plugin in self.tools.plugins() {
+            let content = ui::row(Some(&make_themed_icon(&plugin.icon, 18)), &plugin.name, "");
+            let value = ui::label("", "p-detail");
+            content.append(&value);
+            let b = ui::row_button(&content);
+            b.set_hexpand(true);
+            {
+                let (plugin, value) = (plugin.clone(), value.downgrade());
+                glib::spawn_future_local(async move {
+                    if let (Some(text), Some(value)) = (plugin.read().await, value.upgrade()) {
+                        value.set_text(&text);
+                    }
+                });
+            }
+            let (me, p) = (self.clone(), plugin.clone());
+            b.connect_clicked(move |_| {
+                me.hide();
+                p.click();
+            });
+            list.append(&b);
+            for option in plugin.menu {
+                let row = ui::row(Some(&make_themed_icon(&option.icon, 16)), &option.name, "");
+                row.set_margin_start(24);
+                let b = ui::row_button(&row);
+                let me = self.clone();
+                b.connect_clicked(move |_| {
+                    me.hide();
+                    tools::run_line(&option.run);
+                });
+                list.append(&b);
+            }
+        }
+        for (file, why) in self.tools.broken() {
+            list.append(&ui::row(Some(&ui::icon("dialog-warning-symbolic", 18)), &format!("{file}.json"), &why));
+        }
+        let folder = ui::row(Some(&ui::icon("folder-symbolic", 18)), "Carpeta de plugins", "Agrega los tuyos con un archivo de texto");
+        let b = ui::row_button(&folder);
+        let me = self.clone();
+        b.connect_clicked(move |_| {
+            me.hide();
+            me.tools.open_folder();
+        });
+        list.append(&b);
+        self.body.append(&ui::scroll(&list, 520));
     }
 
     // -------------------------------------------------------------- screens

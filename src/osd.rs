@@ -169,6 +169,10 @@ impl Osd {
         self.show(Shown::Text(icon.into(), text.into()));
     }
 
+    pub fn hide(&self) {
+        self.win.set_visible(false);
+    }
+
     fn style(&self, dark: bool) {
         if dark {
             self.win.remove_css_class("light-glass-text");

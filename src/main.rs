@@ -34,6 +34,7 @@ mod sys_control;
 mod taskbar;
 mod theme;
 mod tile_grid;
+mod tools;
 mod tray;
 mod ui;
 mod wallpaper;
@@ -179,6 +180,7 @@ fn main() {
         let disks = disks::Disks::watch();
         let phones = phone::Phones::watch();
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
+        let tools = tools::Tools::new(notif_center.clone(), osd.clone());
         let quick_panel = quick_panel::QuickPanel::new(
             app,
             shared.clone(),
@@ -186,6 +188,7 @@ fn main() {
             notif_center.clone(),
             disks.clone(),
             phones.clone(),
+            tools.clone(),
         );
         {
             let (notifs, all) = (notif_center.clone(), disks.clone());
@@ -362,6 +365,7 @@ fn main() {
                     Some("calendar") => quick_panel::QuickTab::Calendar,
                     Some("phone") => quick_panel::QuickTab::Phone,
                     Some("screens") => quick_panel::QuickTab::Screens,
+                    Some("tools") => quick_panel::QuickTab::Tools,
                     _ => return,
                 };
                 qp.toggle_at(tab, mid);
@@ -398,6 +402,7 @@ fn main() {
             phones,
             osd.clone(),
             workspaces::Pager::watch(),
+            tools,
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),

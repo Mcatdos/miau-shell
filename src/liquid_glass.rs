@@ -423,6 +423,8 @@ pub struct DockSectionsConfig {
     pub clipboard_mode: SectionMode,
     #[serde(default = "default_scale_100")]
     pub clipboard_scale: f32,
+    #[serde(default = "default_mode_visible")]
+    pub tools_mode: SectionMode,
 
     #[serde(default = "default_mode_visible")]
     pub show_desktop_mode: SectionMode,
@@ -450,6 +452,7 @@ impl Default for DockSectionsConfig {
             settings_scale: 1.0,
             clipboard_mode: SectionMode::Visible,
             clipboard_scale: 1.0,
+            tools_mode: SectionMode::Visible,
             show_desktop_mode: SectionMode::Visible,
         }
     }

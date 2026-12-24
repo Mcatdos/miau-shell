@@ -58,6 +58,11 @@ scrollbar slider {
     background: alpha(var(--fg), 0.2);
 }
 
+.dock-btn-on,
+.dock-btn-on:hover {
+    background: alpha(var(--accent), 0.45);
+}
+
 .dock-cap-btn {
     border-radius: 9999px;
     padding: 4px;
@@ -963,6 +968,11 @@ scrollbar slider {
 
 .p-btn:hover {
     background: alpha(var(--fg), 0.20);
+}
+
+.p-btn:checked {
+    background: alpha(var(--accent), 0.40);
+    color: var(--accent-text);
 }
 
 .p-btn-main {

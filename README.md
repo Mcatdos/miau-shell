@@ -14,6 +14,7 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 - **Iconos en el escritorio** con los archivos de tu carpeta Escritorio: abrir, mover, renombrar, papelera, copiar y pegar, seleccionar con un rectángulo y arrastrar desde o hacia Dolphin. Se colocan alrededor de los widgets.
 - **Tareas y servicios:** progreso de copias y descargas con pausa y cancelar, contadores sobre los iconos de la barra, acciones propias de cada app con clic derecho, KDE Connect, VPN, luz nocturna y aviso de micrófono o cámara en uso.
 - **Extras:** calculadora en el buscador del cajón (`16% de 350`, `√144`, `80 x 3`), clima de tu ciudad en el calendario o como widget (Open-Meteo; no se consulta nada hasta que eliges una), fondos que cambian solos, disposición de pantallas con vuelta automática si algo sale mal, escritorios virtuales y barra que se oculta o deja que la tapen.
+- **Herramientas:** capturas y grabaciones con Spectacle (con espera de 5 s), GPU Screen Recorder, copiar un color, copiar texto de la pantalla (`tesseract` con `tesseract-data-spa`), leer códigos QR (`zbar`), emojis, "No dormirse" y tus propios plugins.
 - **Compilación en la nube (GitHub Actions)** usando `container: archlinux:latest` para generar binarios compatibles con CachyOS/Arch Linux sin gastar RAM ni disco local.
 
 ## Compilar en GitHub Actions y descargar
@@ -34,11 +35,26 @@ Cada versión se instala con un nombre propio (`miau_liquid_glass_<hash>`), así
 
 Compila con tu usuario y pide la contraseña (`pkexec`) solo para instalar. También deja un *hook* de pacman que lo recompila cuando KWin se actualiza, usando una copia del código propiedad de root en `/usr/share/miau-shell/kwin-miau-glass`. Si lo instalaste con la versión 0.23.0 o anterior, vuelve a ejecutarlo una vez: el *hook* antiguo ejecutaba como root un script de tu carpeta personal.
 
+## Plugins
+Cada archivo `.json` de `~/.config/miau-shell/plugins/` es un botón en el panel Herramientas y, si quieres, en la barra. Se aplican al guardar. Herramientas → Carpeta de plugins la crea con un ejemplo e instrucciones.
+```json
+{
+  "name": "Espacio libre",
+  "icon": "drive-harddisk",
+  "text": "df -h --output=avail /home | tail -1",
+  "every": 300,
+  "run": "filelight",
+  "bar": true,
+  "menu": [{ "name": "Abrir mi carpeta", "icon": "folder", "run": "dolphin ~" }]
+}
+```
+`run` es lo que hace un clic, `text` un comando cuya primera línea se muestra junto al icono cada `every` segundos, y `menu` las opciones del clic derecho.
+
 ## Atajos para los paneles
 Cada panel se puede abrir desde fuera, por ejemplo con un atajo personalizado en Preferencias del sistema:
 ```bash
 gapplication action dev.obed.MiauShell panel "'audio'"
 ```
-Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `screens`, `clipboard` y `settings`.
+Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `screens`, `tools`, `clipboard` y `settings`.
 
 Los atajos que eran de Plasma (`Meta+1`…`Meta+9` para las apps de la barra, `Meta+V`, `Ctrl+F12` para ver el escritorio) funcionan igual y se cambian en Preferencias del sistema → Atajos de teclado → plasmashell.

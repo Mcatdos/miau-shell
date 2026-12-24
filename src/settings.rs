@@ -1754,6 +1754,7 @@ pub fn build_settings_window(
                     settings_mode: SectionMode::Visible,
                     settings_scale: 0.85,
                     clipboard_mode: SectionMode::Visible,
+                    tools_mode: SectionMode::Visible,
                     clipboard_scale: 0.85,
                     show_desktop_mode: SectionMode::Visible,
                 }),
@@ -1777,6 +1778,7 @@ pub fn build_settings_window(
                     settings_mode: SectionMode::Collapsed,
                     settings_scale: 0.85,
                     clipboard_mode: SectionMode::Collapsed,
+                    tools_mode: SectionMode::Collapsed,
                     clipboard_scale: 0.85,
                     show_desktop_mode: SectionMode::Visible,
                 }),
@@ -2051,6 +2053,8 @@ pub fn build_settings_window(
                     |c, v| c.dock_sections.clipboard_scale = (v as f32) / 100.0,
                 );
             }
+
+            add_mode_row(&col_c, "Herramientas (capturas, grabar, plugins)", cur_sec.tools_mode, |ds, m| ds.tools_mode = m);
 
             // Section 9: Show Desktop edge button
             col_c.append(&make_switch_row(

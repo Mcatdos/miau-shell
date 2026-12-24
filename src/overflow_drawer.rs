@@ -250,6 +250,7 @@ impl OverflowDrawer {
         // 4. Collapsed Quick Actions (Launcher, Clipboard, Widgets, Settings)
         let any_quick = sec.launcher_mode == SectionMode::Collapsed
             || sec.clipboard_mode == SectionMode::Collapsed
+            || sec.tools_mode == SectionMode::Collapsed
             || sec.widgets_mode == SectionMode::Collapsed
             || sec.settings_mode == SectionMode::Collapsed;
         if any_quick {
@@ -281,6 +282,16 @@ impl OverflowDrawer {
                 b.connect_clicked(move |_| {
                     popup.hide();
                     cb(anchor_x);
+                });
+                q_row.append(&b);
+            }
+            if sec.tools_mode == SectionMode::Collapsed {
+                let b = gtk4::Button::with_label("Herramientas");
+                b.add_css_class("p-choice");
+                let (qp, popup) = (quick_panel.clone(), self.popup.clone());
+                b.connect_clicked(move |_| {
+                    popup.hide();
+                    qp.show_at(QuickTab::Tools, anchor_x);
                 });
                 q_row.append(&b);
             }

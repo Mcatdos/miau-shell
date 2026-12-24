@@ -14,6 +14,7 @@ use crate::state::{
     make_app_icon, notify_layout_change, notify_pins_change, notify_widgets_change, SharedState,
 };
 use crate::sys_control::{self, TrayStatusSummary};
+use crate::tools::{self, Tools};
 use crate::tray::{make_tray_icon_widget, TrayItem, TrayManager};
 use crate::window_preview::WindowPreviewPopup;
 use crate::windows::OpenWindow;
@@ -44,6 +45,7 @@ pub fn build_taskbar(
     phones: Phones,
     osd: Osd,
     pager: Pager,
+    tools: Tools,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -508,6 +510,7 @@ pub fn build_taskbar(
             let other_collapsed = sec.launcher_mode == SectionMode::Collapsed
                 || sec.sys_mode == SectionMode::Collapsed
                 || sec.clipboard_mode == SectionMode::Collapsed
+                || sec.tools_mode == SectionMode::Collapsed
                 || sec.widgets_mode == SectionMode::Collapsed
                 || sec.clock_mode == SectionMode::Collapsed
                 || sec.settings_mode == SectionMode::Collapsed;
@@ -1029,6 +1032,42 @@ pub fn build_taskbar(
     }
     bar.append(&clip_btn);
 
+    // Screenshots, recordings, plugins...
+    let tools_btn = gtk4::Button::new();
+    tools_btn.add_css_class("dock-btn");
+    tools_btn.set_valign(gtk4::Align::Center);
+    {
+        let (qp, st, win, menu) = (quick_panel.clone(), state.clone(), win.clone(), ctx_menu.clone());
+        let clip = clipboard_popup.clone();
+        tools_btn.connect_clicked(move |b| {
+            menu.hide();
+            clip.hide();
+            let (sx, _) = compute_dock_anchor(&st, &win, b);
+            qp.toggle_at(QuickTab::Tools, sx);
+        });
+        let (b, t) = (tools_btn.clone(), tools.clone());
+        let sync = move || {
+            let awake = t.is_awake();
+            if awake {
+                b.add_css_class("dock-btn-on");
+            } else {
+                b.remove_css_class("dock-btn-on");
+            }
+            b.set_tooltip_text(Some(if awake {
+                "Herramientas · el equipo no se va a dormir"
+            } else {
+                "Herramientas: capturas, grabaciones y plugins"
+            }));
+        };
+        sync();
+        tools.connect_changed(sync);
+    }
+    bar.append(&tools_btn);
+    let plugins_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    plugins_box.set_valign(gtk4::Align::Center);
+    bar.append(&plugins_box);
+    show_plugins(&plugins_box, &tools, &ctx_menu, &state, &win);
+
     // 3. Widgets gallery quick button
     let widgets_btn = gtk4::Button::new();
     widgets_btn.add_css_class("dock-btn");
@@ -1425,6 +1464,7 @@ pub fn build_taskbar(
         let notif_ic_l = notif_icon.clone();
         let extra_icons = [disk_icon.clone(), phone_icon.clone(), mic_icon.clone(), cam_icon.clone()];
         let clip_btn_l = clip_btn.clone();
+        let tools_btn_l = tools_btn.clone();
         let widgets_btn_l = widgets_btn.clone();
         let clock_box_l = clock_box.clone();
         let date_lbl_l = date_lbl.clone();
@@ -1502,6 +1542,13 @@ pub fn build_taskbar(
                 c_ic_sz,
             )));
 
+            let show_tools = sec.tools_mode == SectionMode::Visible;
+            tools_btn_l.set_visible(show_tools);
+            tools_btn_l.set_child(Some(&make_first_available_icon(
+                &["applets-screenshooter-symbolic", "camera-photo-symbolic"],
+                c_ic_sz,
+            )));
+
             // 3. Widgets button section
             let show_widgets = sec.widgets_mode == SectionMode::Visible;
             widgets_btn_l.set_visible(show_widgets);
@@ -1571,6 +1618,7 @@ pub fn build_taskbar(
                     0
                 })
                 + (if show_clip { c_ic_sz + 18 } else { 0 })
+                + (if show_tools { c_ic_sz + 18 } else { 0 })
                 + (if show_widgets { w_ic_sz + 18 } else { 0 })
                 + (if show_clock {
                     (54.0 * sec.clock_scale).round() as i32
@@ -2555,6 +2603,85 @@ fn compute_dock_anchor(
     let sx = dock_left + btn_x - 130;
     let sy = sh - mb - dock_h - 10;
     (sx, sy)
+}
+
+/// Puts the plugins that ask for it on the taskbar, and brings up to date what they say.
+fn show_plugins(row: &gtk4::Box, tools: &Tools, menu: &GlassContextMenu, state: &SharedState, win: &gtk4::ApplicationWindow) {
+    let turn = Rc::new(Cell::new(0u32));
+    let sync = {
+        let (row, t, menu, state, win) = (row.clone(), tools.clone(), menu.clone(), state.clone(), win.clone());
+        let shown = RefCell::new(Vec::new());
+        move || {
+            let plugins: Vec<_> = t.plugins().into_iter().filter(|p| p.bar).collect();
+            row.set_visible(!plugins.is_empty());
+            if *shown.borrow() == plugins {
+                return;
+            }
+            // The readings of the previous ones stop
+            let mine = turn.get().wrapping_add(1);
+            turn.set(mine);
+            while let Some(c) = row.first_child() {
+                row.remove(&c);
+            }
+            for plugin in &plugins {
+                let b = gtk4::Button::new();
+                b.add_css_class("dock-btn");
+                b.set_tooltip_text(Some(&plugin.name));
+                let inside = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+                inside.append(&make_app_icon(&plugin.icon, 17));
+                let text = gtk4::Label::new(None);
+                text.add_css_class("sys-bat-pct");
+                text.set_visible(false);
+                inside.append(&text);
+                b.set_child(Some(&inside));
+                {
+                    let p = plugin.clone();
+                    b.connect_clicked(move |_| p.click());
+                }
+                if !plugin.menu.is_empty() {
+                    let right = gtk4::GestureClick::new();
+                    right.set_button(3);
+                    let (p, menu, state, win, button) = (plugin.clone(), menu.clone(), state.clone(), win.clone(), b.downgrade());
+                    right.connect_pressed(move |g, _, _, _| {
+                        g.set_state(gtk4::EventSequenceState::Claimed);
+                        let Some(b) = button.upgrade() else {
+                            return;
+                        };
+                        let mut entries = vec![
+                            ContextMenuEntry::Header { icon: p.icon.clone(), title: p.name.clone(), subtitle: None },
+                            ContextMenuEntry::Separator,
+                        ];
+                        for o in &p.menu {
+                            let line = o.run.clone();
+                            entries.push(item(&o.icon, &o.name, move || tools::run_line(&line)));
+                        }
+                        let (x, y) = compute_dock_anchor(&state, &win, &b);
+                        menu.show_at(x, y, true, entries);
+                    });
+                    b.add_controller(right);
+                }
+                row.append(&b);
+                if !plugin.text.is_empty() {
+                    let (p, text, turn) = (plugin.clone(), text.downgrade(), turn.clone());
+                    glib::spawn_future_local(async move {
+                        while turn.get() == mine {
+                            let said = p.read().await;
+                            let Some(label) = text.upgrade() else {
+                                return;
+                            };
+                            label.set_visible(said.is_some());
+                            label.set_text(&said.unwrap_or_default());
+                            drop(label);
+                            glib::timeout_future_seconds(p.every).await;
+                        }
+                    });
+                }
+            }
+            shown.replace(plugins);
+        }
+    };
+    sync();
+    tools.connect_changed(sync);
 }
 
 /// Hides the taskbar until the pointer touches the edge of the screen, or lets the windows cover it,
