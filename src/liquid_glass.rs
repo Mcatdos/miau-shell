@@ -437,10 +437,10 @@ impl Default for DockSectionsConfig {
             launcher_scale: 1.0,
             tasks_share_pct: default_tasks_share_pct(),
             tasks_scale: 1.0,
-            tray_mode: SectionMode::Visible,
+            tray_mode: SectionMode::Collapsed,
             tray_max_inline: 0,
             tray_scale: 1.0,
-            sys_mode: SectionMode::Visible,
+            sys_mode: SectionMode::Collapsed,
             sys_scale: 1.0,
             sys_show_bat_text: true,
             widgets_mode: SectionMode::Visible,
@@ -561,9 +561,15 @@ pub struct ShellConfig {
     pub desktop_icons: bool,
     #[serde(default = "default_desktop_icon_size")]
     pub desktop_icon_size: i32,
-    /// Column and row of the icons the user has moved, by file name.
-    #[serde(default)]
+    /// Column and row of the icons, until 0.33.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub desktop_icon_places: HashMap<String, (i32, i32)>,
+    /// Left and top side of each icon, by file name.
+    #[serde(default)]
+    pub desktop_icon_spots: HashMap<String, (i32, i32)>,
+    /// Icons go to the closest cell when they are let go.
+    #[serde(default)]
+    pub desktop_snap: bool,
     #[serde(default)]
     pub launcher_sort: LauncherSort,
     #[serde(default)]
@@ -615,12 +621,14 @@ impl Default for ShellConfig {
             desktop_icons: true,
             desktop_icon_size: default_desktop_icon_size(),
             desktop_icon_places: HashMap::new(),
+            desktop_icon_spots: HashMap::new(),
+            desktop_snap: false,
             launcher_size: None,
             launcher_sort: LauncherSort::NameAsc,
             monitor_connector: None,
             secondary_dock: SecondaryDockConfig::default(),
             dock_sections: DockSectionsConfig::default(),
-            config_version: 11,
+            config_version: 13,
             theme: Theme::default(),
             theme_from_wallpaper: false,
             saved_themes: Vec::new(),
@@ -681,6 +689,17 @@ impl ShellConfig {
                 cfg.live_passthrough_alpha = default_live_passthrough();
             }
             cfg.config_version = 12;
+            cfg.save();
+        }
+
+        if cfg.config_version < 13 {
+            // The background applications and the state of the system, in the tab
+            for mode in [&mut cfg.dock_sections.tray_mode, &mut cfg.dock_sections.sys_mode] {
+                if *mode == SectionMode::Visible {
+                    *mode = SectionMode::Collapsed;
+                }
+            }
+            cfg.config_version = 13;
             cfg.save();
         }
 

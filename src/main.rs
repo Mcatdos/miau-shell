@@ -9,10 +9,13 @@ mod context_menu;
 mod desktop;
 mod desktop_icons;
 mod disks;
+mod flock;
 mod glass_panel;
+mod hints;
 mod hotkey;
 mod icons;
 mod jobs;
+mod kde_look;
 mod kwin_capture;
 mod kwin_glass_bridge;
 mod launcher;
@@ -149,6 +152,7 @@ fn main() {
             notifications::NotificationCenter::new(app, shared.clone(), primary_mon.as_ref());
 
         theme::apply(&shared.borrow().config.theme);
+        kde_look::follow(&shared);
         // Every blink of a text cursor redraws its whole window, 15 to 30 times per second
         if let Some(settings) = gtk4::Settings::default() {
             settings.set_gtk_cursor_blink(false);

@@ -47,16 +47,25 @@ pub fn choose_renderer() {
 /// changes size: drawing on the CPU, GTK 4.24 tells KWin in every frame that the whole window changed
 /// (its two buffers keep marking each other as outdated), and KWin copies and blurs it all again.
 pub fn draw_with_gpu(win: &gtk4::Window) {
-    const KEY: &str = "gsk-renderer";
     if win.is_realized() || !RENDERER_IS_OURS.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let display = WidgetExt::display(win);
-    // GTK reads this as a C string when it gives a window its renderer, before GSK_RENDERER.
-    // Safety: glib keeps the array in a box, so the stored pointer is the one to its first byte.
-    unsafe { display.set_data(KEY, *b"gl\0") };
-    WidgetExt::realize(win);
-    unsafe { display.steal_data::<[u8; 3]>(KEY) };
+    with_gpu(&WidgetExt::display(win), || WidgetExt::realize(win));
+}
+
+/// The windows realized meanwhile draw with the graphics card.
+pub fn with_gpu(display: &gdk::Display, realize: impl FnOnce()) {
+    const KEY: &str = "gsk-renderer";
+    let ours = RENDERER_IS_OURS.load(std::sync::atomic::Ordering::Relaxed);
+    if ours {
+        // GTK reads this as a C string when it gives a window its renderer, before GSK_RENDERER.
+        // Safety: glib keeps the array in a box, so the stored pointer is the one to its first byte.
+        unsafe { display.set_data(KEY, *b"gl\0") };
+    }
+    realize();
+    if ours {
+        unsafe { display.steal_data::<[u8; 3]>(KEY) };
+    }
 }
 
 /// Command that starts something for the user. Our renderer choice is not theirs to inherit.

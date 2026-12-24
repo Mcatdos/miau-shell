@@ -111,14 +111,18 @@ impl TrayManager {
                 me.refresh_again.set(false);
                 let c = conn.clone();
                 let parsed = gio::spawn_blocking(move || {
-                    query_registered_items(&c)
-                        .iter()
-                        .filter_map(|raw| fetch_tray_item(&c, raw))
-                        .collect::<Vec<_>>()
+                    let ids = query_registered_items(&c);
+                    ids.into_iter().map(|raw| (fetch_tray_item(&c, &raw), raw)).collect::<Vec<_>>()
                 })
                 .await;
                 if let Ok(parsed) = parsed {
-                    me.apply_items(parsed);
+                    let before = me.items();
+                    let now = parsed.into_iter().filter_map(|(answer, raw)| match answer {
+                        Ok(item) => item,
+                        // Busy, not gone: taking its icon away would move the rest for an instant
+                        Err(Late) => before.iter().find(|i| i.raw_id == raw).cloned(),
+                    });
+                    me.apply_items(now.collect());
                 }
                 if !me.refresh_again.get() {
                     break;
@@ -309,8 +313,13 @@ fn split_sni_id(raw: &str) -> Option<(String, String)> {
     None
 }
 
-fn fetch_tray_item(conn: &gio::DBusConnection, raw: &str) -> Option<TrayItem> {
-    let (service, path) = split_sni_id(raw)?;
+/// The application is there, but did not answer in time.
+struct Late;
+
+fn fetch_tray_item(conn: &gio::DBusConnection, raw: &str) -> Result<Option<TrayItem>, Late> {
+    let Some((service, path)) = split_sni_id(raw) else {
+        return Ok(None);
+    };
     let reply = conn
         .call_sync(
             Some(&service),
@@ -322,9 +331,15 @@ fn fetch_tray_item(conn: &gio::DBusConnection, raw: &str) -> Option<TrayItem> {
             gio::DBusCallFlags::NONE,
             300,
             gio::Cancellable::NONE,
-        )
-        .ok()?;
+        );
+    match reply {
+        Ok(reply) => Ok(parse_tray_item(raw, service, path, &reply)),
+        Err(e) if e.matches(gio::IOErrorEnum::TimedOut) || e.matches(gio::DBusError::NoReply) => Err(Late),
+        Err(_) => Ok(None),
+    }
+}
 
+fn parse_tray_item(raw: &str, service: String, path: String, reply: &glib::Variant) -> Option<TrayItem> {
     let dict = reply.child_value(0);
     let props = glib::VariantDict::new(Some(&dict));
 

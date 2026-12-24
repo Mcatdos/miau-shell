@@ -1563,6 +1563,14 @@ pub fn build_settings_window(
                     notify_layout_change(&st);
                 }
             }));
+            let snap = state_c.borrow().config.desktop_snap;
+            col_c.append(&make_switch_row("Acomodar en cuadrícula los iconos que suelto", snap, {
+                let st = state_c.clone();
+                move |on| {
+                    st.borrow_mut().config.desktop_snap = on;
+                    st.borrow().config.save();
+                }
+            }));
             const SIZES: [(i32, &str); 4] = [(32, "Chicos"), (48, "Medianos"), (64, "Grandes"), (80, "Enormes")];
             let size = state_c.borrow().config.desktop_icon_size;
             let active = SIZES.iter().position(|(px, _)| *px == size);
@@ -1572,8 +1580,6 @@ pub fn build_settings_window(
                     {
                         let mut s = st.borrow_mut();
                         s.config.desktop_icon_size = SIZES[i].0;
-                        // The grid is another one
-                        s.config.desktop_icon_places.clear();
                         s.config.save();
                     }
                     notify_layout_change(&st);

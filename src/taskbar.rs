@@ -7,7 +7,7 @@ use crate::icons::make_first_available_icon;
 use crate::liquid_glass::{DesktopWidgetKind, DockVisibility, SectionMode};
 use crate::notifications::NotificationCenter;
 use crate::osd::Osd;
-use crate::overflow_drawer::OverflowDrawer;
+use crate::overflow_drawer::{OverflowDrawer, SystemButton};
 use crate::phone::Phones;
 use crate::quick_panel::{QuickPanel, QuickTab};
 use crate::recorder::{self, Stage};
@@ -431,10 +431,15 @@ pub fn build_taskbar(
     let overflow_btn = gtk4::Button::new();
     overflow_btn.add_css_class("dock-overflow-tab");
     overflow_btn.set_valign(gtk4::Align::Center);
-    overflow_btn.set_tooltip_text(Some("Desplegar iconos y secciones en pestañita"));
-    let overflow_lbl = gtk4::Label::new(Some("▴"));
-    overflow_lbl.add_css_class("dock-overflow-lbl");
-    overflow_btn.set_child(Some(&overflow_lbl));
+    overflow_btn.set_tooltip_text(Some("Red, sonido, batería, avisos y apps en segundo plano"));
+    let overflow_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+    overflow_box.append(&gtk4::Image::from_icon_name("pan-up-symbolic"));
+    // Notices to read, or how far a task has got
+    let overflow_lbl = gtk4::Label::new(None);
+    overflow_lbl.add_css_class("sys-notif-badge");
+    overflow_lbl.set_visible(false);
+    overflow_box.append(&overflow_lbl);
+    overflow_btn.set_child(Some(&overflow_box));
     overflow_btn.set_visible(false);
     {
         let ov_d = overflow_drawer.clone();
@@ -485,7 +490,6 @@ pub fn build_taskbar(
         let tb = tray_box.clone();
         let ts = tray_sep.clone();
         let ob = overflow_btn.clone();
-        let ol = overflow_lbl.clone();
         let ov_items = overflow_tray_items.clone();
         let st_t = state.clone();
         let win_t = win.clone();
@@ -528,11 +532,6 @@ pub fn build_taskbar(
                 || sec.settings_mode == SectionMode::Collapsed;
             let show_overflow = !collapsed_items.is_empty() || other_collapsed;
             ob.set_visible(show_overflow);
-            if !collapsed_items.is_empty() {
-                ol.set_text(&format!("▴{}", collapsed_items.len()));
-            } else {
-                ol.set_text("▴");
-            }
 
             let has_inline = !inline_items.is_empty();
             tb.set_visible(has_inline);
@@ -820,7 +819,12 @@ pub fn build_taskbar(
             qp.toggle_at(QuickTab::Audio, sx);
         });
     }
-    sys_pill.prepend(&spy_btn);
+    // These show up only when something is happening, and are seen even with the rest in the tab
+    let live_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    live_pill.add_css_class("sys-pill");
+    live_pill.set_valign(gtk4::Align::Center);
+    live_pill.set_visible(false);
+    live_pill.append(&spy_btn);
 
     // A recording in progress: how long it is, and a click ends it
     let rec_btn = gtk4::Button::new();
@@ -893,8 +897,25 @@ pub fn build_taskbar(
         });
         rec_btn.add_controller(right);
     }
-    sys_pill.prepend(&replay_btn);
-    sys_pill.prepend(&rec_btn);
+    live_pill.prepend(&replay_btn);
+    live_pill.prepend(&rec_btn);
+    {
+        let buttons = [rec_btn.clone(), replay_btn.clone(), spy_btn.clone()];
+        let pill = live_pill.downgrade();
+        let sync = {
+            let buttons = buttons.clone();
+            move || {
+                if let Some(pill) = pill.upgrade() {
+                    pill.set_visible(buttons.iter().any(|b| b.get_visible()));
+                }
+            }
+        };
+        sync();
+        for b in &buttons {
+            let sync = sync.clone();
+            b.connect_visible_notify(move |_| sync());
+        }
+    }
 
     // Notifications + Media button (with unread badge)
     let notif_btn = gtk4::Button::new();
@@ -929,7 +950,19 @@ pub fn build_taskbar(
         let ni = notif_icon.clone();
         let nb = notif_badge.clone();
         let nbtn = notif_btn.clone();
+        let (tab, in_tab) = (overflow_lbl.clone(), state.clone());
         let update_bell = Rc::new(move || {
+            {
+                let collapsed = in_tab.borrow().config.dock_sections.sys_mode == SectionMode::Collapsed;
+                let unread = if nc_u.is_dnd() { 0 } else { nc_u.unread_count() };
+                let text = match nc_u.task_progress() {
+                    Some(p) => format!("{p}%"),
+                    None if unread > 0 => unread.min(99).to_string(),
+                    None => String::new(),
+                };
+                tab.set_text(&text);
+                tab.set_visible(collapsed && !text.is_empty());
+            }
             // A task in progress matters more than how many notices there are
             if let Some(p) = nc_u.task_progress() {
                 ni.set_icon_name(Some("emblem-synchronizing-symbolic"));
@@ -959,6 +992,10 @@ pub fn build_taskbar(
             }
         });
         update_bell();
+        {
+            let update_bell = update_bell.clone();
+            state.borrow_mut().on_layout_change.push(Rc::new(move || update_bell()));
+        }
         let on_progress = update_bell.clone();
         notifs.connect_progress(move || on_progress());
         notifs.connect_changed(move || update_bell());
@@ -1086,7 +1123,40 @@ pub fn build_taskbar(
         });
     }
 
+    bar.append(&live_pill);
     bar.append(&sys_pill);
+    {
+        // The same as the pill, for the tab
+        let buttons = [
+            (QuickTab::Network, net_btn.clone(), net_icon.clone(), "Red"),
+            (QuickTab::Audio, vol_btn.clone(), vol_icon.clone(), "Sonido"),
+            (QuickTab::Bluetooth, bt_btn.clone(), bt_icon.clone(), "Bluetooth"),
+            (QuickTab::Power, bat_btn.clone(), bat_icon.clone(), "Energía"),
+            (QuickTab::Disks, disk_btn.clone(), disk_icon.clone(), "Unidades"),
+            (QuickTab::Phone, phone_btn.clone(), phone_icon.clone(), "Teléfono"),
+            (QuickTab::Notifications, notif_btn.clone(), notif_icon.clone(), "Avisos"),
+        ];
+        let (charge, notifs) = (bat_lbl.clone(), notifs.clone());
+        overflow_drawer.set_system(move || {
+            let shown = buttons.iter().filter(|(_, b, _, _)| b.get_visible());
+            shown
+                .map(|(tab, b, icon, name)| {
+                    let unread = notifs.unread_count();
+                    let name = match tab {
+                        QuickTab::Power if !charge.text().is_empty() => charge.text().to_string(),
+                        QuickTab::Notifications if unread > 0 => format!("Avisos ({unread})"),
+                        _ => name.to_string(),
+                    };
+                    SystemButton {
+                        tab: *tab,
+                        icon: icon.icon_name().map(|n| n.to_string()).unwrap_or_default(),
+                        name,
+                        detail: b.tooltip_text().map(|t| t.to_string()).unwrap_or_default(),
+                    }
+                })
+                .collect()
+        });
+    }
 
     let sys_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
     sys_sep.add_css_class("dock-sep");
@@ -2636,6 +2706,11 @@ pub fn build_taskbar(
         }));
     }
 
+    {
+        let preview = win_preview.clone();
+        crate::hints::watch(app, &state, &win, move || preview.is_visible());
+    }
+
     win
 }
 
@@ -3427,6 +3502,8 @@ pub fn build_secondary_taskbar(
         let rb = rebuild_all;
         tray_mgr.connect_changed(move || rb());
     }
+
+    crate::hints::watch(app, &state, &win, || false);
 
     win
 }

@@ -182,6 +182,10 @@ impl WindowPreviewPopup {
         popup
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.win.is_visible()
+    }
+
     pub fn hide_now(&self) {
         self.hover_gen.set(self.hover_gen.get().wrapping_add(1));
         self.capture_gen.fetch_add(1, Ordering::Relaxed);

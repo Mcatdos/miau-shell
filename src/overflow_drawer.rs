@@ -9,7 +9,16 @@ use crate::tray::{make_tray_icon_widget, TrayItem, TrayManager};
 use chrono::Local;
 use gtk4::gdk;
 use gtk4::prelude::*;
+use std::cell::RefCell;
 use std::rc::Rc;
+
+/// One of the panels of the system, with its state now.
+pub struct SystemButton {
+    pub tab: QuickTab,
+    pub icon: String,
+    pub name: String,
+    pub detail: String,
+}
 
 /// Floating Liquid Glass overflow drawer opened by clicking the `▴` tab on the taskbar.
 /// Houses any sections the user chose to collapse with soap-bubble drag physics, live 60 FPS GPU blur & 0 idle RAM!
@@ -18,6 +27,7 @@ pub struct OverflowDrawer {
     popup: Popup,
     content_box: gtk4::Box,
     state: SharedState,
+    system: Rc<RefCell<Option<Rc<dyn Fn() -> Vec<SystemButton>>>>>,
 }
 
 impl OverflowDrawer {
@@ -28,7 +38,7 @@ impl OverflowDrawer {
     ) -> Self {
         let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         wrapper.add_css_class("p-panel");
-        wrapper.set_size_request(280, -1);
+        wrapper.set_size_request(344, -1);
 
         let drag_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         drag_pill.add_css_class("p-grip");
@@ -70,7 +80,13 @@ impl OverflowDrawer {
             popup,
             content_box,
             state,
+            system: Rc::default(),
         }
+    }
+
+    /// Who knows how the system is.
+    pub fn set_system(&self, read: impl Fn() -> Vec<SystemButton> + 'static) {
+        *self.system.borrow_mut() = Some(Rc::new(read));
     }
 
     pub fn hide(&self) {
@@ -101,6 +117,45 @@ impl OverflowDrawer {
         }
 
         let sec = self.state.borrow().config.dock_sections.clone();
+
+        // 2. Collapsed System Indicators (Network, Audio, BT, Power, Notifications)
+        if sec.sys_mode == SectionMode::Collapsed {
+            let hdr = gtk4::Label::new(Some("Sistema"));
+            hdr.add_css_class("p-section");
+            hdr.set_halign(gtk4::Align::Start);
+            self.content_box.append(&hdr);
+
+            let read = self.system.borrow().clone();
+            let buttons = read.map(|read| read()).unwrap_or_default();
+            let sys_row = gtk4::FlowBox::new();
+            sys_row.add_css_class("p-card");
+            sys_row.set_selection_mode(gtk4::SelectionMode::None);
+            sys_row.set_homogeneous(true);
+            // All of them in one line, or in two alike
+            let line = if buttons.len() > 5 { buttons.len().div_ceil(2) } else { buttons.len() } as u32;
+            sys_row.set_max_children_per_line(line.max(1));
+            sys_row.set_min_children_per_line(line.max(1));
+            for button in buttons {
+                let b = gtk4::Button::new();
+                b.add_css_class("p-choice");
+                b.set_tooltip_text(Some(&button.detail));
+                let vb = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                vb.append(&crate::ui::icon(&button.icon, 18));
+                vb.append(&gtk4::Label::new(Some(&button.name)));
+                b.set_child(Some(&vb));
+                let qp_c = quick_panel.clone();
+                let popup = self.popup.clone();
+                b.connect_clicked(move |_| {
+                    popup.hide();
+                    qp_c.show_at(button.tab, anchor_x);
+                });
+                sys_row.insert(&b, -1);
+                if let Some(cell) = b.parent() {
+                    cell.set_focusable(false);
+                }
+            }
+            self.content_box.append(&sys_row);
+        }
 
         // 1. Collapsed background apps tray (MiauMouse, GPU Screen Recorder, Discord, etc.)
         if !overflow_tray_items.is_empty() {
@@ -180,48 +235,6 @@ impl OverflowDrawer {
                 tray_card.append(&row);
             }
             self.content_box.append(&tray_card);
-        }
-
-        // 2. Collapsed System Indicators (Network, Audio, BT, Power, Notifications)
-        if sec.sys_mode == SectionMode::Collapsed {
-            let hdr = gtk4::Label::new(Some("Sistema"));
-            hdr.add_css_class("p-section");
-            hdr.set_halign(gtk4::Align::Start);
-            self.content_box.append(&hdr);
-
-            let sys_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            sys_row.add_css_class("p-card");
-            sys_row.set_homogeneous(true);
-
-            let tabs = [
-                (QuickTab::Network, "network-wireless-signal-excellent-symbolic", "Red"),
-                (QuickTab::Audio, "audio-volume-high-symbolic", "Audio"),
-                (QuickTab::Bluetooth, "network-bluetooth-activated-symbolic", "BT"),
-                (QuickTab::Power, "battery-good-symbolic", "Energía"),
-                (QuickTab::Notifications, "preferences-desktop-notification-symbolic", "Avisos"),
-            ];
-            for (tab, icon, label) in tabs {
-                let b = gtk4::Button::new();
-                b.add_css_class("p-choice");
-                b.set_tooltip_text(Some(label));
-                let vb = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-                vb.set_halign(gtk4::Align::Center);
-                let ic = gtk4::Image::from_icon_name(icon);
-                ic.set_pixel_size(17);
-                let lb = gtk4::Label::new(Some(label));
-                lb.add_css_class("p-detail");
-                vb.append(&ic);
-                vb.append(&lb);
-                b.set_child(Some(&vb));
-                let qp_c = quick_panel.clone();
-                let popup = self.popup.clone();
-                b.connect_clicked(move |_| {
-                    popup.hide();
-                    qp_c.show_at(tab, anchor_x);
-                });
-                sys_row.append(&b);
-            }
-            self.content_box.append(&sys_row);
         }
 
         // 3. Collapsed Clock

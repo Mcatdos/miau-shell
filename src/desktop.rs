@@ -183,12 +183,18 @@ pub fn build_desktop(
                 for (icon, label, run) in [
                     ("folder-new", "Carpeta nueva", DesktopIcons::new_folder as fn(&DesktopIcons)),
                     ("edit-paste", "Pegar", DesktopIcons::paste),
-                    ("view-sort", "Ordenar iconos", DesktopIcons::tidy),
+                    ("view-grid", "Alinear a la cuadrícula", DesktopIcons::align_all),
                     ("folder-open", "Abrir la carpeta del escritorio", DesktopIcons::open_folder),
                 ] {
                     let icons = icons.clone();
                     entries.push(item(icon, label, move || run(&icons)));
                 }
+                let icons = icons.clone();
+                entries.push(ContextMenuEntry::Submenu {
+                    icon: "view-sort".into(),
+                    label: "Ordenar por…".into(),
+                    on_click: Box::new(move || icons.sort_menu()),
+                });
                 entries.push(ContextMenuEntry::Separator);
             }
             entries.extend([

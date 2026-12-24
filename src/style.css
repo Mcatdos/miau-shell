@@ -269,14 +269,18 @@ scrollbar slider {
 }
 
 .desk-name {
-    font-size: 12px;
-    font-weight: 500;
     color: white;
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90), 0 0 2px rgba(0, 0, 0, 0.55);
 }
 
 .desk-selected {
     background: alpha(var(--accent), 0.38);
+}
+
+.desk-target {
+    background: alpha(var(--accent), 0.55);
+    outline: 2px solid var(--accent-hi);
+    outline-offset: -2px;
 }
 
 .desk-band {
@@ -802,9 +806,13 @@ scrollbar slider {
     color: var(--fg);
 }
 
-.dock-overflow-lbl {
-    font-size: 11px;
-    font-weight: 800;
+.hint {
+    padding: 5px 11px;
+    border-radius: calc(11px * var(--round));
+    border: 1px solid alpha(var(--edge), 0.22);
+    background: alpha(var(--panel), 0.96);
+    color: var(--fg);
+    font-size: 12.5px;
 }
 
 .sys-pill-compact {
