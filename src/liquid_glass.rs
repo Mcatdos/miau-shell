@@ -166,6 +166,10 @@ pub struct DesktopWidgetConfig {
     pub kind: DesktopWidgetKind,
 }
 
+fn default_desktop_icon_size() -> i32 {
+    48
+}
+
 fn default_dock_icon_size() -> i32 {
     32
 }
@@ -526,6 +530,13 @@ pub struct ShellConfig {
     #[serde(default)]
     pub launcher_y: Option<f64>,
     pub launcher_size: Option<(i32, i32)>,
+    #[serde(default = "default_true")]
+    pub desktop_icons: bool,
+    #[serde(default = "default_desktop_icon_size")]
+    pub desktop_icon_size: i32,
+    /// Column and row of the icons the user has moved, by file name.
+    #[serde(default)]
+    pub desktop_icon_places: HashMap<String, (i32, i32)>,
     #[serde(default)]
     pub launcher_sort: LauncherSort,
     #[serde(default)]
@@ -569,6 +580,9 @@ impl Default for ShellConfig {
             live_passthrough_alpha: default_live_passthrough(),
             launcher_x: None,
             launcher_y: None,
+            desktop_icons: true,
+            desktop_icon_size: default_desktop_icon_size(),
+            desktop_icon_places: HashMap::new(),
             launcher_size: None,
             launcher_sort: LauncherSort::NameAsc,
             monitor_connector: None,

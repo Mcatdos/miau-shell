@@ -125,6 +125,194 @@ pub struct DesktopApp {
     /// Unix timestamp (seconds) of the newest modification between the `.desktop` file
     /// and its target executable (tracks install / update date).
     pub modified_secs: u64,
+    /// Its `.desktop`.
+    pub file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppAction {
+    pub name: String,
+    pub icon: String,
+    exec: String,
+}
+
+/// The `[Desktop Action ...]` groups, in the order `Actions=` gives.
+fn parse_actions(text: &str) -> Vec<AppAction> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut group = String::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            group = name.to_string();
+        } else if let Some((k, v)) = line.split_once('=').filter(|_| !line.starts_with('#')) {
+            if group == "Desktop Entry" && k.trim() == "Actions" {
+                order = v.split(';').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+            } else if let Some(action) = group.strip_prefix("Desktop Action ") {
+                groups.entry(action.to_string()).or_default().insert(k.trim().into(), v.trim().into());
+            }
+        }
+    }
+    order
+        .iter()
+        .filter_map(|id| {
+            let g = groups.get(id)?;
+            let name = ["Name[es_MX]", "Name[es]", "Name[es_ES]", "Name"].iter().find_map(|k| g.get(*k))?.clone();
+            Some(AppAction { name, icon: g.get("Icon").cloned().unwrap_or_default(), exec: g.get("Exec")?.clone() })
+        })
+        .collect()
+}
+
+/// Text that the shell takes as one word, whatever it has inside.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Puts the files where `Exec=` says (`%f`, `%U`...), or at the end if it does not say.
+fn fill_in(exec: &str, files: &[PathBuf]) -> String {
+    let all = || files.iter().map(|f| quoted(&f.to_string_lossy())).collect::<Vec<_>>().join(" ");
+    let one = || files.first().map(|f| quoted(&f.to_string_lossy())).unwrap_or_default();
+    let mut placed = files.is_empty();
+    let mut out = String::with_capacity(exec.len());
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('f' | 'u') => {
+                out.push_str(&one());
+                placed = true;
+            }
+            Some('F' | 'U') => {
+                out.push_str(&all());
+                placed = true;
+            }
+            _ => {}
+        }
+    }
+    let mut out = out.trim().to_string();
+    if !placed {
+        out = format!("{out} {}", all());
+    }
+    out
+}
+
+/// Runs a command in its own systemd scope, like Plasma does: what it opens does not count as memory
+/// of the shell, leaves no zombies and stays open if the shell restarts.
+fn run(id: &str, name: &str, cmd: &str, terminal: bool) {
+    if cmd.is_empty() {
+        return;
+    }
+    let cmd = if terminal { format!("{} -e {cmd}", find_terminal()) } else { cmd.to_string() };
+    let slug: String = id
+        .trim_end_matches(".desktop")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .take(40)
+        .collect();
+    let slug = if slug.is_empty() { "miau".to_string() } else { slug };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() % 1_000_000);
+    let unit = format!("--unit=app-{slug}-{now}");
+    let description = format!("--description=MiauShell App: {name}");
+    let script = format!("setsid -f {cmd} >/dev/null 2>&1");
+    // The thread waits for the command that starts it, which would be left as a zombie otherwise
+    std::thread::spawn(move || {
+        let quiet = |program: &str, args: &[&str]| {
+            crate::state::user_command(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let scope = ["--user", "--scope", "--quiet", "--collect", &unit, &description, "--", "sh", "-c", &script];
+        if !quiet("systemd-run", &scope) {
+            quiet("sh", &["-c", &script]);
+        }
+    });
+}
+
+/// Opens a file, a folder or an address with whatever program the user has for it.
+pub fn open_uri(uri: &str) {
+    run("abrir", uri, &format!("xdg-open {}", quoted(uri)), false);
+}
+
+/// Runs a program with these arguments, outside of the shell.
+pub fn run_command(program: &str, args: &[&str]) {
+    let line = std::iter::once(program.to_string()).chain(args.iter().map(|a| quoted(a))).collect::<Vec<_>>().join(" ");
+    run(program, program, &line, false);
+}
+
+/// Name and icon of a `.desktop` file that may not be an application.
+pub fn launcher_face(path: &Path) -> (Option<String>, Option<String>) {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut lines = text.lines().map(str::trim).skip_while(|l| *l != "[Desktop Entry]").skip(1);
+    let mut fields: HashMap<&str, &str> = HashMap::new();
+    for line in lines.by_ref().take_while(|l| !l.starts_with('[')) {
+        if let Some((k, v)) = line.split_once('=') {
+            fields.entry(k.trim()).or_insert(v.trim());
+        }
+    }
+    let get = |keys: &[&str]| keys.iter().find_map(|k| fields.get(k)).filter(|v| !v.is_empty()).map(|v| v.to_string());
+    (get(&["Name[es_MX]", "Name[es]", "Name[es_ES]", "Name"]), get(&["Icon"]))
+}
+
+/// Changes the name that a `.desktop` file shows, in every language.
+pub fn rename_launcher(path: &Path, name: &str) -> std::io::Result<()> {
+    let text = fs::read_to_string(path)?;
+    // Same file, so that it can still be run
+    fs::write(path, with_name(&text, name))
+}
+
+fn with_name(text: &str, name: &str) -> String {
+    let mut inside = false;
+    let mut out = String::with_capacity(text.len() + name.len());
+    for line in text.lines() {
+        if line.trim_start().starts_with('[') {
+            inside = line.trim() == "[Desktop Entry]";
+        }
+        if inside && (line.starts_with("Name=") || line.starts_with("Name[")) {
+            if line.starts_with("Name=") {
+                out.push_str(&format!("Name={name}\n"));
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// The application of a `.desktop` file, also if it asks not to be shown in menus.
+pub fn read_launcher(path: &Path) -> Option<DesktopApp> {
+    let id = path.file_name()?.to_string_lossy().into_owned();
+    let app = parse_entry(&fs::read_to_string(path).ok()?, id, 0, true)?;
+    Some(DesktopApp { file: path.to_path_buf(), ..app })
+}
+
+/// Shows the properties of some files, in the window of the file manager.
+pub fn show_properties(uris: Vec<String>) {
+    use gtk4::gio;
+    use gtk4::prelude::*;
+    gtk4::glib::spawn_future_local(async move {
+        if let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await {
+            let _ = bus
+                .call_future(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1",
+                    "ShowItemProperties",
+                    Some(&(uris, "").to_variant()),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    20_000,
+                )
+                .await;
+        }
+    });
 }
 
 /// Opens a folder in the file manager.
@@ -151,83 +339,40 @@ pub fn show_folder(path: &str) {
             )
             .await;
         if asked.is_err() {
-            std::thread::spawn(move || {
-                let _ = crate::state::user_command("systemd-run")
-                    .args(["--user", "--scope", "--quiet", "--collect", "--", "xdg-open", &uri])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            });
+            open_uri(&uri);
         }
     });
 }
 
 impl DesktopApp {
-    /// Launches the application in its own systemd user scope (just like PlasmaShell/kstart)
-    /// so launched apps (Brave, Discord, games) NEVER pollute `miau-shell.service`'s cgroup RAM,
-    /// NEVER leave `[sh] <defunct>` zombies, and stay open independently!
     pub fn launch(&self) {
-        let cmd = strip_field_codes(&self.exec);
-        if cmd.is_empty() {
-            return;
-        }
-        let final_cmd = if self.terminal {
-            let term = find_terminal();
-            format!("{} -e {}", term, cmd)
-        } else {
-            cmd
-        };
-        let unit_desc = format!("MiauShell App: {}", self.name);
-        let slug: String = self
-            .id
-            .trim_end_matches(".desktop")
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-            .take(40)
-            .collect();
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() % 1_000_000)
-            .unwrap_or(0);
-        let unit_name = format!(
-            "app-{}-{}",
-            if slug.is_empty() { "miau" } else { &slug },
-            ts
-        );
+        self.launch_with(&[]);
+    }
 
-        // Run in a short-lived thread that reaps the helper process cleanly (0 zombies!)
-        std::thread::spawn(move || {
-            let ok = crate::state::user_command("systemd-run")
-                .args([
-                    "--user",
-                    "--scope",
-                    "--quiet",
-                    "--collect",
-                    &format!("--unit={unit_name}"),
-                    &format!("--description={unit_desc}"),
-                    "--",
-                    "sh",
-                    "-c",
-                    &format!("setsid -f {} >/dev/null 2>&1", final_cmd),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+    /// Opens the application, with `files` if there are any.
+    pub fn launch_with(&self, files: &[PathBuf]) {
+        run(&self.id, &self.name, &fill_in(&self.exec, files), self.terminal);
+    }
 
-            if !ok {
-                let _ = crate::state::user_command("sh")
-                    .arg("-c")
-                    .arg(format!("setsid -f {} >/dev/null 2>&1", final_cmd))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+    /// Whether it says that it can open files. A game does not: dropping something on it would start it.
+    pub fn takes_files(&self) -> bool {
+        ["%f", "%F", "%u", "%U"].iter().any(|code| self.exec.contains(code))
+    }
+
+    /// What else it offers to do from its icon ("Nueva ventana privada"...).
+    pub fn extra_actions(&self) -> Vec<AppAction> {
+        let text = fs::read_to_string(&self.file).unwrap_or_default();
+        let mut found = parse_actions(&text);
+        for a in &mut found {
+            if a.icon.is_empty() {
+                a.icon = self.icon.clone();
             }
-        });
+        }
+        found
+    }
+
+    pub fn launch_action(&self, action: &AppAction) {
+        run(&self.id, &self.name, &fill_in(&action.exec, &[]), self.terminal);
     }
 
     pub fn formatted_date(&self) -> String {
@@ -321,11 +466,16 @@ fn collect_desktop_files(
 
 fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
     let text = fs::read_to_string(path).ok()?;
-    parse_desktop_entry(&text, id, file_mtime_secs(path))
+    let app = parse_desktop_entry(&text, id, file_mtime_secs(path))?;
+    Some(DesktopApp { file: path.to_path_buf(), ..app })
 }
 
 /// `modified` is when the file changed, in seconds since 1970.
 pub fn parse_desktop_entry(text: &str, id: String, modified: u64) -> Option<DesktopApp> {
+    parse_entry(text, id, modified, false)
+}
+
+fn parse_entry(text: &str, id: String, modified: u64, hidden_too: bool) -> Option<DesktopApp> {
     let mut in_entry = false;
     let mut fields: HashMap<String, String> = HashMap::new();
 
@@ -351,9 +501,8 @@ pub fn parse_desktop_entry(text: &str, id: String, modified: u64) -> Option<Desk
     if fields.get("Type").map(|s| s.as_str()) != Some("Application") {
         return None;
     }
-    if fields.get("NoDisplay").map(|s| s == "true").unwrap_or(false)
-        || fields.get("Hidden").map(|s| s == "true").unwrap_or(false)
-    {
+    let hidden = ["NoDisplay", "Hidden"].iter().any(|k| fields.get(*k).is_some_and(|s| s == "true"));
+    if hidden && !hidden_too {
         return None;
     }
 
@@ -427,6 +576,7 @@ pub fn parse_desktop_entry(text: &str, id: String, modified: u64) -> Option<Desk
         category,
         search,
         modified_secs,
+        file: PathBuf::new(),
     })
 }
 
@@ -507,24 +657,6 @@ pub fn pick_default_pinned(apps: &[DesktopApp]) -> Vec<String> {
     chosen
 }
 
-fn strip_field_codes(exec: &str) -> String {
-    let mut out = String::with_capacity(exec.len());
-    let mut chars = exec.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            if let Some(&next) = chars.peek() {
-                if next == '%' {
-                    out.push('%');
-                }
-                chars.next();
-                continue;
-            }
-        }
-        out.push(c);
-    }
-    out.trim().to_string()
-}
-
 fn find_terminal() -> &'static str {
     let path_env = std::env::var_os("PATH").unwrap_or_default();
     for term in ["konsole", "kitty", "alacritty", "foot", "wezterm", "xterm"] {
@@ -535,4 +667,30 @@ fn find_terminal() -> &'static str {
         }
     }
     "xterm"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_go_where_the_program_wants_them() {
+        let files = [PathBuf::from("/tmp/a b.png"), PathBuf::from("/tmp/it's.png")];
+        assert_eq!(fill_in("gwenview %U", &files), r"gwenview '/tmp/a b.png' '/tmp/it'\''s.png'");
+        assert_eq!(fill_in("app --file=%f --x", &files[..1]), "app --file='/tmp/a b.png' --x");
+        assert_eq!(fill_in("app", &files[..1]), "app '/tmp/a b.png'");
+        assert_eq!(fill_in("app %U --100%% -n %c", &[]), "app  --100% -n");
+    }
+
+    #[test]
+    fn actions_of_an_application() {
+        let text = "[Desktop Entry]\nName=Brave\nActions=new;private;missing;\n[Desktop Action private]\nName=Private\n\
+                    Name[es]=Privada\nExec=brave --incognito\n[Desktop Action new]\nName=New\nExec=brave\nIcon=x\n";
+        let a = parse_actions(text);
+        assert_eq!(a.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["New", "Privada"]);
+        assert_eq!((a[0].icon.as_str(), a[1].exec.as_str()), ("x", "brave --incognito"));
+        let renamed = with_name(text, "Mi navegador");
+        assert!(renamed.starts_with("[Desktop Entry]\nName=Mi navegador\nActions="));
+        assert_eq!(parse_actions(&renamed).len(), 2);
+    }
 }

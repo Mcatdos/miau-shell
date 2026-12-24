@@ -6,6 +6,7 @@ use crate::glass_panel::GlassPanelOptions;
 use crate::icons::make_themed_icon;
 use crate::kwin_glass_bridge as kwin;
 use crate::notifications::{picture_of, NotificationCenter};
+use crate::phone::{Phone, Phones};
 use crate::popup::{Popup, PopupSpec};
 use crate::state::SharedState;
 use crate::sys_control::{
@@ -31,6 +32,7 @@ pub enum QuickTab {
     Notifications,
     Disks,
     Calendar,
+    Phone,
 }
 
 #[derive(Clone)]
@@ -40,6 +42,7 @@ pub struct QuickPanel {
     showing: Rc<Cell<QuickTab>>,
     notifs: NotificationCenter,
     disks: Disks,
+    phones: Phones,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
 }
@@ -51,6 +54,7 @@ impl QuickPanel {
         monitor: Option<&gdk::Monitor>,
         notifs: NotificationCenter,
         disks: Disks,
+        phones: Phones,
     ) -> Self {
         let root = ui::vbox(0);
         root.add_css_class("p-panel");
@@ -82,6 +86,7 @@ impl QuickPanel {
             showing: Rc::new(Cell::new(QuickTab::Audio)),
             notifs: notifs.clone(),
             disks: disks.clone(),
+            phones: phones.clone(),
             opening_at: Rc::new(Cell::new(None)),
         };
         popup.connect_visibility(move |open| {
@@ -102,6 +107,12 @@ impl QuickPanel {
             let p = panel.clone();
             disks.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Disks {
+                    p.load();
+                }
+            });
+            let p = panel.clone();
+            phones.connect_changed(move || {
+                if p.is_visible() && p.showing.get() == QuickTab::Phone {
                     p.load();
                 }
             });
@@ -177,6 +188,11 @@ impl QuickPanel {
                 let mounted: Vec<_> = self.disks.volumes().into_iter().filter_map(|v| v.mounted_at).collect();
                 let free = move || mounted.into_iter().map(|at| (Volume::free(&at), at)).collect::<Vec<_>>();
                 self.fetch(QuickTab::Disks, free, Self::build_disks)
+            }
+            QuickTab::Phone => {
+                ui::clear(&self.body);
+                self.build_phones();
+                self.content_ready();
             }
             QuickTab::Calendar => {
                 ui::clear(&self.body);
@@ -374,6 +390,41 @@ impl QuickPanel {
             list.append(&row);
         }
 
+        if !snap.vpns.is_empty() {
+            list.append(&ui::section("VPN"));
+        }
+        for vpn in &snap.vpns {
+            let detail = if vpn.active { "Conectada" } else { "" };
+            let row = ui::row(Some(&ui::icon("network-vpn-symbolic", 18)), &vpn.name, detail);
+            row.add_css_class("p-block");
+            let sw = gtk4::Switch::new();
+            sw.set_active(vpn.active);
+            sw.set_valign(gtk4::Align::Center);
+            let (me, uuid, status) = (self.clone(), vpn.uuid.clone(), status.clone());
+            sw.connect_state_set(move |_, on| {
+                status.set_text(if on { "Conectando la VPN…" } else { "Desconectando la VPN…" });
+                status.set_visible(true);
+                let (tx, rx) = std::sync::mpsc::channel();
+                sys_control::set_vpn(&uuid, on, move |r| {
+                    let _ = tx.send(r);
+                });
+                let (me, status) = (me.clone(), status.clone());
+                ui::background(
+                    move || rx.recv().unwrap_or_else(|_| Err(String::new())),
+                    move |r| {
+                        if let Err(e) = &r {
+                            status.set_text(e);
+                        }
+                        // With the error in sight for a moment
+                        me.reload_in(QuickTab::Network, if r.is_ok() { 0 } else { 2500 });
+                    },
+                );
+                glib::Propagation::Proceed
+            });
+            row.append(&sw);
+            list.append(&row);
+        }
+
         list.append(&ui::section("Wi-Fi"));
         if !snap.wifi_enabled {
             list.append(&ui::empty("El Wi-Fi está apagado."));
@@ -521,6 +572,10 @@ impl QuickPanel {
             self.body.append(&row);
         }
 
+        if let Some(night) = snap.night {
+            self.night_light(night);
+        }
+
         self.body.append(&ui::section("Sesión"));
         let bar = ui::hbox(4);
         bar.set_homogeneous(true);
@@ -534,6 +589,35 @@ impl QuickPanel {
             bar.append(&self.session_button(action, icon, text, ask));
         }
         self.body.append(&bar);
+    }
+
+    fn night_light(&self, night: sys_control::NightLight) {
+        use sys_control::NightMode;
+        self.body.append(&ui::section("Luz nocturna"));
+        let modes = [
+            (NightMode::Off, "weather-clear-symbolic", "Apagada"),
+            (NightMode::AtNight, "weather-clear-night-symbolic", "De noche"),
+            (NightMode::Always, "night-light-symbolic", "Siempre"),
+        ];
+        let shown: Vec<(&str, &str)> = modes.iter().map(|m| (m.1, m.2)).collect();
+        let active = modes.iter().position(|m| m.0 == night.mode).unwrap_or(0);
+        // The more to the right, the warmer
+        let (warmest, coldest) = sys_control::WARMTH;
+        let to_percent = |k: u32| (coldest.saturating_sub(k.max(warmest)) * 100) / (coldest - warmest);
+        let (warmth, _) = ui::slider(to_percent(night.temperature), (0.0, 100.0), move |p| {
+            sys_control::set_night_temperature(coldest - (coldest - warmest) * p / 100);
+        });
+        warmth.prepend(&ui::icon("weather-clear-symbolic", 18));
+        warmth.set_tooltip_text(Some("Calidez"));
+        warmth.set_margin_top(8);
+        warmth.set_visible(night.mode != NightMode::Off);
+        let (popup, row) = (self.popup.clone(), warmth.clone());
+        self.body.append(&ui::choices(&shown, active, move |i| {
+            sys_control::set_night_mode(modes[i].0);
+            row.set_visible(modes[i].0 != NightMode::Off);
+            popup.refit();
+        }));
+        self.body.append(&warmth);
     }
 
     /// The ones that close everything need a second click.
@@ -805,6 +889,97 @@ impl QuickPanel {
             open.connect_clicked(move |_| me.open_volume(&v, None, &status));
         }
         self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+    }
+
+    // ---------------------------------------------------------------- phone
+
+    fn build_phones(&self) {
+        let phones = self.phones.list();
+        let title = match phones.as_slice() {
+            [one] => one.name.clone(),
+            _ => "Dispositivos".into(),
+        };
+        let (head, status) = ui::header(&title, if phones.is_empty() { "KDE Connect" } else { "Conectado" });
+        self.body.append(&head);
+        if phones.is_empty() {
+            self.body.append(&ui::empty(
+                "No hay ninguno a la vista. Abre KDE Connect en tu teléfono, en la misma red.",
+            ));
+        }
+        for phone in &phones {
+            if phones.len() > 1 {
+                self.body.append(&ui::section(&phone.name));
+            }
+            if let Some(charge) = phone.battery {
+                let row = ui::hbox(10);
+                row.add_css_class("p-slider-row");
+                row.append(&ui::icon(sys_control::battery_icon_name(charge, phone.charging), 18));
+                let bar = gtk4::ProgressBar::new();
+                bar.add_css_class("p-battery");
+                bar.set_hexpand(true);
+                bar.set_valign(gtk4::Align::Center);
+                bar.set_fraction(charge.min(100) as f64 / 100.0);
+                if charge <= 15 && !phone.charging {
+                    bar.add_css_class("p-battery-low");
+                }
+                row.append(&bar);
+                row.append(&ui::label(&format!("{charge}%"), "p-value"));
+                self.body.append(&row);
+            }
+            self.phone_actions(phone, &status);
+        }
+    }
+
+    fn phone_actions(&self, phone: &Phone, status: &gtk4::Label) {
+        let bar = ui::hbox(4);
+        bar.set_homogeneous(true);
+        bar.set_margin_top(10);
+        for (ability, icon, text, done) in [
+            ("share", "document-send-symbolic", "Enviar", ""),
+            ("sftp", "folder-symbolic", "Archivos", "Abriendo sus archivos…"),
+            ("clipboard", "edit-paste-symbolic", "Portapapeles", "Portapapeles enviado"),
+            ("findmyphone", "audio-volume-high-symbolic", "Hacer sonar", "Está sonando"),
+        ] {
+            if !phone.can(ability) {
+                continue;
+            }
+            let b = gtk4::Button::new();
+            b.add_css_class("p-choice");
+            let inner = ui::vbox(5);
+            inner.append(&ui::icon(icon, 18));
+            inner.append(&gtk4::Label::new(Some(text)));
+            b.set_child(Some(&inner));
+            let (me, phone, status) = (self.clone(), phone.clone(), status.clone());
+            b.connect_clicked(move |_| {
+                match ability {
+                    "share" => return me.pick_files(&phone, &status),
+                    "sftp" => me.phones.browse(&phone),
+                    "clipboard" => me.phones.send_clipboard(&phone),
+                    _ => me.phones.ring(&phone),
+                }
+                status.set_text(done);
+            });
+            bar.append(&b);
+        }
+        self.body.append(&bar);
+    }
+
+    fn pick_files(&self, phone: &Phone, status: &gtk4::Label) {
+        let dialog = gtk4::FileDialog::builder().title(format!("Enviar a {}", phone.name)).build();
+        // The panel would be over the dialog
+        self.hide();
+        let (phones, phone, status) = (self.phones.clone(), phone.clone(), status.clone());
+        dialog.open_multiple(None::<&gtk4::Window>, gtk4::gio::Cancellable::NONE, move |chosen| {
+            let Ok(files) = chosen else {
+                return;
+            };
+            let uris: Vec<String> = (0..files.n_items())
+                .filter_map(|i| files.item(i).and_downcast::<gtk4::gio::File>())
+                .map(|f| f.uri().to_string())
+                .collect();
+            status.set_text("Enviando…");
+            phones.send_files(&phone, uris);
+        });
     }
 
     fn open_volume(&self, v: &Volume, password: Option<String>, status: &gtk4::Label) {

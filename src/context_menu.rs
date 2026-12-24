@@ -29,6 +29,23 @@ pub enum ContextMenuEntry {
     Separator,
 }
 
+/// What the application itself offers, for the menus of its icon.
+pub fn app_actions(app: &crate::apps::DesktopApp) -> Vec<ContextMenuEntry> {
+    app.extra_actions()
+        .into_iter()
+        .take(8)
+        .map(|action| {
+            let app = app.clone();
+            ContextMenuEntry::Action {
+                icon: action.icon.clone(),
+                label: action.name.clone(),
+                destructive: false,
+                on_click: Box::new(move || app.launch_action(&action)),
+            }
+        })
+        .collect()
+}
+
 /// Singleton Liquid Glass context menu window (`Layer::Overlay`) styled like PlasmaShell
 /// with real-time 60 FPS KWin GPU blur, soap-bubble pop-in & drag physics, and instant click-outside dismiss.
 #[derive(Clone)]

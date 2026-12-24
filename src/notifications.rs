@@ -65,6 +65,53 @@ const MAX_TOASTS: usize = 3;
 /// Side of the picture of a notification (contact photo, album cover...).
 const PICTURE: i32 = 40;
 
+/// How far a task has got. What shows it is brought up to date in place: a new notification for every
+/// step would take the buttons away from under the pointer.
+#[derive(Clone, Default)]
+pub struct Progress(Rc<ProgressInner>);
+
+#[derive(Default)]
+struct ProgressInner {
+    percent: Cell<u32>,
+    detail: RefCell<String>,
+    shown_in: RefCell<Vec<(glib::WeakRef<gtk4::ProgressBar>, glib::WeakRef<gtk4::Label>)>>,
+}
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}%", self.0.percent.get())
+    }
+}
+
+impl Progress {
+    pub fn set(&self, percent: u32, detail: &str) {
+        if self.0.percent.replace(percent) == percent && *self.0.detail.borrow() == detail {
+            return;
+        }
+        *self.0.detail.borrow_mut() = detail.into();
+        self.0.shown_in.borrow_mut().retain(|(bar, label)| {
+            let (Some(bar), Some(label)) = (bar.upgrade(), label.upgrade()) else {
+                return false;
+            };
+            bar.set_fraction(percent as f64 / 100.0);
+            label.set_text(detail);
+            true
+        });
+    }
+
+    fn view(&self) -> gtk4::Box {
+        let label = ui::label(&self.0.detail.borrow(), "p-detail");
+        let bar = gtk4::ProgressBar::new();
+        bar.add_css_class("level-bar");
+        bar.set_fraction(self.0.percent.get() as f64 / 100.0);
+        self.0.shown_in.borrow_mut().push((bar.downgrade(), label.downgrade()));
+        let v = ui::vbox(5);
+        v.append(&bar);
+        v.append(&label);
+        v
+    }
+}
+
 /// What an application (or the shell itself) wants to tell.
 #[derive(Clone, Debug, Default)]
 pub struct Notice {
@@ -79,6 +126,8 @@ pub struct Notice {
     pub reply: Option<String>,
     /// From 0 to 100.
     pub progress: Option<u32>,
+    /// A task in progress.
+    pub live: Option<Progress>,
     /// Stays on screen until it is closed, also with "do not disturb".
     pub critical: bool,
     /// Not worth keeping in the panel.
@@ -116,6 +165,7 @@ struct NotifInner {
     next_id: u32,
     dnd: bool,
     on_change: Vec<Rc<dyn Fn()>>,
+    on_progress: Vec<Rc<dyn Fn()>>,
     _owner_id: Option<gio::OwnerId>,
     _reg_id: Option<gio::RegistrationId>,
     toast_win: gtk4::Window,
@@ -237,6 +287,7 @@ impl NotificationCenter {
                 next_id: 1,
                 dnd: false,
                 on_change: Vec::new(),
+                on_progress: Vec::new(),
                 _owner_id: None,
                 _reg_id: None,
                 toast_win: toast_win.clone(),
@@ -341,7 +392,12 @@ impl NotificationCenter {
 
     /// Shows something of the shell itself. `on_action` gets the button that was pressed.
     pub fn tell(&self, notice: Notice, on_action: impl Fn(&str) + 'static) -> u32 {
-        let id = self.push(notice, 0, -1);
+        self.tell_as(0, notice, on_action)
+    }
+
+    /// The same, in the place of notification `id` if it is not 0.
+    pub fn tell_as(&self, id: u32, notice: Notice, on_action: impl Fn(&str) + 'static) -> u32 {
+        let id = self.push(notice, id, -1);
         self.inner.borrow_mut().ours.insert(id, Rc::new(on_action));
         id
     }
@@ -431,9 +487,13 @@ impl NotificationCenter {
         let text = ui::vbox(2);
         text.set_hexpand(true);
         text.append(&ui::label(&item.notice.app_name, "p-detail"));
-        text.append(&ui::paragraph(&item.notice.summary, "p-name"));
+        // As wide as the toast, not the other way around
+        let summary = ui::paragraph(&item.notice.summary, "p-name");
+        summary.set_max_width_chars(1);
+        text.append(&summary);
         if !item.notice.body.is_empty() {
             let body = ui::paragraph(&item.notice.body, "p-text");
+            body.set_max_width_chars(1);
             body.set_lines(3);
             body.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             text.append(&body);
@@ -514,6 +574,9 @@ impl NotificationCenter {
             bar.add_css_class("level-bar");
             bar.set_fraction(p.min(100) as f64 / 100.0);
             block.append(&bar);
+        }
+        if let Some(live) = &notice.live {
+            block.append(&live.view());
         }
         let id = item.id;
         if notice.actions.iter().any(|(key, _)| key == "default") {
@@ -633,7 +696,23 @@ impl NotificationCenter {
     }
 
     pub fn unread_count(&self) -> usize {
-        self.inner.borrow().items.iter().filter(|i| i.unread).count()
+        self.inner.borrow().items.iter().filter(|i| i.unread && i.notice.live.is_none()).count()
+    }
+
+    /// The task that is furthest behind, from 0 to 100, if there is any.
+    pub fn task_progress(&self) -> Option<u32> {
+        self.inner.borrow().items.iter().filter_map(|i| i.notice.live.as_ref()).map(|p| p.0.percent.get()).min()
+    }
+
+    pub fn connect_progress(&self, cb: impl Fn() + 'static) {
+        self.inner.borrow_mut().on_progress.push(Rc::new(cb));
+    }
+
+    pub fn progress_changed(&self) {
+        let cbs = self.inner.borrow().on_progress.clone();
+        for cb in cbs {
+            cb();
+        }
     }
 
     pub fn is_dnd(&self) -> bool {
@@ -685,9 +764,11 @@ impl NotificationCenter {
     pub fn clear_all(&self) {
         let (win, open) = {
             let mut inn = self.inner.borrow_mut();
-            inn.items.clear();
-            inn.ours.clear();
-            let open: Vec<u32> = inn.open.keys().copied().collect();
+            // Tasks in progress are not notices to be read
+            inn.items.retain(|i| i.notice.live.is_some());
+            let stay: Vec<u32> = inn.items.iter().map(|i| i.id).collect();
+            inn.ours.retain(|id, _| stay.contains(id));
+            let open: Vec<u32> = inn.open.keys().copied().filter(|id| !stay.contains(id)).collect();
             (inn.toast_win.clone(), open)
         };
         win.set_visible(false);
@@ -758,6 +839,7 @@ fn notice_from(args: &glib::Variant) -> Notice {
         icon: crate::wallpaper::path_from_uri(&icon).to_string_lossy().into_owned(),
         picture,
         summary: or(text(3), "Notificación"),
+        live: None,
         body: strip_basic_markup(&text(4)),
         reply: actions.iter().any(|(k, _)| k == "inline-reply").then(|| hint_text("x-kde-reply-placeholder-text")),
         actions,

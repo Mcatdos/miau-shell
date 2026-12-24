@@ -234,6 +234,40 @@ scrollbar slider {
     color: alpha(var(--fg), 0.94);
 }
 
+/* ── Files on the desktop ── */
+.desk-icon {
+    padding: 5px 3px;
+    border-radius: calc(12px * var(--round));
+}
+
+.desk-name {
+    font-size: 12px;
+    font-weight: 500;
+    color: white;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90), 0 0 2px rgba(0, 0, 0, 0.55);
+}
+
+.desk-selected {
+    background: alpha(var(--accent), 0.38);
+}
+
+.desk-band {
+    border-radius: 6px;
+    border: 1px solid alpha(var(--accent), 0.85);
+    background: alpha(var(--accent), 0.20);
+}
+
+.desk-rename {
+    min-height: 26px;
+    padding: 0 7px;
+    border-radius: 8px;
+    background: var(--panel);
+    color: var(--fg);
+    outline: 1.5px solid var(--accent);
+    outline-offset: -1px;
+    font-size: 12px;
+}
+
 .desktop-widget-card {
     border-radius: calc(36px * var(--round));
 }
@@ -411,6 +445,40 @@ scrollbar slider {
     border-radius: 9999px;
     padding: 1px 5px;
     min-width: 14px;
+}
+
+.sys-spy,
+.light-glass-text .sys-spy {
+    color: #F97316;
+}
+
+/* ── Counters and progress over the icons of the taskbar ── */
+.task-count {
+    margin: -5px -6px 0 0;
+    padding: 0 4px;
+    min-width: 7px;
+    border-radius: 9999px;
+    background: #EF4444;
+    color: white;
+    font-size: 9px;
+    font-weight: 800;
+}
+
+.task-progress trough,
+.task-progress progress {
+    min-width: 4px;
+    min-height: 3px;
+    margin: 0;
+    border: none;
+    border-radius: 9999px;
+}
+
+.task-progress trough {
+    background: rgba(0, 0, 0, 0.55);
+}
+
+.task-progress progress {
+    background: var(--accent);
 }
 
 .dock-time {

@@ -452,6 +452,7 @@ pub struct NetworkSnapshot {
     pub wifi_networks: Vec<WifiNetwork>,
     pub active_summary: String,
     pub ip_address: String,
+    pub vpns: Vec<Vpn>,
 }
 
 /// One entry per SSID: networks with several access points keep the strongest signal, and count as
@@ -482,6 +483,39 @@ fn parse_wifi_list(out: &str) -> Vec<WifiNetwork> {
         });
     }
     list
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vpn {
+    pub name: String,
+    pub uuid: String,
+    pub active: bool,
+}
+
+fn parse_vpns(out: &str) -> Vec<Vpn> {
+    let mut list: Vec<Vpn> = out
+        .lines()
+        .filter_map(|l| split_nmcli_terse(l, 4))
+        .filter(|p| p[2] == "vpn" || p[2] == "wireguard")
+        .map(|p| Vpn { name: p[0].clone(), uuid: p[1].clone(), active: p[3] == "activated" })
+        .collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
+}
+
+/// Connects or disconnects a VPN. If it needs a password, KDE asks for it.
+pub fn set_vpn(uuid: &str, on: bool, on_done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    let uuid = uuid.to_string();
+    std::thread::spawn(move || {
+        let done = Command::new("nmcli")
+            .args(["connection", if on { "up" } else { "down" }, "uuid", &uuid])
+            .stdin(Stdio::null())
+            .output();
+        on_done(match done {
+            Ok(o) if o.status.success() => Ok(()),
+            _ => Err("No se pudo cambiar la VPN".into()),
+        });
+    });
 }
 
 pub fn fetch_network_snapshot(rescan: bool) -> NetworkSnapshot {
@@ -565,6 +599,9 @@ pub fn fetch_network_snapshot(rescan: bool) -> NetworkSnapshot {
         wifi_networks,
         active_summary,
         ip_address,
+        vpns: run_cmd_stdout("nmcli", &["-t", "-f", "NAME,UUID,TYPE,STATE", "connection", "show"])
+            .map(|out| parse_vpns(&out))
+            .unwrap_or_default(),
     }
 }
 
@@ -644,6 +681,7 @@ pub struct PowerSnapshot {
     pub active_profile: String,
     pub profiles: Vec<String>,
     pub brightness_pct: Option<u32>,
+    pub night: Option<NightLight>,
 }
 
 fn read_trim(path: &Path) -> Option<String> {
@@ -724,39 +762,196 @@ pub fn read_brightness_pct() -> Option<u32> {
 
 pub fn fetch_power_snapshot() -> PowerSnapshot {
     let battery = read_battery_fast();
-    let active_profile = run_cmd_stdout("powerprofilesctl", &["get"])
-        .unwrap_or_else(|| "balanced".into())
-        .trim()
-        .to_string();
-    let mut profiles = Vec::new();
-    if let Some(list) = run_cmd_stdout("powerprofilesctl", &["list"]) {
-        for line in list.lines() {
-            let trimmed = line.trim().trim_start_matches('*').trim();
-            if let Some(name) = trimmed.strip_suffix(':') {
-                if matches!(name, "power-saver" | "balanced" | "performance") {
-                    profiles.push(name.to_string());
-                }
-            }
-        }
-    }
-    if profiles.is_empty() {
-        profiles = vec![
-            "power-saver".into(),
-            "balanced".into(),
-            "performance".into(),
-        ];
-    }
+    let (active_profile, profiles) = power_profiles().unwrap_or_default();
     let brightness_pct = read_brightness_pct();
     PowerSnapshot {
         battery,
         active_profile,
         profiles,
         brightness_pct,
+        night: night_light(),
     }
 }
 
+const PROFILES: (&str, &str) = ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles");
+
+fn property(bus: gio::BusType, service: &str, path: &str, interface: &str, name: &str) -> Option<glib::Variant> {
+    let conn = gio::bus_get_sync(bus, gio::Cancellable::NONE).ok()?;
+    let args = (interface, name).to_variant();
+    let reply = conn
+        .call_sync(
+            Some(service),
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&args),
+            None,
+            gio::DBusCallFlags::NONE,
+            1500,
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+    reply.child_value(0).as_variant()
+}
+
+/// The active one and the ones there are. `powerprofilesctl` says the same, but starting it takes a
+/// tenth of a second of processor.
+fn power_profiles() -> Option<(String, Vec<String>)> {
+    let get = |name: &str| property(gio::BusType::System, PROFILES.0, PROFILES.1, PROFILES.0, name);
+    let active = get("ActiveProfile")?.get::<String>()?;
+    let list = get("Profiles")?.get::<Vec<std::collections::HashMap<String, glib::Variant>>>()?;
+    let names = list.iter().filter_map(|p| p.get("Profile")?.get::<String>());
+    Some((active, names.collect()))
+}
+
 pub fn set_power_profile(profile: &str) {
-    spawn_detached_cmd("powerprofilesctl", &["set".into(), profile.to_string()]);
+    let args = (PROFILES.0, "ActiveProfile", profile.to_variant()).to_variant();
+    std::thread::spawn(move || {
+        let Ok(bus) = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) else {
+            return;
+        };
+        let _ = bus.call_sync(
+            Some(PROFILES.0),
+            PROFILES.1,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            Some(&args),
+            None,
+            gio::DBusCallFlags::NONE,
+            3000,
+            gio::Cancellable::NONE,
+        );
+    });
+}
+
+/// When KWin takes the blue out of the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NightMode {
+    Off,
+    /// From sunset to sunrise.
+    AtNight,
+    Always,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NightLight {
+    pub mode: NightMode,
+    /// In kelvin: the lower, the warmer.
+    pub temperature: u32,
+}
+
+const NIGHT: (&str, &str, &str) = ("org.kde.KWin", "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight");
+/// Warmest and coldest the user can choose.
+pub const WARMTH: (u32, u32) = (2000, 6000);
+
+/// `None` if this screen cannot do it.
+fn night_light() -> Option<NightLight> {
+    let get = |name: &str| property(gio::BusType::Session, NIGHT.0, NIGHT.1, NIGHT.2, name);
+    if !get("available")?.get::<bool>()? {
+        return None;
+    }
+    let mode = match (get("enabled")?.get::<bool>()?, get("mode").and_then(|v| v.get::<u32>())) {
+        (false, _) => NightMode::Off,
+        (true, Some(1)) => NightMode::Always,
+        (true, _) => NightMode::AtNight,
+    };
+    let saved = fs::read_to_string(dirs::config_dir()?.join("kwinrc")).unwrap_or_default();
+    let temperature = ini_value(&saved, "NightColor", "NightTemperature").and_then(|t| t.parse().ok()).unwrap_or(4500);
+    Some(NightLight { mode, temperature })
+}
+
+fn ini_value<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
+    let header = format!("[{group}]");
+    text.lines()
+        .map(str::trim)
+        .skip_while(|l| *l != header)
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
+}
+
+pub fn set_night_mode(mode: NightMode) {
+    let on = if mode == NightMode::Off { "false" } else { "true" };
+    let mut keys = vec![("Active", on.to_string())];
+    match mode {
+        NightMode::Off => {}
+        NightMode::AtNight => keys.push(("Mode", "DarkLight".into())),
+        NightMode::Always => keys.push(("Mode", "Constant".into())),
+    }
+    write_kwin("NightColor", keys);
+}
+
+pub fn set_night_temperature(kelvin: u32) {
+    write_kwin("NightColor", vec![("NightTemperature", kelvin.clamp(WARMTH.0, WARMTH.1).to_string())]);
+}
+
+/// Changes settings of KWin, which notices by itself.
+fn write_kwin(group: &'static str, keys: Vec<(&'static str, String)>) {
+    std::thread::spawn(move || {
+        for (key, value) in keys {
+            let _ = Command::new("kwriteconfig6")
+                .args(["--notify", "--file", "kwinrc", "--group", group, "--key", key, &value])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  WHO IS LISTENING OR WATCHING
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Programs using the microphone right now. It only starts another program if someone is.
+fn microphone_users() -> Vec<String> {
+    let recording = fs::read_dir("/proc/asound").into_iter().flatten().flatten().any(|card| {
+        let name = card.file_name();
+        name.to_string_lossy().starts_with("card")
+            && fs::read_dir(card.path()).into_iter().flatten().flatten().any(|pcm| {
+                // pcm0c is a capture device, pcm0p a playback one
+                pcm.file_name().to_string_lossy().ends_with('c')
+                    && fs::read_dir(pcm.path()).into_iter().flatten().flatten().any(|sub| {
+                        fs::read_to_string(sub.path().join("status")).is_ok_and(|s| s.starts_with("state: RUNNING"))
+                    })
+            })
+    });
+    if !recording {
+        return Vec::new();
+    }
+    let list = run_cmd_stdout("pactl", &["-f", "json", "list", "source-outputs"]).unwrap_or_default();
+    listeners(&serde_json::from_str(&list).unwrap_or_default())
+}
+
+fn listeners(list: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    for stream in list.as_array().into_iter().flatten() {
+        let p = &stream["properties"];
+        let text = |key: &str| p[key].as_str().unwrap_or_default();
+        // The ones that only move the needle of a volume meter
+        if text("media.name").contains("Peak detect") || text("node.name") == "miau-shell" {
+            continue;
+        }
+        let name = [text("application.name"), text("application.process.binary"), text("node.name")]
+            .into_iter()
+            .find(|n| !n.is_empty())
+            .unwrap_or("Un programa")
+            .to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Whether the light of the webcam is on: the driver puts it to sleep when nobody looks through it.
+fn camera_in_use() -> bool {
+    fs::read_dir("/sys/class/video4linux").into_iter().flatten().flatten().any(|cam| {
+        // The power of the USB device, not of the channel
+        let usb = cam.path().join("device/../power");
+        read_trim(&usb.join("control")).as_deref() == Some("auto")
+            && read_trim(&usb.join("runtime_status")).as_deref() == Some("active")
+    })
 }
 
 pub fn set_brightness_pct(pct: u32) {
@@ -1059,6 +1254,8 @@ pub struct TrayStatusSummary {
     pub bt_available: bool,
     pub bt_powered: bool,
     pub bt_connected_count: usize,
+    pub microphone_users: Vec<String>,
+    pub camera_in_use: bool,
 }
 
 impl Default for TrayStatusSummary {
@@ -1076,6 +1273,8 @@ impl Default for TrayStatusSummary {
             bt_available: false,
             bt_powered: false,
             bt_connected_count: 0,
+            microphone_users: Vec::new(),
+            camera_in_use: false,
         }
     }
 }
@@ -1086,10 +1285,9 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
     let bat_charging = bat.status.eq_ignore_ascii_case("charging")
         || bat.status.eq_ignore_ascii_case("full")
         || bat.ac_online;
-    let power_profile = run_cmd_stdout("powerprofilesctl", &["get"])
-        .unwrap_or_else(|| "balanced".into())
-        .trim()
-        .to_string();
+    let power_profile = property(gio::BusType::System, PROFILES.0, PROFILES.1, PROFILES.0, "ActiveProfile")
+        .and_then(|v| v.get::<String>())
+        .unwrap_or_else(|| "balanced".into());
 
     let prof_es = match power_profile.as_str() {
         "performance" => "Rendimiento",
@@ -1159,6 +1357,8 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
         bt_available,
         bt_powered,
         bt_connected_count,
+        microphone_users: microphone_users(),
+        camera_in_use: camera_in_use(),
     }
 }
 
@@ -1207,6 +1407,30 @@ mod tests {
             ["wlan0", "wifi", "connected", r"Casa: 5G \ x"]
         );
         assert!(split_nmcli_terse("a:b", 4).is_none());
+    }
+
+    #[test]
+    fn only_vpns() {
+        let l = parse_vpns("Casa:u1:802-11-wireless:activated\nTrabajo\\: A:u2:vpn:\nwg0:u3:wireguard:activated\n");
+        assert_eq!(l.iter().map(|v| (v.name.as_str(), v.active)).collect::<Vec<_>>(), [("Trabajo: A", false), ("wg0", true)]);
+    }
+
+    #[test]
+    fn who_listens() {
+        let list = serde_json::json!([
+            {"properties": {"application.name": "Discord", "media.name": "rec"}},
+            {"properties": {"application.name": "Discord"}},
+            {"properties": {"application.name": "pavucontrol", "media.name": "Peak detect"}},
+            {"properties": {"node.name": "obs"}}
+        ]);
+        assert_eq!(listeners(&list), ["Discord", "obs"]);
+    }
+
+    #[test]
+    fn values_of_a_settings_file() {
+        let text = "[A]\nk=1\n\n[NightColor]\nActive=true\nNightTemperature=3900\n[B]\nMode=x\n";
+        assert_eq!(ini_value(text, "NightColor", "NightTemperature"), Some("3900"));
+        assert_eq!(ini_value(text, "NightColor", "Mode"), None);
     }
 
     #[test]

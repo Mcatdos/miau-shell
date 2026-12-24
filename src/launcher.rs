@@ -2,7 +2,7 @@
 
 use crate::app_search::search;
 use crate::apps::{AppCategory, DesktopApp};
-use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::context_menu::{app_actions, ContextMenuEntry, GlassContextMenu};
 use crate::glass_panel::GlassPanelOptions;
 use crate::kwin_glass_bridge as kwin;
 use crate::liquid_glass::{DesktopWidgetKind, LauncherSort};
@@ -499,7 +499,7 @@ impl Launcher {
             destructive: false,
             on_click,
         };
-        let entries = vec![
+        let mut entries = vec![
             header(&app.icon, &app.name, Some(detail)),
             ContextMenuEntry::Separator,
             action("media-playback-start-symbolic", "Abrir", open),
@@ -510,6 +510,11 @@ impl Launcher {
             ),
             action("user-desktop-symbolic", "Poner en el escritorio", shortcut),
         ];
+        let extra = app_actions(&app);
+        if !extra.is_empty() {
+            entries.push(ContextMenuEntry::Separator);
+            entries.extend(extra);
+        }
         self.menu.show_at(x, y, false, entries);
     }
 

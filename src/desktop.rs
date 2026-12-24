@@ -1,5 +1,7 @@
 use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::desktop_icons::{item, DesktopIcons};
 use crate::glass_panel::GlassSurface;
+use crate::notifications::NotificationCenter;
 use crate::liquid_glass::{
     render_liquid_panel, render_liquid_panel_scaled, render_yoshuke_panel_scaled,
     DesktopWidgetConfig, DesktopWidgetKind, GlassEngine, GlassMaterial, Surface,
@@ -70,6 +72,7 @@ pub fn build_desktop(
     state: SharedState,
     monitor: Option<&gtk4::gdk::Monitor>,
     ctx_menu: GlassContextMenu,
+    notifs: NotificationCenter,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -137,19 +140,27 @@ pub fn build_desktop(
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
 
+    // Files of the desktop folder. They live with the wallpaper: a widget that changes every second
+    // redraws its whole window, and they would be drawn again with it
+    let icons = DesktopIcons::new(state.clone(), ctx_menu.clone(), notifs);
+    let ground = gtk4::Overlay::new();
+    ground.set_child(Some(&wall_pic));
+    ground.add_overlay(icons.layer());
+
     // 3. Left-click on empty desktop dismisses any open context menu
-    {
+    let surfaces: [gtk4::Widget; 2] = [canvas.clone().upcast(), ground.clone().upcast()];
+    for surface in &surfaces {
         let left_click = gtk4::GestureClick::new();
         left_click.set_button(1);
         let menu_h = ctx_menu.clone();
         left_click.connect_pressed(move |_, _, _, _| {
             menu_h.hide();
         });
-        canvas.add_controller(left_click);
+        surface.add_controller(left_click);
     }
 
     // 4. Right-click desktop context menu (PlasmaShell style + Liquid Glass!)
-    {
+    for surface in &surfaces {
         let right_click = gtk4::GestureClick::new();
         right_click.set_button(3);
         let menu_d = ctx_menu.clone();
@@ -158,14 +169,29 @@ pub fn build_desktop(
         let cb_widgets = on_open_widgets.clone();
         let cb_settings = on_open_settings.clone();
         let cb_launcher = on_toggle_launcher.clone();
+        let icons = icons.clone();
         right_click.connect_pressed(move |_, _, x, y| {
-            let entries = vec![
+            let mut entries = vec![
                 ContextMenuEntry::Header {
                     icon: "user-desktop".into(),
                     title: "Escritorio".into(),
                     subtitle: Some("MiauShell Liquid Glass".into()),
                 },
                 ContextMenuEntry::Separator,
+            ];
+            if icons.is_on() {
+                for (icon, label, run) in [
+                    ("folder-new", "Carpeta nueva", DesktopIcons::new_folder as fn(&DesktopIcons)),
+                    ("edit-paste", "Pegar", DesktopIcons::paste),
+                    ("view-sort", "Ordenar iconos", DesktopIcons::tidy),
+                    ("folder-open", "Abrir la carpeta del escritorio", DesktopIcons::open_folder),
+                ] {
+                    let icons = icons.clone();
+                    entries.push(item(icon, label, move || run(&icons)));
+                }
+                entries.push(ContextMenuEntry::Separator);
+            }
+            entries.extend([
                 ContextMenuEntry::Action {
                     icon: "list-add".into(),
                     label: "Agregar widgets (KDE / Apps / Cristal)...".into(),
@@ -236,14 +262,33 @@ pub fn build_desktop(
                         })
                     },
                 },
-            ];
+            ]);
             menu_d.show_at(x as i32, y as i32, false, entries);
         });
-        canvas.add_controller(right_click);
+        surface.add_controller(right_click);
     }
 
     // Rebuild all desktop widgets on canvas + registry for VSync GPU 60 FPS bubble drag physics!
     let widget_items: Rc<RefCell<Vec<DesktopWidgetItem>>> = Rc::new(RefCell::new(Vec::new()));
+    // The window of the widgets covers the screen: outside of them, the pointer belongs to the icons
+    let let_through: Rc<dyn Fn()> = {
+        let (items, win) = (widget_items.clone(), widgets_win.clone());
+        Rc::new(move || {
+            let Some(surface) = win.surface() else {
+                return;
+            };
+            let region = gtk4::cairo::Region::create();
+            for it in items.borrow().iter() {
+                let (x, y) = *it.pos.borrow();
+                let _ = region.union_rectangle(&gtk4::cairo::RectangleInt::new(x as i32, y as i32, it.w as i32, it.h as i32));
+            }
+            surface.set_input_region(Some(&region));
+        })
+    };
+    {
+        let let_through = let_through.clone();
+        widgets_win.connect_map(move |_| let_through());
+    }
     let bubble_state: Rc<RefCell<Option<BubbleDragState>>> = Rc::new(RefCell::new(None));
 
     // Stationary GestureDrag on `canvas` (NEVER moves -> 1:1 smooth tracking, ZERO jitter!)
@@ -262,6 +307,7 @@ pub fn build_desktop(
             let menu_b = ctx_menu.clone();
             let st_b = state.clone();
             let drag_serial = Cell::new(0u64);
+            let through_b = let_through.clone();
             drag.connect_drag_begin(move |g, x, y| {
                 menu_b.hide();
                 // Commit any previous settling bubble cleanly before picking a new one
@@ -285,6 +331,7 @@ pub fn build_desktop(
                             .move_desktop_widget(&prev.widget_id, prev.cur_x, prev.cur_y);
                     }
                     *prev.pos.borrow_mut() = (prev.cur_x, prev.cur_y);
+                    through_b();
                     prev.overlay.remove_css_class("desktop-widget-bubble");
                     prev.dragging_flag.set(false);
                     prev.glass.queue_draw();
@@ -354,6 +401,8 @@ pub fn build_desktop(
             let bs_u = bubble_state.clone();
             let canvas_u = canvas.clone();
             let st_u = state.clone();
+            let icons_u = icons.clone();
+            let through_u = let_through.clone();
             drag.connect_drag_update(move |g, ox, oy| {
                 let mut should_claim = false;
                 let mut should_start_loop = false;
@@ -406,6 +455,8 @@ pub fn build_desktop(
                 if should_start_loop {
                     let bs_loop = bs_u.clone();
                     let st_loop = st_u.clone();
+                    let icons_loop = icons_u.clone();
+                    let through_loop = through_u.clone();
                     // VSync-locked frame clock callback -> silky 60/120 FPS with pure GPU GskTransform!
                     canvas_u.add_tick_callback(move |canvas_ref, clock| {
                         let mut finished_info: Option<(String, f64, f64)> = None;
@@ -533,6 +584,8 @@ pub fn build_desktop(
                         if let Some((wid, nx, ny)) = finished_info {
                             *bs_loop.borrow_mut() = None;
                             st_loop.borrow_mut().move_desktop_widget(&wid, nx, ny);
+                            icons_loop.arrange();
+                            through_loop();
                             return glib::ControlFlow::Break;
                         }
                         glib::ControlFlow::Continue
@@ -579,15 +632,16 @@ pub fn build_desktop(
 
     let rebuild_widgets: Rc<dyn Fn()> = {
         let state_w = state.clone();
+        let icons_w = icons.clone();
+        let through_w = let_through.clone();
         let canvas_c = canvas.clone();
         let items_c = widget_items.clone();
         let bs_c = bubble_state.clone();
         Rc::new(move || {
             *bs_c.borrow_mut() = None;
-            while let Some(child) = canvas_c.first_child() {
-                canvas_c.remove(&child);
+            for item in items_c.borrow_mut().drain(..) {
+                canvas_c.remove(&item.overlay);
             }
-            items_c.borrow_mut().clear();
 
             let widgets_list = state_w.borrow().config.desktop_widgets.clone();
             for wcfg in widgets_list {
@@ -598,12 +652,14 @@ pub fn build_desktop(
             if state_w.borrow().config.desktop_enabled {
                 publish_widget_rects(&items_c.borrow());
             }
+            icons_w.arrange();
+            through_w();
         })
     };
 
     rebuild_widgets();
 
-    win.set_child(Some(&wall_pic));
+    win.set_child(Some(&ground));
     widgets_win.set_child(Some(&canvas));
 
     // Register listeners
@@ -615,6 +671,7 @@ pub fn build_desktop(
         let st_c = state.clone();
         let lver_c = last_wall_ver;
         let rects_hidden = Cell::new(false);
+        let icons_c = icons.clone();
         let on_vis = Rc::new(move || {
             let (dark, enabled, wver) = {
                 let st = st_c.borrow();
@@ -622,6 +679,7 @@ pub fn build_desktop(
             };
             win_c.set_visible(enabled);
             wwin_c.set_visible(enabled);
+            icons_c.sync();
             if !enabled {
                 wall_c.set_paintable(gtk4::gdk::Paintable::NONE);
                 lver_c.set(0);
@@ -656,6 +714,7 @@ pub fn build_desktop(
         let mut st = state.borrow_mut();
         st.on_change.push(on_vis);
         st.on_widgets_change.push(rebuild_widgets);
+        st.on_layout_change.push(Rc::new(move || icons.sync()));
 
         let win_m = win.clone();
         let wwin_m = widgets_win.clone();

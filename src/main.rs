@@ -5,10 +5,12 @@ mod calendar;
 mod clipboard;
 mod context_menu;
 mod desktop;
+mod desktop_icons;
 mod disks;
 mod glass_panel;
 mod hotkey;
 mod icons;
+mod jobs;
 mod kwin_capture;
 mod kwin_glass_bridge;
 mod launcher;
@@ -16,6 +18,7 @@ mod liquid_glass;
 mod notifications;
 mod osd;
 mod overflow_drawer;
+mod phone;
 mod plasma_import;
 mod popup;
 mod plasmoids;
@@ -166,7 +169,9 @@ fn main() {
             }
             _ => {}
         }
+        jobs::serve(shared.clone(), notif_center.clone());
         let disks = disks::Disks::watch();
+        let phones = phone::Phones::watch();
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
         let quick_panel = quick_panel::QuickPanel::new(
             app,
@@ -174,6 +179,7 @@ fn main() {
             primary_mon.as_ref(),
             notif_center.clone(),
             disks.clone(),
+            phones.clone(),
         );
         {
             let (notifs, all) = (notif_center.clone(), disks.clone());
@@ -348,6 +354,7 @@ fn main() {
                     Some("notifications") => quick_panel::QuickTab::Notifications,
                     Some("disks") => quick_panel::QuickTab::Disks,
                     Some("calendar") => quick_panel::QuickTab::Calendar,
+                    Some("phone") => quick_panel::QuickTab::Phone,
                     _ => return,
                 };
                 qp.toggle_at(tab, mid);
@@ -360,6 +367,7 @@ fn main() {
             shared.clone(),
             primary_mon.as_ref(),
             ctx_menu.clone(),
+            notif_center.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
@@ -380,6 +388,7 @@ fn main() {
             clipboard_popup.clone(),
             notif_center.clone(),
             disks,
+            phones,
             osd.clone(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),

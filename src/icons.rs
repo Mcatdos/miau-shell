@@ -148,9 +148,26 @@ pub fn warm_up(names: Vec<String>, pixel_size: i32) {
     glib::MainContext::default().spawn_local_with_priority(glib::Priority::LOW, work);
 }
 
+/// A picture made small, read without making anyone wait. Big photos take their time.
+pub async fn small_picture(path: PathBuf, pixel_size: i32) -> Option<gdk::Texture> {
+    let key = Key::new(&path.to_string_lossy(), pixel_size);
+    // It does not exist
+    key.modified?;
+    if let Some(Icon::Picture(ready)) = cached(&key) {
+        return Some(ready);
+    }
+    let side = side(pixel_size);
+    let picture = gio::spawn_blocking(move || shrink_bitmap(&path, side)).await.ok()??.into_texture();
+    remember(key, Icon::Picture(picture.clone()));
+    Some(picture)
+}
+
 /// Forgets every icon: the theme or the applications changed.
 pub fn forget_all() {
-    READY.with_borrow_mut(|r| r.icons.clear());
+    READY.with_borrow_mut(|r| {
+        r.icons.clear();
+        r.colors = None;
+    });
 }
 
 #[derive(Clone)]
@@ -186,6 +203,8 @@ impl Key {
 struct Ready {
     icons: HashMap<Key, (Icon, u64)>,
     clock: u64,
+    /// Colors of the user for the icons of KDE, once read.
+    colors: Option<Vec<(&'static str, String)>>,
 }
 
 /// About 8 KB each. Dropping them all when there were 200 made a launcher with more applications
@@ -254,10 +273,12 @@ fn locate(icon_name: &str, pixel_size: i32) -> Source {
     if known.ends_with("-symbolic") {
         return Source::Themed(known.into());
     }
+    // For 48 px, GTK takes the tiny drawing meant for screens with a lot of scaling instead of the big one
+    let wanted = if pixel_size >= 32 { pixel_size.max(64) } else { pixel_size };
     let found = theme.lookup_icon(
         known,
         &[],
-        pixel_size,
+        wanted,
         max_scale() as i32,
         gtk4::TextDirection::None,
         gtk4::IconLookupFlags::empty(),
@@ -316,16 +337,22 @@ fn render_vector(path: &Path, side: u32) -> Option<gdk::Texture> {
     if path.to_string_lossy().contains("-symbolic.") {
         return None;
     }
-    let icon = gtk4::IconPaintable::for_file(&gio::File::for_path(path), side as i32, 1);
+    // GTK only reads files, and only when it draws
+    let painted = with_user_colors(path);
+    let icon = gtk4::IconPaintable::for_file(&gio::File::for_path(painted.as_deref().unwrap_or(path)), side as i32, 1);
     let snapshot = gtk4::Snapshot::new();
     icon.snapshot(&snapshot, side as f64, side as f64);
-    let node = snapshot.to_node()?;
+    let node = snapshot.to_node();
     let mut surface =
         gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, side as i32, side as i32).ok()?;
     {
         let cr = gtk4::cairo::Context::new(&surface).ok()?;
-        node.draw(&cr);
+        node.iter().for_each(|n| n.draw(&cr));
     }
+    if let Some(copy) = painted {
+        let _ = fs::remove_file(copy);
+    }
+    node?;
     surface.flush();
     let stride = surface.stride() as usize;
     let pixels = surface.data().ok()?.to_vec();
@@ -336,6 +363,80 @@ fn render_vector(path: &Path, side: u32) -> Option<gdk::Texture> {
         gdk::MemoryFormat::A8r8g8b8Premultiplied
     };
     Some(texture(side, side, stride, format, pixels))
+}
+
+/// Copy of a KDE icon with the colors of the user, if it is one of those that change with them.
+fn with_user_colors(path: &Path) -> Option<PathBuf> {
+    let svg = fs::read_to_string(path).ok()?;
+    if !svg.contains("ColorScheme-") {
+        return None;
+    }
+    let colors = READY.with_borrow_mut(|r| {
+        r.colors
+            .get_or_insert_with(|| {
+                let settings = dirs::config_dir().map(|d| d.join("kdeglobals"));
+                scheme_colors(&settings.and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default())
+            })
+            .clone()
+    });
+    let copy = glib::user_runtime_dir().join(format!("miau-shell-icon-{}.svg", std::process::id()));
+    fs::write(&copy, recolored(&svg, &colors)?).ok()?;
+    Some(copy)
+}
+
+/// Names of the classes of KDE icons, and their color.
+fn scheme_colors(settings: &str) -> Vec<(&'static str, String)> {
+    let value = |group: &str, key: &str| {
+        let header = format!("[{group}]");
+        let line = settings
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| *l != header)
+            .skip(1)
+            .take_while(|l| !l.starts_with('['))
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))?;
+        let rgb: Vec<u8> = line.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+        (rgb.len() >= 3).then(|| format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]))
+    };
+    [
+        ("Highlight", value("Colors:Selection", "BackgroundNormal")),
+        ("Accent", value("General", "AccentColor").or_else(|| value("Colors:Selection", "BackgroundNormal"))),
+        ("Text", value("Colors:Window", "ForegroundNormal")),
+        ("Background", value("Colors:Window", "BackgroundNormal")),
+        ("PositiveText", value("Colors:Window", "ForegroundPositive")),
+        ("NeutralText", value("Colors:Window", "ForegroundNeutral")),
+        ("NegativeText", value("Colors:Window", "ForegroundNegative")),
+    ]
+    .into_iter()
+    .filter_map(|(name, color)| Some((name, color?)))
+    .collect()
+}
+
+/// Changes the color in each `.ColorScheme-Name { color: #rrggbb; }`.
+fn recolored(svg: &str, colors: &[(&str, String)]) -> Option<String> {
+    let mut out = svg.to_string();
+    let mut changed = false;
+    for (name, color) in colors {
+        let class = format!(".ColorScheme-{name}");
+        let mut from = 0;
+        while let Some(at) = out[from..].find(&class).map(|i| from + i + class.len()) {
+            from = at;
+            // Not `.ColorScheme-TextSomething`
+            if out[at..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let Some(end) = out[at..].find('}').map(|i| at + i) else {
+                break;
+            };
+            let Some(hash) = out[at..end].find('#').map(|i| at + i) else {
+                continue;
+            };
+            let digits = out[hash + 1..].bytes().take_while(u8::is_ascii_hexdigit).count();
+            out.replace_range(hash..hash + 1 + digits, color);
+            changed = true;
+        }
+    }
+    changed.then_some(out)
 }
 
 fn texture(w: u32, h: u32, stride: usize, format: gdk::MemoryFormat, pixels: Vec<u8>) -> gdk::Texture {
@@ -380,4 +481,20 @@ fn find_in_pixmaps(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kde_icons_take_the_colors_of_the_user() {
+        let settings = "[General]\nAccentColor=255,105,180\n[Colors:Selection]\nBackgroundNormal=200,60,120\n";
+        let colors = scheme_colors(settings);
+        assert_eq!(colors, [("Highlight", "#c83c78".to_string()), ("Accent", "#ff69b4".to_string())]);
+        let svg = ".ColorScheme-Text { color:#eff0f1; } .ColorScheme-Highlight {\n color:#3daee9;\n} .ColorScheme-HighlightedText{color:#fff}";
+        let out = recolored(svg, &colors).unwrap();
+        assert_eq!(out, ".ColorScheme-Text { color:#eff0f1; } .ColorScheme-Highlight {\n color:#c83c78;\n} .ColorScheme-HighlightedText{color:#fff}");
+        assert_eq!(recolored("<svg/>", &colors), None);
+    }
 }

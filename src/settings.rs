@@ -1552,6 +1552,49 @@ pub fn build_settings_window(
                 },
             ));
 
+            let icons_on = state_c.borrow().config.desktop_icons;
+            col_c.append(&make_switch_row("Mostrar los archivos de la carpeta Escritorio", icons_on, {
+                let st = state_c.clone();
+                move |on| {
+                    st.borrow_mut().config.desktop_icons = on;
+                    st.borrow().config.save();
+                    notify_layout_change(&st);
+                }
+            }));
+            const SIZES: [(i32, &str); 4] = [(32, "Chicos"), (48, "Medianos"), (64, "Grandes"), (80, "Enormes")];
+            let size = state_c.borrow().config.desktop_icon_size;
+            let sizes = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let title = gtk4::Label::new(Some("Tamaño de esos iconos"));
+            title.set_hexpand(true);
+            title.set_halign(gtk4::Align::Start);
+            sizes.append(&title);
+            for (px, name) in SIZES {
+                let chip = gtk4::Button::with_label(name);
+                chip.add_css_class("chip-btn");
+                if px == size {
+                    chip.add_css_class("chip-selected");
+                }
+                let st = state_c.clone();
+                chip.connect_clicked(move |b| {
+                    let mut other = b.parent().and_then(|p| p.first_child());
+                    while let Some(o) = other {
+                        o.remove_css_class("chip-selected");
+                        other = o.next_sibling();
+                    }
+                    b.add_css_class("chip-selected");
+                    {
+                        let mut s = st.borrow_mut();
+                        s.config.desktop_icon_size = px;
+                        // The grid is another one
+                        s.config.desktop_icon_places.clear();
+                        s.config.save();
+                    }
+                    notify_layout_change(&st);
+                });
+                sizes.append(&chip);
+            }
+            col_c.append(&sizes);
+
             col_c.append(&make_switch_row(
                 "Mostrar títulos en pestañas abiertas (estilo Windows/Plasma)",
                 show_titles,

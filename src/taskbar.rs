@@ -1,5 +1,5 @@
 use crate::clipboard::ClipboardPopup;
-use crate::context_menu::{ContextMenuEntry, GlassContextMenu};
+use crate::context_menu::{app_actions, ContextMenuEntry, GlassContextMenu};
 use crate::disks::Disks;
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_first_available_icon;
@@ -7,6 +7,7 @@ use crate::liquid_glass::{DesktopWidgetKind, SectionMode};
 use crate::notifications::NotificationCenter;
 use crate::osd::Osd;
 use crate::overflow_drawer::OverflowDrawer;
+use crate::phone::Phones;
 use crate::quick_panel::{QuickPanel, QuickTab};
 use crate::state::{
     make_app_icon, notify_layout_change, notify_pins_change, notify_widgets_change, SharedState,
@@ -38,6 +39,7 @@ pub fn build_taskbar(
     clipboard_popup: ClipboardPopup,
     notifs: NotificationCenter,
     disks: Disks,
+    phones: Phones,
     osd: Osd,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
@@ -739,6 +741,59 @@ pub fn build_taskbar(
     }
     sys_pill.append(&disk_btn);
 
+    // Only while the phone is within reach
+    let phone_btn = gtk4::Button::new();
+    phone_btn.add_css_class("sys-btn");
+    phone_btn.set_valign(gtk4::Align::Center);
+    let phone_icon = gtk4::Image::from_icon_name("smartphone-symbolic");
+    phone_btn.set_child(Some(&phone_icon));
+    {
+        let (qp, st, win, menu) = (quick_panel.clone(), state.clone(), win.clone(), ctx_menu.clone());
+        phone_btn.connect_clicked(move |b| {
+            menu.hide();
+            let (sx, _) = compute_dock_anchor(&st, &win, b);
+            qp.toggle_at(QuickTab::Phone, sx);
+        });
+        let (btn, icon, p) = (phone_btn.clone(), phone_icon.clone(), phones.clone());
+        let sync = move || {
+            let list = p.list();
+            btn.set_visible(!list.is_empty());
+            if let Some(first) = list.first() {
+                icon.set_icon_name(Some(first.icon));
+            }
+            let text: Vec<String> = list
+                .iter()
+                .map(|p| p.battery.map_or_else(|| p.name.clone(), |b| format!("{}: {b}%", p.name)))
+                .collect();
+            btn.set_tooltip_text(Some(&text.join("\n")));
+        };
+        sync();
+        phones.connect_changed(sync);
+    }
+    sys_pill.append(&phone_btn);
+
+    // Someone is listening or watching
+    let spy_btn = gtk4::Button::new();
+    spy_btn.add_css_class("sys-btn");
+    spy_btn.add_css_class("sys-spy");
+    spy_btn.set_valign(gtk4::Align::Center);
+    spy_btn.set_visible(false);
+    let spy_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+    let mic_icon = gtk4::Image::from_icon_name("audio-input-microphone-symbolic");
+    let cam_icon = gtk4::Image::from_icon_name("camera-web-symbolic");
+    spy_box.append(&mic_icon);
+    spy_box.append(&cam_icon);
+    spy_btn.set_child(Some(&spy_box));
+    {
+        let (qp, st, win, menu) = (quick_panel.clone(), state.clone(), win.clone(), ctx_menu.clone());
+        spy_btn.connect_clicked(move |b| {
+            menu.hide();
+            let (sx, _) = compute_dock_anchor(&st, &win, b);
+            qp.toggle_at(QuickTab::Audio, sx);
+        });
+    }
+    sys_pill.prepend(&spy_btn);
+
     // Notifications + Media button (with unread badge)
     let notif_btn = gtk4::Button::new();
     notif_btn.add_css_class("sys-btn");
@@ -773,6 +828,14 @@ pub fn build_taskbar(
         let nb = notif_badge.clone();
         let nbtn = notif_btn.clone();
         let update_bell = Rc::new(move || {
+            // A task in progress matters more than how many notices there are
+            if let Some(p) = nc_u.task_progress() {
+                ni.set_icon_name(Some("emblem-synchronizing-symbolic"));
+                nb.set_text(&format!("{p}%"));
+                nb.set_visible(true);
+                nbtn.set_tooltip_text(Some("Tarea en progreso"));
+                return;
+            }
             let unread = nc_u.unread_count();
             let dnd = nc_u.is_dnd();
             if dnd {
@@ -794,6 +857,8 @@ pub fn build_taskbar(
             }
         });
         update_bell();
+        let on_progress = update_bell.clone();
+        notifs.connect_progress(move || on_progress());
         notifs.connect_changed(move || update_bell());
     }
 
@@ -849,6 +914,7 @@ pub fn build_taskbar(
         let bi_r = bat_icon.clone();
         let bl_r = bat_lbl.clone();
         let bb_r = bat_btn.clone();
+        let (spy_r, mic_r, cam_r) = (spy_btn.clone(), mic_icon.clone(), cam_icon.clone());
         glib::timeout_add_local(Duration::from_millis(350), move || {
             if w_weak2.upgrade().is_none() {
                 return glib::ControlFlow::Break;
@@ -900,6 +966,19 @@ pub fn build_taskbar(
                     bl_r.set_visible(false);
                 }
                 bb_r.set_tooltip_text(Some(&s.bat_tooltip));
+
+                let listening = !s.microphone_users.is_empty();
+                spy_r.set_visible(listening || s.camera_in_use);
+                mic_r.set_visible(listening);
+                cam_r.set_visible(s.camera_in_use);
+                let mut who = Vec::new();
+                if listening {
+                    who.push(format!("Usando el micrófono: {}", s.microphone_users.join(", ")));
+                }
+                if s.camera_in_use {
+                    who.push("La cámara está encendida".into());
+                }
+                spy_r.set_tooltip_text(Some(&who.join("\n")));
             }
             glib::ControlFlow::Continue
         });
@@ -1294,7 +1373,7 @@ pub fn build_taskbar(
         let bat_ic_l = bat_icon.clone();
         let bat_lbl_l = bat_lbl.clone();
         let notif_ic_l = notif_icon.clone();
-        let disk_ic_l = disk_icon.clone();
+        let extra_icons = [disk_icon.clone(), phone_icon.clone(), mic_icon.clone(), cam_icon.clone()];
         let clip_btn_l = clip_btn.clone();
         let widgets_btn_l = widgets_btn.clone();
         let clock_box_l = clock_box.clone();
@@ -1351,7 +1430,9 @@ pub fn build_taskbar(
             bt_ic_l.set_pixel_size((sys_px - 1).max(11));
             bat_ic_l.set_pixel_size(sys_px);
             notif_ic_l.set_pixel_size(sys_px);
-            disk_ic_l.set_pixel_size(sys_px);
+            for icon in &extra_icons {
+                icon.set_pixel_size(sys_px);
+            }
             if !sec.sys_show_bat_text {
                 bat_lbl_l.set_visible(false);
             } else if !bat_lbl_l.text().is_empty() {
@@ -1502,6 +1583,16 @@ pub fn build_taskbar(
 
     // Rebuild pinned apps + grouped open windows with PlasmaShell-style Liquid Glass context menus & live hover previews!
     let last_tasks_fp = Rc::new(Cell::new(0u64));
+    let task_marks: Rc<RefCell<Vec<(String, MarkView)>>> = Rc::default();
+    let sync_marks: Rc<dyn Fn()> = {
+        let (views, st) = (task_marks.clone(), state.clone());
+        Rc::new(move || {
+            let st = st.borrow();
+            for (id, view) in views.borrow().iter() {
+                view.show(st.task_marks.get(id));
+            }
+        })
+    };
     let rebuild_tasks: Rc<dyn Fn()> = {
         let state_p = state.clone();
         let strip_c = tasks_strip.clone();
@@ -1510,6 +1601,8 @@ pub fn build_taskbar(
         let wp_c = win_preview.clone();
         let pbtns_c = pinned_buttons.clone();
         let fp_c = last_tasks_fp.clone();
+        let marks_c = task_marks.clone();
+        let sync_m = sync_marks.clone();
         Rc::new(move || {
             let (pinned_ids, open_windows, icon_sz, show_titles, icon_theme) = {
                 let st = state_p.borrow();
@@ -1561,6 +1654,7 @@ pub fn build_taskbar(
                 strip_c.remove(&child);
             }
             pbtns_c.borrow_mut().clear();
+            marks_c.borrow_mut().clear();
 
             let mut matched_win_ids: HashSet<String> = HashSet::new();
 
@@ -1590,7 +1684,7 @@ pub fn build_taskbar(
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| desktop_app.name.clone());
 
-                let btn = make_task_button(
+                let (btn, mark) = make_task_button(
                     &desktop_app.icon,
                     &title_text,
                     icon_sz,
@@ -1600,6 +1694,7 @@ pub fn build_taskbar(
                     matching.len(),
                     show_titles && is_running,
                 );
+                marks_c.borrow_mut().push((desktop_app.id.clone(), mark));
                 if !is_running {
                     btn.set_tooltip_text(Some(&desktop_app.name));
                 }
@@ -1816,6 +1911,7 @@ pub fn build_taskbar(
                                 on_click: Box::new(move || app_open.launch()),
                             });
                         }
+                        entries.extend(app_actions(&app_r));
 
                         if pin_idx > 0 {
                             let st_mv = st_r.clone();
@@ -1976,7 +2072,7 @@ pub fn build_taskbar(
                 let is_active = group_wins.iter().any(|gw| gw.active && !gw.minimized);
                 let is_minimized = group_wins.iter().all(|gw| gw.minimized);
 
-                let btn = make_task_button(
+                let (btn, mark) = make_task_button(
                     &icon_name,
                     &label,
                     icon_sz,
@@ -1986,6 +2082,8 @@ pub fn build_taskbar(
                     group_wins.len(),
                     show_titles,
                 );
+                let mark_id = matched_app.as_ref().map_or_else(|| format!("{}.desktop", w.app_id), |a| a.id.clone());
+                marks_c.borrow_mut().push((mark_id, mark));
 
                 // Hover preview + Drag-and-drop spring-load raise showing ALL live windows in this group!
                 {
@@ -2268,6 +2366,7 @@ pub fn build_taskbar(
 
                 strip_c.append(&btn);
             }
+            sync_m();
         })
     };
 
@@ -2306,6 +2405,7 @@ pub fn build_taskbar(
         let mut st = state.borrow_mut();
         st.on_change.push(on_vis);
         st.on_pins_change.push(rebuild_tasks.clone());
+        st.on_marks_change.push(sync_marks);
         let on_wins: Rc<dyn Fn()> = {
             let rt = rebuild_tasks.clone();
             let sd = sync_show_desk_style;
@@ -2405,6 +2505,27 @@ fn compute_dock_anchor(
     (sx, sy)
 }
 
+/// Counter and progress over the icon of an application.
+struct MarkView {
+    count: gtk4::Label,
+    progress: gtk4::ProgressBar,
+}
+
+impl MarkView {
+    fn show(&self, mark: Option<&crate::jobs::TaskMark>) {
+        let count = mark.and_then(|m| m.count());
+        self.count.set_visible(count.is_some());
+        if let Some(n) = count {
+            self.count.set_text(&if n > 99 { "99+".into() } else { n.to_string() });
+        }
+        let progress = mark.and_then(|m| m.progress());
+        self.progress.set_visible(progress.is_some());
+        if let Some(p) = progress {
+            self.progress.set_fraction(p as f64 / 100.0);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_task_button(
     icon_name: &str,
@@ -2415,7 +2536,7 @@ fn make_task_button(
     is_minimized: bool,
     instance_count: usize,
     show_title: bool,
-) -> gtk4::Button {
+) -> (gtk4::Button, MarkView) {
     let btn = gtk4::Button::new();
     btn.add_css_class("dock-btn");
     btn.add_css_class("task-btn");
@@ -2436,7 +2557,19 @@ fn make_task_button(
     row.set_valign(gtk4::Align::Center);
     row.set_halign(gtk4::Align::Center);
 
-    let icon = make_app_icon(icon_name, icon_sz);
+    let icon = gtk4::Overlay::new();
+    icon.set_child(Some(&make_app_icon(icon_name, icon_sz)));
+    let count = gtk4::Label::new(None);
+    count.add_css_class("task-count");
+    count.set_halign(gtk4::Align::End);
+    count.set_valign(gtk4::Align::Start);
+    let progress = gtk4::ProgressBar::new();
+    progress.add_css_class("task-progress");
+    progress.set_valign(gtk4::Align::End);
+    let mark = MarkView { count, progress };
+    mark.show(None);
+    icon.add_overlay(&mark.progress);
+    icon.add_overlay(&mark.count);
     row.append(&icon);
 
     if show_title {
@@ -2468,7 +2601,7 @@ fn make_task_button(
     vbox.append(&dots);
 
     btn.set_child(Some(&vbox));
-    btn
+    (btn, mark)
 }
 
 fn window_matches_desktop_app(w: &OpenWindow, app: &crate::apps::DesktopApp) -> bool {
@@ -2807,7 +2940,7 @@ pub fn build_secondary_taskbar(
                     let is_run = !matching.is_empty();
                     let is_act = matching.iter().any(|w| w.active && !w.minimized);
                     let is_min = is_run && matching.iter().all(|w| w.minimized);
-                    let btn = make_task_button(
+                    let (btn, _) = make_task_button(
                         &app_entry.icon,
                         &app_entry.name,
                         icon_sz,
@@ -2849,7 +2982,7 @@ pub fn build_secondary_taskbar(
                         }
                     };
                     let lbl = if !w.title.is_empty() { w.title.clone() } else { w.app_id.clone() };
-                    let btn = make_task_button(
+                    let (btn, _) = make_task_button(
                         &icon,
                         &lbl,
                         icon_sz,

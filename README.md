@@ -11,6 +11,8 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
   - Los 13 sliders ópticos y de material (refracción, ancho del canto, forma, grosor, hilo de luz, IOR, escarcha, canto nítido, arcoíris, brillo, sombra interior, saturación y tinte) con actualización en vivo en la barra y el lanzador.
   - Asignación de tipo por superficie (`Barra de tareas`, `Menú de aplicaciones`, `Botones`, o `Clásico`).
 - **Lo que antes ponía Plasma:** aviso en pantalla de volumen, brillo, panel táctil y perfil de energía; notificaciones con botones, respuesta escrita e imágenes; panel de memorias USB, tarjetas y discos externos (abrir y expulsar, también cifrados); calendario al pulsar el reloj.
+- **Iconos en el escritorio** con los archivos de tu carpeta Escritorio: abrir, mover, renombrar, papelera, copiar y pegar, seleccionar con un rectángulo y arrastrar desde o hacia Dolphin. Se colocan alrededor de los widgets.
+- **Tareas y servicios:** progreso de copias y descargas con pausa y cancelar, contadores sobre los iconos de la barra, acciones propias de cada app con clic derecho, KDE Connect, VPN, luz nocturna y aviso de micrófono o cámara en uso.
 - **Compilación en la nube (GitHub Actions)** usando `container: archlinux:latest` para generar binarios compatibles con CachyOS/Arch Linux sin gastar RAM ni disco local.
 
 ## Compilar en GitHub Actions y descargar
@@ -36,6 +38,6 @@ Cada panel se puede abrir desde fuera, por ejemplo con un atajo personalizado en
 ```bash
 gapplication action dev.obed.MiauShell panel "'audio'"
 ```
-Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `calendar`, `clipboard` y `settings`.
+Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `clipboard` y `settings`.
 
 Los atajos que eran de Plasma (`Meta+1`…`Meta+9` para las apps de la barra, `Meta+V`, `Ctrl+F12` para ver el escritorio) funcionan igual y se cambian en Preferencias del sistema → Atajos de teclado → plasmashell.

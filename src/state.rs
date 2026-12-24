@@ -108,6 +108,9 @@ pub struct AppState {
     pub on_dock_overlay_change: Vec<Rc<dyn Fn(bool)>>,
     /// Volume, network, energy... may have changed.
     pub on_status_change: Vec<Rc<dyn Fn()>>,
+    pub on_marks_change: Vec<Rc<dyn Fn()>>,
+    /// Counters and progress of applications, by the name of their `.desktop`.
+    pub task_marks: std::collections::HashMap<String, crate::jobs::TaskMark>,
     /// Does the same as a click on that application of the taskbar, counting from 0.
     pub press_task: Option<Rc<dyn Fn(usize)>>,
 }
@@ -195,6 +198,8 @@ impl AppState {
             on_dock_overlay_change: Vec::new(),
             on_status_change: Vec::new(),
             press_task: None,
+            task_marks: Default::default(),
+            on_marks_change: Vec::new(),
         }))
     }
 
@@ -527,6 +532,13 @@ pub fn notify_windows_change(state: &SharedState) {
 
 pub fn notify_status_change(state: &SharedState) {
     let callbacks = state.borrow().on_status_change.clone();
+    for cb in callbacks {
+        cb();
+    }
+}
+
+pub fn notify_marks_change(state: &SharedState) {
+    let callbacks = state.borrow().on_marks_change.clone();
     for cb in callbacks {
         cb();
     }
