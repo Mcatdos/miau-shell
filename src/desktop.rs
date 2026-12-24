@@ -230,6 +230,20 @@ pub fn build_desktop(
                         })
                     },
                 },
+            ]);
+            if st_p.borrow().config.wallpaper_slides.is_some() {
+                let st = st_p.clone();
+                entries.push(item("media-skip-forward", "Siguiente fondo", move || crate::slides::next(&st)));
+            }
+            {
+                let app = win_p.application();
+                entries.push(item("video-display", "Pantallas…", move || {
+                    if let Some(app) = &app {
+                        app.activate_action("panel", Some(&"screens".to_variant()));
+                    }
+                }));
+            }
+            entries.extend([
                 ContextMenuEntry::Action {
                     icon: "start-here-kde".into(),
                     label: "Abrir aplicaciones".into(),
@@ -713,8 +727,11 @@ pub fn build_desktop(
         on_vis();
         let mut st = state.borrow_mut();
         st.on_change.push(on_vis);
+        let rebuild_again = rebuild_widgets.clone();
         st.on_widgets_change.push(rebuild_widgets);
         st.on_layout_change.push(Rc::new(move || icons.sync()));
+        // The one of the weather asks again
+        st.on_weather_change.push(rebuild_again);
 
         let win_m = win.clone();
         let wwin_m = widgets_win.clone();
@@ -1059,7 +1076,7 @@ fn build_single_desktop_widget(
                 };
                 let now = Local::now();
                 tl.set_text(&now.format("%H:%M").to_string());
-                dl.set_text(&now.format("%A, %d/%m/%Y").to_string());
+                dl.set_text(&crate::calendar::long_date(now.date_naive()));
                 true
             };
             update_clock();
@@ -1070,6 +1087,49 @@ fn build_single_desktop_widget(
                     glib::ControlFlow::Break
                 }
             });
+        }
+
+        DesktopWidgetKind::Weather => {
+            let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            let icon = gtk4::Image::new();
+            let degrees = gtk4::Label::new(None);
+            degrees.add_css_class("widget-clock-time");
+            line.append(&icon);
+            line.append(&degrees);
+            let words = gtk4::Label::new(Some("Consultando el clima…"));
+            words.add_css_class("widget-clock-date");
+            words.set_halign(gtk4::Align::Start);
+            words.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            content.append(&line);
+            content.append(&words);
+            let (icon, degrees, words) = (icon.downgrade(), degrees.downgrade(), words.downgrade());
+            let st = state.clone();
+            let update = move || {
+                let (icon, degrees, words) = (icon.clone(), degrees.clone(), words.clone());
+                let alive = words.upgrade().is_some();
+                let city = st.borrow().config.weather_city.clone();
+                glib::spawn_future_local(async move {
+                    let weather = match &city {
+                        Some(c) => crate::weather::read(c.clone()).await,
+                        None => None,
+                    };
+                    let (Some(icon), Some(degrees), Some(words)) = (icon.upgrade(), degrees.upgrade(), words.upgrade()) else {
+                        return;
+                    };
+                    match (city, weather) {
+                        (Some(c), Some(w)) => {
+                            crate::icons::set_icon(&icon, w.icon(), 44);
+                            degrees.set_text(&format!("{}°", w.now));
+                            words.set_text(&format!("{} · {}", c.name, w.words()));
+                        }
+                        (None, _) => words.set_text("Elige tu ciudad en el calendario"),
+                        (_, None) => words.set_text("Sin conexión con el clima"),
+                    }
+                });
+                alive
+            };
+            update();
+            glib::timeout_add_seconds_local(15 * 60, move || if update() { glib::ControlFlow::Continue } else { glib::ControlFlow::Break });
         }
 
         DesktopWidgetKind::SystemMonitor => {
@@ -1416,6 +1476,7 @@ fn render_widget_glass(
 fn widget_header_label(kind: &DesktopWidgetKind) -> &'static str {
     match kind {
         DesktopWidgetKind::Clock => "Reloj",
+        DesktopWidgetKind::Weather => "Clima",
         DesktopWidgetKind::SystemMonitor => "Sistema",
         DesktopWidgetKind::MediaPlayer => "Multimedia",
         DesktopWidgetKind::Note { .. } => "Nota",
@@ -1460,7 +1521,7 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
     // Tab 1: Native Liquid Glass Widgets
     let native_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     native_box.set_margin_top(10);
-    let native_items: [(&str, &str, &str, DesktopWidgetKind, i32, i32); 4] = [
+    let native_items: [(&str, &str, &str, DesktopWidgetKind, i32, i32); 5] = [
         (
             "Reloj Cristal Líquido",
             "Hora y fecha grande arrastrable sobre el escritorio",
@@ -1468,6 +1529,14 @@ pub fn build_widgets_gallery(app: &gtk4::Application, state: SharedState) -> gtk
             DesktopWidgetKind::Clock,
             240,
             112,
+        ),
+        (
+            "Clima",
+            "Temperatura y cielo de tu ciudad (se elige en el calendario)",
+            "weather-few-clouds",
+            DesktopWidgetKind::Weather,
+            260,
+            126,
         ),
         (
             "Monitor del sistema",

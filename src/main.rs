@@ -1,6 +1,7 @@
 mod app_search;
 mod apps;
 mod bubble_physics;
+mod calc;
 mod calendar;
 mod clipboard;
 mod context_menu;
@@ -23,9 +24,11 @@ mod plasma_import;
 mod popup;
 mod plasmoids;
 mod quick_panel;
+mod screens;
 mod settings;
 mod settings_theme;
 mod shortcuts;
+mod slides;
 mod state;
 mod sys_control;
 mod taskbar;
@@ -34,8 +37,10 @@ mod tile_grid;
 mod tray;
 mod ui;
 mod wallpaper;
+mod weather;
 mod window_preview;
 mod windows;
+mod workspaces;
 
 use gtk4::gdk;
 use gtk4::gio;
@@ -170,6 +175,7 @@ fn main() {
             _ => {}
         }
         jobs::serve(shared.clone(), notif_center.clone());
+        slides::start(shared.clone());
         let disks = disks::Disks::watch();
         let phones = phone::Phones::watch();
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
@@ -355,6 +361,7 @@ fn main() {
                     Some("disks") => quick_panel::QuickTab::Disks,
                     Some("calendar") => quick_panel::QuickTab::Calendar,
                     Some("phone") => quick_panel::QuickTab::Phone,
+                    Some("screens") => quick_panel::QuickTab::Screens,
                     _ => return,
                 };
                 qp.toggle_at(tab, mid);
@@ -390,6 +397,7 @@ fn main() {
             disks,
             phones,
             osd.clone(),
+            workspaces::Pager::watch(),
             on_toggle_launcher.clone(),
             on_open_widgets.clone(),
             on_open_settings.clone(),
@@ -562,7 +570,9 @@ fn main() {
                     || cur_y != tg.y()
                     || cur_w != tg.width()
                     || cur_h != tg.height();
-                let dock_hidden = !tb_m.is_visible();
+                // Hidden on purpose, it comes back by itself
+                let on_purpose = st_m.borrow().config.dock_visibility == liquid_glass::DockVisibility::Hidden;
+                let dock_hidden = !tb_m.is_visible() && !on_purpose;
 
                 if mon_obj_changed || geom_changed || dock_hidden {
                     *active_m.borrow_mut() = Some(target_mon.clone());
@@ -658,6 +668,7 @@ fn main() {
                     }
                 }
                 shortcuts::Shortcut::ClearNotifications => notifs.clear_all(),
+                shortcuts::Shortcut::NextWallpaper => slides::next(&st),
                 // The keyboard itself is watched too; whoever comes second is ignored
                 shortcuts::Shortcut::Clipboard => {
                     clipboard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

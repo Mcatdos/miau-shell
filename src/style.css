@@ -192,6 +192,29 @@ scrollbar slider {
     padding-right: 6px;
 }
 
+.dock-desk {
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0 3px;
+    border: none;
+    border-radius: calc(7px * var(--round));
+    background: alpha(var(--fg), 0.13);
+    box-shadow: none;
+    color: alpha(var(--fg), 0.85);
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.dock-desk:hover {
+    background: alpha(var(--fg), 0.26);
+}
+
+.dock-desk-on,
+.dock-desk-on:hover {
+    background: var(--accent);
+    color: var(--on-accent);
+}
+
 .dock-clock-btn {
     border-radius: calc(10px * var(--round));
 }
@@ -1154,6 +1177,23 @@ scrollbar slider {
 .p-tile-pinned .p-tile-name {
     color: var(--accent-text);
     font-weight: 600;
+}
+
+.launcher-sum {
+    margin: 0 8px 10px;
+    padding: 10px 14px;
+    border: none;
+    border-radius: calc(12px * var(--round));
+    background: alpha(var(--accent), 0.26);
+    box-shadow: none;
+    color: var(--fg);
+    font-size: 20px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}
+
+.launcher-sum:hover {
+    background: alpha(var(--accent), 0.36);
 }
 
 /* ── Calendar ── */

@@ -13,6 +13,7 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 - **Lo que antes ponía Plasma:** aviso en pantalla de volumen, brillo, panel táctil y perfil de energía; notificaciones con botones, respuesta escrita e imágenes; panel de memorias USB, tarjetas y discos externos (abrir y expulsar, también cifrados); calendario al pulsar el reloj.
 - **Iconos en el escritorio** con los archivos de tu carpeta Escritorio: abrir, mover, renombrar, papelera, copiar y pegar, seleccionar con un rectángulo y arrastrar desde o hacia Dolphin. Se colocan alrededor de los widgets.
 - **Tareas y servicios:** progreso de copias y descargas con pausa y cancelar, contadores sobre los iconos de la barra, acciones propias de cada app con clic derecho, KDE Connect, VPN, luz nocturna y aviso de micrófono o cámara en uso.
+- **Extras:** calculadora en el buscador del cajón (`16% de 350`, `√144`, `80 x 3`), clima de tu ciudad en el calendario o como widget (Open-Meteo; no se consulta nada hasta que eliges una), fondos que cambian solos, disposición de pantallas con vuelta automática si algo sale mal, escritorios virtuales y barra que se oculta o deja que la tapen.
 - **Compilación en la nube (GitHub Actions)** usando `container: archlinux:latest` para generar binarios compatibles con CachyOS/Arch Linux sin gastar RAM ni disco local.
 
 ## Compilar en GitHub Actions y descargar
@@ -38,6 +39,6 @@ Cada panel se puede abrir desde fuera, por ejemplo con un atajo personalizado en
 ```bash
 gapplication action dev.obed.MiauShell panel "'audio'"
 ```
-Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `clipboard` y `settings`.
+Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `screens`, `clipboard` y `settings`.
 
 Los atajos que eran de Plasma (`Meta+1`…`Meta+9` para las apps de la barra, `Meta+V`, `Ctrl+F12` para ver el escritorio) funcionan igual y se cambian en Preferencias del sistema → Atajos de teclado → plasmashell.

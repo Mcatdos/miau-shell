@@ -18,6 +18,10 @@ pub fn long_date(d: NaiveDate) -> String {
     format!("{} {} de {}", DAYS[d.weekday().num_days_from_monday() as usize], d.day(), MONTHS[d.month0() as usize])
 }
 
+pub fn short_day(day: chrono::Weekday) -> &'static str {
+    ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"][day.num_days_from_monday() as usize]
+}
+
 fn capitalized(text: &str) -> String {
     let mut c = text.chars();
     c.next().map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
@@ -50,7 +54,7 @@ struct Calendar {
     cells: Vec<gtk4::Button>,
 }
 
-pub fn build(body: &gtk4::Box) {
+pub fn build(body: &gtk4::Box, weather: &gtk4::Box) {
     let today = Local::now().date_naive();
     let (head, detail) = ui::header(&capitalized(&long_date(today)), "");
     detail.set_visible(true);
@@ -128,6 +132,7 @@ pub fn build(body: &gtk4::Box) {
         glib::Propagation::Stop
     });
     grid.add_controller(wheel);
+    body.append(weather);
 }
 
 impl Calendar {

@@ -26,12 +26,13 @@ pub enum Shortcut {
     DoNotDisturb,
     ClearNotifications,
     Clipboard,
+    NextWallpaper,
 }
 
 impl Shortcut {
     fn all() -> Vec<Self> {
         let mut all: Vec<_> = (0..10).map(Self::Task).collect();
-        all.extend([Self::ShowDesktop, Self::DoNotDisturb, Self::ClearNotifications, Self::Clipboard]);
+        all.extend([Self::ShowDesktop, Self::DoNotDisturb, Self::ClearNotifications, Self::Clipboard, Self::NextWallpaper]);
         all
     }
 
@@ -47,6 +48,7 @@ impl Shortcut {
             Self::ShowDesktop => fixed("show dashboard", "Mostrar el escritorio", CTRL | F12),
             Self::DoNotDisturb => fixed("toggle do not disturb", "Conmutar no molestar", 0),
             Self::ClearNotifications => fixed("clear history", "Borrar el historial de notificaciones", 0),
+            Self::NextWallpaper => fixed("Slideshow Wallpaper Next Image", "Siguiente imagen de fondo del escritorio", 0),
             Self::Clipboard => {
                 fixed("show-on-mouse-pos", "Mostrar elementos del portapapeles en la posición del ratón", META | b'V' as i32)
             }

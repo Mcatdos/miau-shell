@@ -152,6 +152,7 @@ pub enum DesktopWidgetKind {
     SystemMonitor,
     MediaPlayer,
     Note { text: String },
+    Weather,
     KdePlasmoid { plugin_id: String, title: String, icon: String },
     AppShortcut { app_id: String },
 }
@@ -489,6 +490,17 @@ impl Default for SecondaryDockConfig {
     }
 }
 
+/// Whether the taskbar keeps its place on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockVisibility {
+    #[default]
+    Always,
+    /// Windows may cover it.
+    Behind,
+    /// Out of sight until the pointer touches the edge.
+    Hidden,
+}
+
 /// Persistent shell + Liquid Glass configuration stored in `~/.config/miau-shell/config.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -530,6 +542,12 @@ pub struct ShellConfig {
     #[serde(default)]
     pub launcher_y: Option<f64>,
     pub launcher_size: Option<(i32, i32)>,
+    #[serde(default)]
+    pub weather_city: Option<crate::weather::City>,
+    #[serde(default)]
+    pub wallpaper_slides: Option<crate::slides::Slides>,
+    #[serde(default)]
+    pub dock_visibility: DockVisibility,
     #[serde(default = "default_true")]
     pub desktop_icons: bool,
     #[serde(default = "default_desktop_icon_size")]
@@ -580,6 +598,9 @@ impl Default for ShellConfig {
             live_passthrough_alpha: default_live_passthrough(),
             launcher_x: None,
             launcher_y: None,
+            weather_city: None,
+            wallpaper_slides: None,
+            dock_visibility: DockVisibility::Always,
             desktop_icons: true,
             desktop_icon_size: default_desktop_icon_size(),
             desktop_icon_places: HashMap::new(),

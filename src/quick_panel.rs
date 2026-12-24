@@ -8,6 +8,7 @@ use crate::kwin_glass_bridge as kwin;
 use crate::notifications::{picture_of, NotificationCenter};
 use crate::phone::{Phone, Phones};
 use crate::popup::{Popup, PopupSpec};
+use crate::screens::{self, Screen};
 use crate::state::SharedState;
 use crate::sys_control::{
     self, AudioDevice, AudioSnapshot, BluetoothSnapshot, MediaInfo, NetworkSnapshot, PowerSnapshot, WifiNetwork,
@@ -33,6 +34,7 @@ pub enum QuickTab {
     Disks,
     Calendar,
     Phone,
+    Screens,
 }
 
 #[derive(Clone)]
@@ -43,6 +45,7 @@ pub struct QuickPanel {
     notifs: NotificationCenter,
     disks: Disks,
     phones: Phones,
+    state: SharedState,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
 }
@@ -87,6 +90,7 @@ impl QuickPanel {
             notifs: notifs.clone(),
             disks: disks.clone(),
             phones: phones.clone(),
+            state: state.clone(),
             opening_at: Rc::new(Cell::new(None)),
         };
         popup.connect_visibility(move |open| {
@@ -189,6 +193,7 @@ impl QuickPanel {
                 let free = move || mounted.into_iter().map(|at| (Volume::free(&at), at)).collect::<Vec<_>>();
                 self.fetch(QuickTab::Disks, free, Self::build_disks)
             }
+            QuickTab::Screens => self.fetch(QuickTab::Screens, screens::read, Self::build_screens),
             QuickTab::Phone => {
                 ui::clear(&self.body);
                 self.build_phones();
@@ -196,7 +201,9 @@ impl QuickPanel {
             }
             QuickTab::Calendar => {
                 ui::clear(&self.body);
-                crate::calendar::build(&self.body);
+                let popup = self.popup.clone();
+                let weather = crate::weather::card(&self.state, Rc::new(move || popup.refit()));
+                crate::calendar::build(&self.body, &weather);
                 self.content_ready();
             }
         }
@@ -384,7 +391,7 @@ impl QuickPanel {
         let list = ui::vbox(0);
         let connected = |kind: &'static str| snap.devices.iter().filter(move |d| d.state == "connected" && d.kind == kind);
         for dev in connected("ethernet") {
-            let row = ui::row(Some(&ui::icon("network-wired-symbolic", 18)), &dev.connection, &dev.device);
+            let row = ui::row(Some(&ui::icon("network-wired-activated-symbolic", 18)), &dev.connection, &dev.device);
             row.add_css_class("p-block");
             row.append(&self.disconnect_button(&dev.device));
             list.append(&row);
@@ -572,6 +579,20 @@ impl QuickPanel {
             self.body.append(&row);
         }
 
+        {
+            let monitors = gdk::Display::default().map_or(0, |d| d.monitors().n_items());
+            let detail = if monitors > 1 { format!("{monitors} encendidas") } else { "Duplicar, extender o apagar".into() };
+            let row = ui::row(Some(&ui::icon("video-display-symbolic", 18)), "Pantallas", &detail);
+            row.append(&ui::icon("go-next-symbolic", 14));
+            let b = ui::row_button(&row);
+            b.set_margin_top(8);
+            let me = self.clone();
+            b.connect_clicked(move |_| {
+                me.showing.set(QuickTab::Screens);
+                me.load();
+            });
+            self.body.append(&b);
+        }
         if let Some(night) = snap.night {
             self.night_light(night);
         }
@@ -889,6 +910,42 @@ impl QuickPanel {
             open.connect_clicked(move |_| me.open_volume(&v, None, &status));
         }
         self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+    }
+
+    // -------------------------------------------------------------- screens
+
+    fn build_screens(&self, list: Vec<Screen>) {
+        self.body.append(&ui::header("Pantallas", screens::summary(&list)).0);
+        self.body.append(&screens::rows(&list));
+        let options = screens::choices(&list);
+        if options.is_empty() {
+            self.body.append(&ui::empty("Conecta otra pantalla para duplicar o extender el escritorio."));
+        } else {
+            self.body.append(&ui::section("Cómo usarlas"));
+        }
+        let now = screens::current(&list);
+        for (layout, icon, text) in options {
+            let row = ui::row(Some(&ui::icon(icon, 18)), &text, "");
+            if now == Some(layout) {
+                row.append(&ui::check());
+            }
+            let b = ui::row_button(&row);
+            let (me, list) = (self.clone(), list.clone());
+            b.connect_clicked(move |_| {
+                me.hide();
+                screens::apply(list.clone(), layout, &me.notifs);
+            });
+            self.body.append(&b);
+        }
+        let more = ui::text_button("Más opciones");
+        more.set_margin_top(10);
+        more.set_halign(gtk4::Align::Center);
+        let me = self.clone();
+        more.connect_clicked(move |_| {
+            me.hide();
+            crate::apps::run_command("systemsettings", &["kcm_kscreen"]);
+        });
+        self.body.append(&more);
     }
 
     // ---------------------------------------------------------------- phone

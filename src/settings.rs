@@ -5,6 +5,8 @@ use crate::liquid_glass::{
 use crate::plasma_import::{
     is_natsuki_pet_running, read_plasma_pinned_apps, trigger_natsuki_pirouette,
 };
+use crate::liquid_glass::DockVisibility;
+use crate::slides::Slides;
 use crate::state::{
     notify_layout_change, notify_monitor_change, notify_pins_change, notify_secondary_change,
     notify_visual_change, notify_widgets_change, rgb_buf_to_texture, schedule_config_save,
@@ -1563,37 +1565,61 @@ pub fn build_settings_window(
             }));
             const SIZES: [(i32, &str); 4] = [(32, "Chicos"), (48, "Medianos"), (64, "Grandes"), (80, "Enormes")];
             let size = state_c.borrow().config.desktop_icon_size;
-            let sizes = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            let title = gtk4::Label::new(Some("Tamaño de esos iconos"));
-            title.set_hexpand(true);
-            title.set_halign(gtk4::Align::Start);
-            sizes.append(&title);
-            for (px, name) in SIZES {
-                let chip = gtk4::Button::with_label(name);
-                chip.add_css_class("chip-btn");
-                if px == size {
-                    chip.add_css_class("chip-selected");
-                }
+            let active = SIZES.iter().position(|(px, _)| *px == size);
+            col_c.append(&make_chips_row("Tamaño de esos iconos", &SIZES.map(|(_, name)| name), active, {
                 let st = state_c.clone();
-                chip.connect_clicked(move |b| {
-                    let mut other = b.parent().and_then(|p| p.first_child());
-                    while let Some(o) = other {
-                        o.remove_css_class("chip-selected");
-                        other = o.next_sibling();
-                    }
-                    b.add_css_class("chip-selected");
+                move |i| {
                     {
                         let mut s = st.borrow_mut();
-                        s.config.desktop_icon_size = px;
+                        s.config.desktop_icon_size = SIZES[i].0;
                         // The grid is another one
                         s.config.desktop_icon_places.clear();
                         s.config.save();
                     }
                     notify_layout_change(&st);
-                });
-                sizes.append(&chip);
-            }
-            col_c.append(&sizes);
+                }
+            }));
+
+            const WAYS: [(DockVisibility, &str); 3] = [
+                (DockVisibility::Always, "Siempre visible"),
+                (DockVisibility::Behind, "Detrás de las ventanas"),
+                (DockVisibility::Hidden, "Se oculta sola"),
+            ];
+            let way = state_c.borrow().config.dock_visibility;
+            let active = WAYS.iter().position(|(w, _)| *w == way);
+            col_c.append(&make_chips_row("La barra", &WAYS.map(|(_, name)| name), active, {
+                let st = state_c.clone();
+                move |i| {
+                    st.borrow_mut().config.dock_visibility = WAYS[i].0;
+                    st.borrow().config.save();
+                    notify_layout_change(&st);
+                }
+            }));
+
+            const EVERY: [(u32, &str); 5] = [(0, "Nunca"), (10, "10 min"), (30, "30 min"), (60, "1 hora"), (1440, "1 día")];
+            let slides = state_c.borrow().config.wallpaper_slides.clone();
+            let minutes = slides.as_ref().map_or(0, |s| s.minutes);
+            let active = EVERY.iter().position(|(m, _)| *m == minutes);
+            col_c.append(&make_chips_row("Cambiar el fondo solo", &EVERY.map(|(_, name)| name), active, {
+                let (st, win) = (state_c.clone(), win_c.clone());
+                move |i| {
+                    let minutes = EVERY[i].0;
+                    let folder = st.borrow().config.wallpaper_slides.as_ref().map(|s| s.folder.clone());
+                    match folder {
+                        _ if minutes == 0 => {
+                            st.borrow_mut().config.wallpaper_slides = None;
+                            st.borrow().config.save();
+                        }
+                        Some(folder) => {
+                            st.borrow_mut().config.wallpaper_slides = Some(Slides { folder, minutes });
+                            st.borrow().config.save();
+                        }
+                        None => pick_slides_folder(&win, &st, minutes),
+                    }
+                }
+            }));
+            let folder = make_folder_row(&win_c, &state_c);
+            col_c.append(&folder);
 
             col_c.append(&make_switch_row(
                 "Mostrar títulos en pestañas abiertas (estilo Windows/Plasma)",
@@ -2179,6 +2205,69 @@ fn make_sub_label(text: &str) -> gtk4::Label {
     lbl.set_margin_top(10);
     lbl.set_margin_bottom(2);
     lbl
+}
+
+/// Options of which one is active, with their name on the left.
+fn make_chips_row(title: &str, options: &[&str], active: Option<usize>, on_pick: impl Fn(usize) + 'static) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let title = gtk4::Label::new(Some(title));
+    title.set_hexpand(true);
+    title.set_halign(gtk4::Align::Start);
+    row.append(&title);
+    let on_pick = Rc::new(on_pick);
+    for (i, name) in options.iter().enumerate() {
+        let chip = gtk4::Button::with_label(name);
+        chip.add_css_class("chip-btn");
+        if Some(i) == active {
+            chip.add_css_class("chip-selected");
+        }
+        let on_pick = on_pick.clone();
+        chip.connect_clicked(move |b| {
+            let mut other = b.parent().and_then(|p| p.first_child());
+            while let Some(o) = other {
+                o.remove_css_class("chip-selected");
+                other = o.next_sibling();
+            }
+            b.add_css_class("chip-selected");
+            on_pick(i);
+        });
+        row.append(&chip);
+    }
+    row
+}
+
+/// Asks for the folder with the wallpapers and shows the first one.
+fn pick_slides_folder(win: &gtk4::Window, state: &SharedState, minutes: u32) {
+    let dialog = gtk4::FileDialog::builder().title("Carpeta con los fondos").build();
+    let state = state.clone();
+    dialog.select_folder(Some(win), gtk4::gio::Cancellable::NONE, move |chosen| {
+        let Some(folder) = chosen.ok().and_then(|f| f.path()) else {
+            return;
+        };
+        let folder = folder.to_string_lossy().into_owned();
+        state.borrow_mut().config.wallpaper_slides = Some(Slides { folder, minutes });
+        state.borrow().config.save();
+        crate::slides::next(&state);
+    });
+}
+
+fn make_folder_row(win: &gtk4::Window, state: &SharedState) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let folder = state.borrow().config.wallpaper_slides.as_ref().map(|s| s.folder.clone());
+    let text = folder.map_or("Al elegir cada cuánto, te pregunto la carpeta".to_string(), |f| format!("Carpeta: {}", short_path(&f)));
+    let label = gtk4::Label::new(Some(&text));
+    label.add_css_class("settings-subtext");
+    label.set_hexpand(true);
+    label.set_halign(gtk4::Align::Start);
+    row.append(&label);
+    if let Some(s) = state.borrow().config.wallpaper_slides.clone() {
+        let change = gtk4::Button::with_label("Otra carpeta…");
+        change.add_css_class("chip-btn");
+        let (win, state) = (win.clone(), state.clone());
+        change.connect_clicked(move |_| pick_slides_folder(&win, &state, s.minutes));
+        row.append(&change);
+    }
+    row
 }
 
 fn make_switch_row<F: Fn(bool) + 'static>(label: &str, active: bool, on_toggle: F) -> gtk4::Box {

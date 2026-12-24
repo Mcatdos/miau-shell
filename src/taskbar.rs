@@ -1,9 +1,10 @@
 use crate::clipboard::ClipboardPopup;
 use crate::context_menu::{app_actions, ContextMenuEntry, GlassContextMenu};
+use crate::desktop_icons::item;
 use crate::disks::Disks;
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::icons::make_first_available_icon;
-use crate::liquid_glass::{DesktopWidgetKind, SectionMode};
+use crate::liquid_glass::{DesktopWidgetKind, DockVisibility, SectionMode};
 use crate::notifications::NotificationCenter;
 use crate::osd::Osd;
 use crate::overflow_drawer::OverflowDrawer;
@@ -16,6 +17,7 @@ use crate::sys_control::{self, TrayStatusSummary};
 use crate::tray::{make_tray_icon_widget, TrayItem, TrayManager};
 use crate::window_preview::WindowPreviewPopup;
 use crate::windows::OpenWindow;
+use crate::workspaces::Pager;
 use chrono::Local;
 use gtk4::gdk;
 use gtk4::glib;
@@ -41,6 +43,7 @@ pub fn build_taskbar(
     disks: Disks,
     phones: Phones,
     osd: Osd,
+    pager: Pager,
     on_toggle_launcher: Rc<dyn Fn()>,
     on_open_widgets: Rc<dyn Fn()>,
     on_open_settings: Rc<dyn Fn()>,
@@ -123,6 +126,7 @@ pub fn build_taskbar(
         let win_p = win.clone();
         let cb_widgets = on_open_widgets.clone();
         let cb_settings = on_open_settings.clone();
+        let pager = pager.clone();
         panel_rc.connect_pressed(move |_, _, x, _| {
             let (sw, sh, mb, titles) = {
                 let st = st_p.borrow();
@@ -139,7 +143,7 @@ pub fn build_taskbar(
             let sx = dock_left + (x as i32) - 120;
             let sy = sh - mb - dock_h - 10;
 
-            let entries = vec![
+            let mut entries = vec![
                 ContextMenuEntry::Header {
                     icon: "configure".into(),
                     title: "Barra de tareas".into(),
@@ -211,6 +215,15 @@ pub fn build_taskbar(
                     },
                 },
             ];
+            entries.push(ContextMenuEntry::Separator);
+            {
+                let pager = pager.clone();
+                entries.push(item("list-add", "Agregar escritorio virtual", move || pager.add()));
+            }
+            if pager.now().list.len() > 1 {
+                let pager = pager.clone();
+                entries.push(item("list-remove", "Quitar el último escritorio", move || pager.remove_last()));
+            }
             menu_p.show_at(sx, sy, true, entries);
         });
         bar.add_controller(panel_rc);
@@ -1033,6 +1046,43 @@ pub fn build_taskbar(
         });
     }
     bar.append(&widgets_btn);
+
+    // Virtual desktops, if there is more than one
+    let pager_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+    pager_box.add_css_class("dock-pager");
+    pager_box.set_valign(gtk4::Align::Center);
+    {
+        let (row, p) = (pager_box.clone(), pager.clone());
+        let sync = move || {
+            let now = p.now();
+            while let Some(c) = row.first_child() {
+                row.remove(&c);
+            }
+            row.set_visible(now.list.len() > 1);
+            for (i, (id, name)) in now.list.iter().enumerate().filter(|_| now.list.len() > 1) {
+                let b = gtk4::Button::with_label(&(i + 1).to_string());
+                b.add_css_class("dock-desk");
+                if *id == now.current {
+                    b.add_css_class("dock-desk-on");
+                }
+                b.set_tooltip_text(Some(name));
+                let (p, id) = (p.clone(), id.clone());
+                b.connect_clicked(move |_| p.go(&id));
+                row.append(&b);
+            }
+        };
+        sync();
+        pager.connect_changed(sync);
+        let wheel = gtk4::EventControllerScroll::new(
+            gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::DISCRETE,
+        );
+        wheel.connect_scroll(move |_, _, dy| {
+            pager.step(if dy > 0.0 { 1 } else { -1 });
+            glib::Propagation::Stop
+        });
+        pager_box.add_controller(wheel);
+    }
+    bar.append(&pager_box);
 
     // 4. Live Clock
     let clock_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -2373,6 +2423,8 @@ pub fn build_taskbar(
     apply_layout();
     rebuild_tasks();
 
+    follow_visibility(&win, app, &state);
+
     // Register reactive callbacks
     {
         let glass_c = glass.clone();
@@ -2503,6 +2555,116 @@ fn compute_dock_anchor(
     let sx = dock_left + btn_x - 130;
     let sy = sh - mb - dock_h - 10;
     (sx, sy)
+}
+
+/// Hides the taskbar until the pointer touches the edge of the screen, or lets the windows cover it,
+/// as the user prefers.
+fn follow_visibility(win: &gtk4::ApplicationWindow, app: &gtk4::Application, state: &SharedState) {
+    if !gtk4_layer_shell::is_supported() {
+        return;
+    }
+    // A thin strip on the edge that waits for the pointer. Below the full screen windows: a game should
+    // not bring the taskbar out
+    let edge = gtk4::Window::builder().application(app).title("MiauShell Borde").decorated(false).build();
+    edge.add_css_class("transparent-window");
+    edge.init_layer_shell();
+    edge.set_monitor(win.monitor().as_ref());
+    edge.set_namespace(Some("miau-edge"));
+    edge.set_layer(Layer::Top);
+    for side in [Edge::Bottom, Edge::Left, Edge::Right] {
+        edge.set_anchor(side, true);
+    }
+    edge.set_exclusive_zone(-1);
+    edge.set_keyboard_mode(KeyboardMode::None);
+    let strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    strip.set_size_request(-1, 3);
+    strip.add_css_class("launcher-click-catcher");
+    edge.set_child(Some(&strip));
+
+    let over = Rc::new(Cell::new(false));
+    let turn = Rc::new(Cell::new(0u32));
+    let hide_later: Rc<dyn Fn()> = {
+        let (win, state, over, turn) = (win.clone(), state.clone(), over.clone(), turn.clone());
+        Rc::new(move || {
+            let mine = turn.get().wrapping_add(1);
+            turn.set(mine);
+            let (win, state, over, turn) = (win.clone(), state.clone(), over.clone(), turn.clone());
+            glib::timeout_add_local(Duration::from_millis(700), move || {
+                let hidden = state.borrow().config.dock_visibility == DockVisibility::Hidden;
+                if turn.get() != mine || !hidden {
+                    return glib::ControlFlow::Break;
+                }
+                // Panels and menus come out of it: it stays as long as they do
+                let panels = |w: &gtk4::Window| {
+                    let passing = matches!(w.title().as_deref(), Some("MiauShell OSD" | "MiauShell Notification"));
+                    w.is_visible() && w.is_layer_window() && w.layer() == Layer::Overlay && !passing
+                };
+                let busy = over.get() || win.application().is_some_and(|a| a.windows().iter().any(panels));
+                if busy {
+                    return glib::ControlFlow::Continue;
+                }
+                win.set_opacity(0.0);
+                win.set_visible(false);
+                glib::ControlFlow::Break
+            });
+        })
+    };
+    {
+        // The pointer goes from the strip to the taskbar, and may stay in the strip
+        let (win, o) = (win.clone(), over.clone());
+        let pointer = gtk4::EventControllerMotion::new();
+        pointer.connect_enter(move |_, _, _| {
+            o.set(true);
+            win.set_opacity(1.0);
+            win.set_visible(true);
+        });
+        let (o, hide_later) = (over.clone(), hide_later.clone());
+        pointer.connect_leave(move |_| {
+            o.set(false);
+            hide_later();
+        });
+        edge.add_controller(pointer);
+    }
+    {
+        let pointer = gtk4::EventControllerMotion::new();
+        let o = over.clone();
+        pointer.connect_enter(move |_, _, _| o.set(true));
+        let hide_later = hide_later.clone();
+        pointer.connect_leave(move |_| {
+            over.set(false);
+            hide_later();
+        });
+        win.add_controller(pointer);
+    }
+    let last = Cell::new(None);
+    let apply: Rc<dyn Fn()> = {
+        let (win, edge, state) = (win.clone(), edge.clone(), state.clone());
+        Rc::new(move || {
+            let how = state.borrow().config.dock_visibility;
+            if last.replace(Some(how)) == Some(how) {
+                return;
+            }
+            match how {
+                DockVisibility::Always => win.auto_exclusive_zone_enable(),
+                _ => win.set_exclusive_zone(0),
+            }
+            edge.set_visible(how == DockVisibility::Hidden);
+            win.set_opacity(1.0);
+            win.set_visible(true);
+            if how == DockVisibility::Hidden {
+                hide_later();
+            }
+        })
+    };
+    apply();
+    let mut st = state.borrow_mut();
+    st.on_layout_change.push(apply);
+    st.on_monitor_change.push(Rc::new(move |mon| {
+        let shown = edge.is_visible();
+        edge.set_visible(false);
+        edge.set_monitor(Some(mon));
+        edge.set_visible(shown);
+    }));
 }
 
 /// Counter and progress over the icon of an application.

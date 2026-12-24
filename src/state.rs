@@ -109,6 +109,7 @@ pub struct AppState {
     /// Volume, network, energy... may have changed.
     pub on_status_change: Vec<Rc<dyn Fn()>>,
     pub on_marks_change: Vec<Rc<dyn Fn()>>,
+    pub on_weather_change: Vec<Rc<dyn Fn()>>,
     /// Counters and progress of applications, by the name of their `.desktop`.
     pub task_marks: std::collections::HashMap<String, crate::jobs::TaskMark>,
     /// Does the same as a click on that application of the taskbar, counting from 0.
@@ -200,6 +201,7 @@ impl AppState {
             press_task: None,
             task_marks: Default::default(),
             on_marks_change: Vec::new(),
+            on_weather_change: Vec::new(),
         }))
     }
 
@@ -290,6 +292,24 @@ impl AppState {
                 wall.as_deref(),
             ));
         }
+        self.follow_wallpaper_colors();
+        self.visual_version += 1;
+        self.wallpaper_version += 1;
+        trim_heap();
+    }
+
+    /// Puts a wallpaper that has already been read.
+    pub fn show_wallpaper(&mut self, path: String, picture: Arc<BackdropPyramid>) {
+        let own = self.primary_connector.clone().filter(|c| self.config.monitor_wallpapers.contains_key(c));
+        match own {
+            Some(c) => {
+                self.config.monitor_wallpapers.insert(c, path);
+            }
+            None => self.config.custom_wallpaper = Some(path),
+        }
+        self.config.save();
+        self.backdrop = picture;
+        self.disp_cache.clear();
         self.follow_wallpaper_colors();
         self.visual_version += 1;
         self.wallpaper_version += 1;
@@ -539,6 +559,14 @@ pub fn notify_status_change(state: &SharedState) {
 
 pub fn notify_marks_change(state: &SharedState) {
     let callbacks = state.borrow().on_marks_change.clone();
+    for cb in callbacks {
+        cb();
+    }
+}
+
+/// The user chose another city.
+pub fn notify_weather_change(state: &SharedState) {
+    let callbacks = state.borrow().on_weather_change.clone();
     for cb in callbacks {
         cb();
     }

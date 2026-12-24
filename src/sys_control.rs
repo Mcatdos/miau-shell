@@ -1325,11 +1325,11 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
     }
     let (net_icon, net_tooltip) = match (eth_conn, wifi_conn) {
         (Some(e), Some(w)) => (
-            "network-wired-symbolic".into(),
+            "network-wired-activated-symbolic".into(),
             format!("Internet: Ethernet ({e}) + Wi-Fi ({w})"),
         ),
         (Some(e), None) => (
-            "network-wired-symbolic".into(),
+            "network-wired-activated-symbolic".into(),
             format!("Ethernet: {e}"),
         ),
         (None, Some(w)) => (

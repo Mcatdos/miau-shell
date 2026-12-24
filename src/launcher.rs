@@ -46,6 +46,8 @@ pub struct Launcher {
     searched: Rc<RefCell<String>>,
     /// The arrow keys are choosing an application.
     walking: Rc<Cell<bool>>,
+    /// Result of the operation written in the search box.
+    sum: gtk4::Button,
 }
 
 impl Launcher {
@@ -75,6 +77,11 @@ impl Launcher {
         search.set_placeholder_text(Some("Buscar una aplicación"));
         search.set_search_delay(60);
         root.append(&search);
+        let sum = gtk4::Button::with_label("");
+        sum.add_css_class("launcher-sum");
+        sum.set_tooltip_text(Some("Copiar el resultado"));
+        sum.set_visible(false);
+        root.append(&sum);
 
         let popup = Popup::new(
             app,
@@ -105,7 +112,12 @@ impl Launcher {
             tabs: ui::hbox(0),
             searched: Rc::default(),
             walking: Rc::new(Cell::new(false)),
+            sum: sum.clone(),
         };
+        {
+            let me = me.clone();
+            sum.connect_clicked(move |_| me.copy_sum());
+        }
         me.tabs.append(&me.category_bar());
         root.append(&sideways(&me.tabs));
         me.grid.set_actions(me.tile_actions());
@@ -156,6 +168,9 @@ impl Launcher {
                 // `search-changed` comes a bit later: use what is written right now
                 if *me.searched.borrow() != me.search.text() {
                     me.refresh(false);
+                }
+                if me.sum.is_visible() && !me.walking.get() {
+                    return me.copy_sum();
                 }
                 me.launch(me.grid.selected().unwrap_or(0));
             });
@@ -314,6 +329,11 @@ impl Launcher {
         let query = self.search.text().to_string();
         *self.searched.borrow_mut() = query.clone();
         let searching = !query.trim().is_empty();
+        let sum = crate::calc::answer(&query);
+        self.sum.set_visible(sum.is_some());
+        if let Some(r) = &sum {
+            self.sum.set_label(&format!("= {r}"));
+        }
         let category = self.category.get();
         let s = self.state.borrow();
         let (sort, total) = (s.config.launcher_sort, s.apps.len());
@@ -346,6 +366,7 @@ impl Launcher {
         let list: Vec<usize> = list.into_iter().map(|(_, i)| i).collect();
         drop(s);
         self.detail.set_text(&match list.len() {
+            0 if sum.is_some() => "Enter copia el resultado".to_string(),
             0 => "Nada coincide".to_string(),
             n if elsewhere => format!("Nada en {} · {n} en otras categorías", category.short_label()),
             n if n == total => format!("{n} instaladas"),
@@ -362,6 +383,14 @@ impl Launcher {
         }
         // What Enter would open
         self.grid.select(searching.then_some(0));
+    }
+
+    fn copy_sum(&self) {
+        let text = self.sum.label().unwrap_or_default();
+        // Without the commas of the thousands, to paste it anywhere
+        let plain = text.trim_start_matches("= ").replace(',', "");
+        self.sum.clipboard().set_text(&plain);
+        self.detail.set_text("Resultado copiado");
     }
 
     fn category_bar(&self) -> gtk4::Box {
