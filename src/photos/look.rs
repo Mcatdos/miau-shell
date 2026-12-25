@@ -400,9 +400,18 @@ pub fn ask(win: &gtk4::Window, title: &str, content: &impl IsA<gtk4::Widget>, ye
         });
     }
     let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
-        let d = d.downgrade();
+        let (d, ok) = (d.downgrade(), ok.downgrade());
         keys.connect_key_pressed(move |_, key, _, _| {
+            // Also from what does not pass it on, like the options. A button in focus answers by itself
+            let on_button = d.upgrade().and_then(|d| gtk4::prelude::GtkWindowExt::focus(&d)).is_some_and(|f| f.is::<gtk4::Button>());
+            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) && !on_button {
+                if let Some(ok) = ok.upgrade() {
+                    ok.emit_clicked();
+                }
+                return gtk4::glib::Propagation::Stop;
+            }
             if key == gdk::Key::Escape {
                 if let Some(d) = d.upgrade() {
                     d.close();

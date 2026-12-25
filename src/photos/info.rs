@@ -22,6 +22,7 @@ struct Inner {
     graph: gtk4::DrawingArea,
     colors: RefCell<Option<Box<[[u32; 256]; 4]>>>,
     file: RefCell<Option<PathBuf>>,
+    new_tag: RefCell<Option<gtk4::Entry>>,
 }
 
 #[derive(Clone)]
@@ -60,6 +61,7 @@ impl Info {
             graph: gtk4::DrawingArea::new(),
             colors: RefCell::default(),
             file: RefCell::default(),
+            new_tag: RefCell::default(),
         }));
         type Act = fn(&Window, PathBuf);
         let acts: [(&str, &str, Act); 4] = [
@@ -228,10 +230,18 @@ impl Info {
                     return me.0.win.toast("Este disco no puede guardar etiquetas");
                 }
                 let (me, path) = (me.clone(), path.clone());
-                glib::idle_add_local_once(move || me.show_notes(&path));
+                glib::idle_add_local_once(move || {
+                    me.show_notes(&path);
+                    // To write the next one. Without the keyboard, the letters would be shortcuts
+                    let field = me.0.new_tag.borrow().clone();
+                    if let Some(f) = field {
+                        f.grab_focus();
+                    }
+                });
             });
         }
         i.notes.append(&add);
+        *i.new_tag.borrow_mut() = Some(add);
         i.notes.append(&look::text("Comentario", "info-name"));
         let note = gtk4::Entry::new();
         note.set_placeholder_text(Some("Escribe algo sobre ella…"));

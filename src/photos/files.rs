@@ -101,7 +101,13 @@ pub fn sort(items: &mut [Item], order: Order, backwards: bool) {
 pub fn list(folder: &Path, inside: bool) -> Vec<Item> {
     let mut out = Vec::new();
     let mut pending = vec![(folder.to_path_buf(), 0)];
+    let mut seen = 0;
     while let Some((dir, depth)) = pending.pop() {
+        // Somebody may choose the whole disk
+        seen += 1;
+        if seen > 20_000 || ["/proc", "/sys", "/dev"].iter().any(|d| dir == Path::new(d)) {
+            continue;
+        }
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             if e.file_name().to_string_lossy().starts_with('.') {
                 continue;
