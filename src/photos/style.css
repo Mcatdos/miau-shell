@@ -1,0 +1,154 @@
+window.photos { --knob: color-mix(in srgb, var(--panel) 80%, var(--ink)); background-color: var(--ground); color: var(--ink); }
+window.photos.csd { border-radius: 9px; box-shadow: 0 6px 26px rgba(0,0,0,.5), 0 0 0 1px rgba(255,255,255,.09); }
+window.photos.csd.maximized, window.photos.csd.tiled, window.photos.csd.fullscreen { border-radius: 0; box-shadow: none; }
+* { outline-width: 0; text-shadow: none; -gtk-icon-shadow: none; }
+label { color: inherit; }
+label.dim { opacity: .62; }
+button { background: none; border: none; box-shadow: none; color: var(--ink); min-width: 0; min-height: 0; padding: 0; margin: 0; border-radius: 5px; font-weight: normal; transition: background-color 90ms; }
+button:focus-visible { box-shadow: inset 0 0 0 2px var(--ink); }
+button:disabled { opacity: .38; }
+
+.head { min-height: 46px; padding: 0 0 0 8px; }
+.head .title { font-size: 12.5px; font-weight: normal; }
+button.tool { min-width: 38px; min-height: 34px; margin: 0 1px; }
+button.tool:hover, button.wide:hover, button.soft:hover { background-color: color-mix(in srgb, var(--ink) 9%, transparent); }
+button.tool:active { background-color: color-mix(in srgb, var(--ink) 5%, transparent); }
+button.tool.on { color: var(--accent); }
+button.wide { min-height: 34px; padding: 0 12px; }
+button.soft { min-height: 32px; padding: 0 12px; background-color: color-mix(in srgb, var(--ink) 7%, transparent); }
+button.main { min-height: 32px; padding: 0 16px; background-color: var(--accent); color: var(--on); }
+button.main:hover { background-color: color-mix(in srgb, var(--accent) 88%, var(--ink)); }
+button.plain { min-height: 32px; padding: 0 16px; background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+button.plain:hover { background-color: color-mix(in srgb, var(--ink) 13%, transparent); }
+button.pill { border-radius: 99px; min-height: 36px; padding: 0 16px; background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+button.pill:hover { background-color: color-mix(in srgb, var(--ink) 14%, transparent); }
+button.pill.main { background-color: var(--accent); }
+button.pill.round { padding: 0; min-width: 36px; }
+button.pill.on { box-shadow: inset 0 0 0 1.5px var(--accent); }
+button.win { min-width: 46px; min-height: 46px; border-radius: 0; }
+button.win:hover { background-color: color-mix(in srgb, var(--ink) 10%, transparent); }
+button.win.close:hover { background-color: #c42b1c; color: #fff; }
+window.photos.csd button.win.close { border-top-right-radius: 9px; }
+window.photos.csd.maximized button.win.close, window.photos.csd.tiled button.win.close { border-top-right-radius: 0; }
+
+.foot { min-height: 40px; padding: 0 8px; background-color: color-mix(in srgb, var(--ink) 3%, transparent); font-size: 12px; }
+.foot button.tool { min-width: 34px; min-height: 30px; }
+.foot .fact { padding: 0 10px; }
+.foot .percent { min-width: 74px; min-height: 28px; padding: 0 8px; background-color: color-mix(in srgb, var(--ink) 6%, transparent); }
+.foot .percent:hover { background-color: color-mix(in srgb, var(--ink) 11%, transparent); }
+
+separator.thin { background-color: color-mix(in srgb, var(--ink) 11%, transparent); min-width: 1px; min-height: 1px; margin: 0; }
+separator.thin.vertical { min-height: 18px; margin: 0 6px; }
+
+scale { padding: 0; min-height: 22px; min-width: 60px; margin: 0; }
+scale trough { min-height: 4px; border-radius: 9px; border: none; background: color-mix(in srgb, var(--ink) 45%, transparent); box-shadow: none; outline: none; }
+scale highlight { min-height: 4px; min-width: 0; margin: 0; padding: 0; border-radius: 9px; background: var(--accent); border: none; box-shadow: none; }
+scale slider { min-width: 20px; min-height: 20px; margin: -8px; padding: 0; border: none; border-radius: 99px; background: radial-gradient(circle, var(--accent) 48%, var(--knob) 54%); box-shadow: 0 1px 3px rgba(0,0,0,.35); }
+scale slider:hover { background: radial-gradient(circle, var(--accent) 58%, var(--knob) 64%); }
+scale marks { color: color-mix(in srgb, var(--ink) 45%, transparent); }
+scale mark indicator { min-width: 1px; min-height: 4px; background: currentColor; }
+
+switch { min-width: 40px; min-height: 20px; border-radius: 99px; padding: 0; margin: 0; background: none; border: 1px solid color-mix(in srgb, var(--ink) 60%, transparent); box-shadow: none; }
+switch:checked { background: var(--accent); border-color: var(--accent); }
+switch slider { min-width: 12px; min-height: 12px; margin: 3px; border-radius: 99px; background: color-mix(in srgb, var(--ink) 80%, transparent); border: none; box-shadow: none; }
+switch:checked slider { background: var(--on); }
+switch image { opacity: 0; }
+
+entry, spinbutton, textview { background-color: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); caret-color: var(--ink); border: 1px solid color-mix(in srgb, var(--ink) 9%, transparent); border-bottom-color: color-mix(in srgb, var(--ink) 45%, transparent); border-radius: 5px; box-shadow: none; min-height: 30px; padding: 0 8px; }
+entry:focus-within, spinbutton:focus-within, textview:focus-within { border-bottom-color: var(--accent); box-shadow: inset 0 -1px var(--accent); }
+textview { padding: 8px; }
+textview text { background: none; color: var(--ink); }
+spinbutton button { min-width: 24px; border-radius: 4px; }
+entry.find { border-radius: 99px; min-height: 32px; padding: 0 14px; border-color: transparent; min-width: 230px; }
+entry > text, spinbutton > text { color: var(--ink); background: none; border: none; box-shadow: none; min-width: 30px; padding: 0; }
+entry selection, textview selection { background-color: var(--accent); color: var(--on); }
+dropdown > button { min-height: 30px; padding: 0 8px; background-color: color-mix(in srgb, var(--ink) 7%, transparent); }
+
+.panel { background-color: var(--panel); border-radius: 8px; border: 1px solid color-mix(in srgb, var(--ink) 6%, transparent); margin: 2px 10px 10px 0; }
+.panel .panel-head { padding: 10px 10px 10px 16px; font-size: 14.5px; border-bottom: 1px solid color-mix(in srgb, var(--ink) 8%, transparent); }
+.panel .inside { padding: 12px 16px; }
+button.tall { padding: 8px 4px; font-size: 11px; }
+button.tall:hover { background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+button.tall.on { box-shadow: inset 0 0 0 1.5px var(--accent); background-color: color-mix(in srgb, var(--ink) 6%, transparent); }
+.info-name { font-size: 12.5px; }
+.info-value { font-size: 12px; opacity: .72; }
+.info-link { font-size: 12px; color: var(--accent); }
+button.star { padding: 2px; }
+button.star.on { color: #ffc83d; }
+.chip { border-radius: 99px; padding: 3px 5px 3px 11px; font-size: 11.5px; background-color: color-mix(in srgb, var(--ink) 9%, transparent); }
+.histogram { border-radius: 6px; background-color: color-mix(in srgb, var(--ink) 5%, transparent); }
+
+button.tab { padding: 10px 2px 8px; border-radius: 6px; font-size: 11.5px; }
+button.tab:hover { background-color: color-mix(in srgb, var(--ink) 7%, transparent); }
+button.tab .mark { min-height: 3px; min-width: 18px; border-radius: 9px; background: none; }
+button.tab.on .mark { background-color: var(--accent); }
+.fold { background-color: color-mix(in srgb, var(--ink) 4%, transparent); border-radius: 6px; }
+button.fold-head { padding: 9px 12px; }
+button.fold-head:hover { background-color: color-mix(in srgb, var(--ink) 5%, transparent); }
+.fold-body { padding: 4px 12px 12px; }
+.dial { padding: 5px 0; }
+.dial-name { font-size: 12.5px; }
+.dial-number { font-size: 12px; opacity: .8; }
+.switch-row { padding: 5px 0; }
+.tip { font-size: 11.5px; opacity: .65; }
+button.look { padding: 4px; border-radius: 7px; font-size: 11px; }
+button.look:hover { background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+button.look.on { box-shadow: inset 0 0 0 2px var(--accent); }
+button.color { min-width: 26px; min-height: 26px; border-radius: 99px; padding: 0; }
+button.color.on { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+
+popover.menu > contents { background-color: var(--menu); color: var(--ink); border-radius: 8px; padding: 4px; border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent); box-shadow: 0 6px 18px rgba(0,0,0,.35); }
+popover.menu .menu-row { padding: 6px 12px; min-width: 190px; font-size: 12.5px; }
+popover.menu .menu-row:hover { background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+.menu-keys { font-size: 11px; opacity: .55; }
+.menu-title { font-size: 11px; opacity: .6; padding: 6px 12px 3px; }
+tooltip, tooltip.background { border-radius: 6px; background-color: #2b2d33; color: #fff; border: 1px solid rgba(255,255,255,.14); box-shadow: none; font-size: 11.5px; }
+tooltip label { color: #fff; }
+
+.ask-body { padding: 22px; min-width: 330px; }
+.ask-title { font-size: 17px; font-weight: 600; }
+.toast { background-color: var(--menu); color: var(--ink); border-radius: 8px; padding: 9px 10px 9px 16px; border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent); box-shadow: 0 5px 16px rgba(0,0,0,.35); font-size: 12.5px; }
+.toast button { padding: 4px 10px; color: var(--accent); }
+.toast button:hover { background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+
+.rail { padding: 8px 6px; }
+.rail button { min-width: 40px; min-height: 36px; margin: 1px 0; border-left: 3px solid transparent; }
+.rail button:hover { background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+.rail button.on { color: var(--accent); box-shadow: inset 3px 0 var(--accent); }
+.gallery-title { font-size: 27px; font-weight: 700; }
+.years { font-size: 11px; padding: 4px; }
+.years button { padding: 5px 6px; opacity: .7; }
+.years button:hover, .years button.on { opacity: 1; }
+.years button.on { box-shadow: inset 0 -2px var(--accent); border-radius: 0; }
+button.place { padding: 10px 14px; background-color: color-mix(in srgb, var(--ink) 5%, transparent); border: 1px solid color-mix(in srgb, var(--ink) 6%, transparent); border-radius: 8px; font-size: 12.5px; }
+button.place:hover { background-color: color-mix(in srgb, var(--ink) 9%, transparent); }
+.crumbs button { padding: 5px 8px; font-size: 12.5px; }
+.crumbs button:hover { background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+.nothing { font-size: 15px; opacity: .65; }
+.chosen { background-color: var(--panel); border-radius: 10px; padding: 5px 8px 5px 16px; border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent); box-shadow: 0 5px 18px rgba(0,0,0,.4); font-size: 12.5px; }
+
+scrolledwindow { background: none; border: none; box-shadow: none; }
+scrolledwindow undershoot, scrolledwindow overshoot, scrolledwindow junction { background: none; box-shadow: none; }
+scrollbar { background: none; border: none; }
+scrollbar trough { background: none; border: none; }
+scrollbar slider { min-width: 4px; min-height: 30px; border-radius: 9px; border: 3px solid transparent; background: color-mix(in srgb, var(--ink) 38%, transparent); background-clip: padding-box; margin: 0; }
+scrollbar:hover slider { min-width: 6px; }
+
+.dark-stage { background-color: #000; }
+.light-stage { background-color: #fff; }
+button.turn { min-width: 40px; min-height: 40px; border-radius: 99px; margin: 0 14px; background-color: color-mix(in srgb, var(--menu) 82%, transparent); opacity: 0; transition: opacity 140ms; }
+button.turn.seen { opacity: .92; }
+button.turn:hover { background-color: var(--menu); opacity: 1; }
+.over { background-color: color-mix(in srgb, var(--menu) 90%, transparent); border-radius: 10px; padding: 4px 6px; border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent); }
+
+checkbutton { padding: 4px 0; font-size: 12.5px; }
+checkbutton check, checkbutton radio { min-width: 16px; min-height: 16px; margin-right: 10px; border-radius: 4px; background: none; border: 1.5px solid color-mix(in srgb, var(--ink) 55%, transparent); box-shadow: none; -gtk-icon-source: none; }
+checkbutton radio { border-radius: 99px; }
+checkbutton check:checked, checkbutton radio:checked { border-color: var(--accent); background: radial-gradient(circle, var(--on) 28%, var(--accent) 36%); }
+video { background: #000; }
+video controls { background: rgba(22,23,28,.82); color: #fff; border-radius: 9px; margin: 10px 70px; padding: 3px 10px; font-size: 12px; }
+video controls button { min-width: 34px; min-height: 32px; color: #fff; }
+video controls button:hover { background-color: rgba(255,255,255,.12); }
+video controls scale { margin: 0 8px; }
+video controls scale trough { background: rgba(255,255,255,.35); }
+video image.osd, video .osd.circular { background: rgba(22,23,28,.7); color: #fff; border-radius: 99px; padding: 16px; min-width: 32px; min-height: 32px; }

@@ -88,6 +88,23 @@ pub fn next(state: &SharedState) {
     });
 }
 
+/// Puts one in particular. The ones that change by themselves stop.
+pub fn put(state: &SharedState, path: String) {
+    let (w, h) = {
+        let mut s = state.borrow_mut();
+        s.config.wallpaper_slides = None;
+        (s.screen_w, s.screen_h)
+    };
+    let state = state.clone();
+    glib::spawn_future_local(async move {
+        let file = path.clone();
+        if let Ok(picture) = gio::spawn_blocking(move || Arc::new(BackdropPyramid::load_for_screen(w, h, Some(&file)))).await {
+            state.borrow_mut().show_wallpaper(path, picture);
+            notify_visual_change(&state);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

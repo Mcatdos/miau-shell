@@ -1,0 +1,159 @@
+//! Pictures: a viewer, a gallery and an editor. They run in their own process, `miau-shell fotos`, so that
+//! the shell does not carry their memory: everything goes away when the window closes.
+
+mod acts;
+mod decode;
+mod editor;
+mod files;
+mod gallery;
+mod grid;
+mod heal;
+mod icons;
+mod info;
+mod look;
+mod marks;
+mod meta;
+mod pixels;
+mod save;
+mod shape;
+mod strip;
+mod thumbs;
+mod view;
+mod viewer;
+mod window;
+
+use gtk4::prelude::*;
+use gtk4::{gio, glib};
+use std::path::{Path, PathBuf};
+
+pub const APP_ID: &str = "dev.obed.MiauFotos";
+/// First argument of the program.
+pub const WORD: &str = "fotos";
+const EDIT: &str = "--editar";
+
+const ICON: &str = include_str!("fotos.svg");
+
+/// What it can open, as the system names it.
+const TYPES: &str = "image/png;image/jpeg;image/gif;image/webp;image/avif;image/heif;image/jxl;image/bmp;image/tiff;image/svg+xml;\
+image/svg+xml-compressed;image/x-icon;image/vnd.microsoft.icon;image/x-tga;image/x-portable-bitmap;image/x-portable-graymap;image/x-portable-pixmap;\
+image/x-portable-anymap;image/qoi;image/vnd.radiance;image/vnd.adobe.photoshop;image/x-psd;image/openraster;application/x-krita;image/x-xcf;\
+image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-adobe-dng;image/x-fuji-raf;image/x-panasonic-rw2;image/x-olympus-orf;";
+
+/// `miau-shell fotos [--editar] [files or folder]`
+pub fn run(args: Vec<std::ffi::OsString>) {
+    crate::state::draw_everything_with_gpu();
+    crate::state::use_dialogs_of_the_desktop();
+    glib::set_prgname(Some(APP_ID));
+    glib::set_application_name("Fotos");
+    let edit = args.iter().any(|a| a == EDIT);
+    let paths: Vec<PathBuf> = args.iter().filter(|a| *a != EDIT).filter_map(|a| gio::File::for_commandline_arg(a).path()).collect();
+    // Each window is a process: closing it gives everything back
+    let app = gtk4::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.connect_activate(move |app| {
+        if app.active_window().is_some() {
+            return;
+        }
+        crate::icons::apply_kde_icon_theme();
+        look::load_style();
+        let win = window::Window::new(app);
+        match &paths[..] {
+            [one] if edit && one.is_file() => {
+                win.show_viewer();
+                win.edit(one, true);
+            }
+            _ => win.open(&paths),
+        }
+        win.win().present();
+        offer(&win, !paths.is_empty());
+    });
+    app.run_with_args::<&str>(&[]);
+}
+
+/// Opens it from the shell.
+pub fn open(files: &[&Path], edit: bool) {
+    let program = own_path();
+    let mut args = vec![WORD.to_string()];
+    if edit {
+        args.push(EDIT.into());
+    }
+    args.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+    crate::apps::run_command(&program.to_string_lossy(), &args.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// Where this program is, also after an update has replaced it.
+fn own_path() -> PathBuf {
+    let path = std::env::current_exe().unwrap_or_else(|_| "miau-shell".into());
+    PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+}
+
+fn entry_file() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("applications").join(format!("{APP_ID}.desktop")))
+}
+
+/// Puts it among the applications, with its icon. Only writes when something is different.
+pub fn install() {
+    let Some((entry, data)) = entry_file().zip(dirs::data_dir()) else { return };
+    let program = own_path().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Fotos\nGenericName=Visor de imágenes\nComment=Ver, ordenar y editar imágenes\nExec=\"{program}\" {WORD} %F\nIcon={APP_ID}\n\
+         Terminal=false\nCategories=Graphics;Viewer;Photography;GTK;\nKeywords=imagen;foto;galería;visor;editar;recortar;gwenview;photos;picture;\nStartupWMClass={APP_ID}\nMimeType={TYPES}\n\
+         Actions=edit;\n\n[Desktop Action edit]\nName=Editar imagen\nIcon=document-edit\nExec=\"{program}\" {WORD} {EDIT} %f\n"
+    );
+    let put = |file: PathBuf, text: &str| {
+        if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
+            return;
+        }
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, text);
+    };
+    put(data.join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg")), ICON);
+    put(entry, &text);
+}
+
+const MAIN_TYPES: [&str; 12] = [
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/heif", "image/jxl", "image/bmp", "image/tiff", "image/svg+xml",
+    "image/vnd.adobe.photoshop", "application/x-krita",
+];
+
+/// Whether the system opens pictures with this.
+pub fn is_usual() -> bool {
+    gio::AppInfo::default_for_type("image/png", false).and_then(|a| a.id()).is_some_and(|id| id == format!("{APP_ID}.desktop"))
+}
+
+pub fn set_usual(on: bool) {
+    let ours = gio::AppInfo::all().into_iter().find(|a| a.id().is_some_and(|id| id == format!("{APP_ID}.desktop")));
+    let Some(ours) = ours else { return };
+    for kind in MAIN_TYPES {
+        if on {
+            let _ = ours.set_as_default_for_type(kind);
+            continue;
+        }
+        // Back to the one there was
+        let own = format!("{APP_ID}.desktop");
+        if gio::AppInfo::default_for_type(kind, false).and_then(|a| a.id()).is_some_and(|id| id == own) {
+            let other = gio::AppInfo::recommended_for_type(kind).into_iter().find(|a| a.id().is_some_and(|id| id != own));
+            if let Some(o) = other {
+                let _ = o.set_as_default_for_type(kind);
+            }
+        }
+    }
+}
+
+/// Once, whether to always open pictures with this.
+fn offer(win: &window::Window, with_files: bool) {
+    if !with_files || win.settings().asked || is_usual() {
+        return;
+    }
+    let win = win.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+        win.change_settings(|s| s.asked = true);
+        let again = win.clone();
+        win.toast_with(
+            "¿Abrir siempre las imágenes con Fotos?",
+            Some(("Sí, siempre", Box::new(move || {
+                set_usual(true);
+                again.toast("Listo. Se cambia en la galería → Configuración");
+            }))),
+        );
+    });
+}

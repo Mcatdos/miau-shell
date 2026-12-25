@@ -54,6 +54,12 @@ pub fn follow(state: &SharedState) {
     std::mem::forget(monitor);
 }
 
+/// Family and size, as GTK writes it.
+pub fn system_font() -> Option<String> {
+    let text = std::fs::read_to_string(dirs::config_dir()?.join("kdeglobals")).ok()?;
+    font_in(&text).map(|f| format!("{} {}", f.family, f.points))
+}
+
 fn apply(font: Option<&Font>) {
     PROVIDER.with_borrow_mut(|slot| {
         let provider = slot.get_or_insert_with(|| {

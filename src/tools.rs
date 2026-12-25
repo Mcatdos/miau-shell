@@ -471,7 +471,7 @@ pub fn tell_file(notifs: &NotificationCenter, osd: &Osd, mut notice: Notice, fil
     let mut add = |id: &str, text: &str| notice.actions.push((id.into(), text.into()));
     add("default", "");
     add("copy", "Copiar");
-    if kind == FileKind::Picture && has("spectacle") {
+    if kind == FileKind::Picture {
         add("edit", "Editar");
     }
     add("folder", "Carpeta");
@@ -494,7 +494,7 @@ pub fn tell_file(notifs: &NotificationCenter, osd: &Osd, mut notice: Notice, fil
                     }
                 });
             }
-            "edit" => run_command("spectacle", &["--edit-existing", &file.to_string_lossy()]),
+            "edit" => crate::photos::open(&[&file], true),
             "folder" => crate::apps::show_in_folder(uri),
             "delete" => {
                 let (center, osd, id, file) = (center.clone(), osd.clone(), id.get(), gio::File::for_path(&file));

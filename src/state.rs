@@ -43,6 +43,44 @@ pub fn choose_renderer() {
     }
 }
 
+/// For the windows with pictures, that are moved and zoomed all the time.
+pub fn draw_everything_with_gpu() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // Not "gl": GTK 4.24 loses its own context when a second video is opened. It is lighter, too
+        std::env::set_var("GSK_RENDERER", "vulkan");
+        RENDERER_IS_OURS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The dialogs to open and save, and to print, are the ones of the desktop: here, the same as in Dolphin.
+/// Only if there is somebody to show them.
+pub fn use_dialogs_of_the_desktop() {
+    use gtk4::gio;
+    const WHO: &str = "org.freedesktop.portal.Desktop";
+    let there = || {
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+        ["NameHasOwner", "ListActivatableNames"].iter().find_map(|method| {
+            let args = (*method == "NameHasOwner").then(|| (WHO,).to_variant());
+            let flags = gio::DBusCallFlags::NONE;
+            let reply = bus.call_sync(Some("org.freedesktop.DBus"), "/", "org.freedesktop.DBus", method, args.as_ref(), None, flags, 1000, gio::Cancellable::NONE).ok()?;
+            let said = reply.child_value(0);
+            (said.get::<bool>() == Some(true) || said.get::<Vec<String>>().is_some_and(|names| names.iter().any(|n| n == WHO))).then_some(())
+        })
+    };
+    if std::env::var_os("GDK_DEBUG").is_none() && there().is_some() {
+        std::env::set_var("GDK_DEBUG", "portals");
+        PORTALS_ARE_OURS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+static PORTALS_ARE_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What we have put in our environment and is not for the others.
+pub fn own_variables() -> Vec<&'static str> {
+    let ours = |b: &std::sync::atomic::AtomicBool| b.load(std::sync::atomic::Ordering::Relaxed);
+    [(ours(&RENDERER_IS_OURS), "GSK_RENDERER"), (ours(&PORTALS_ARE_OURS), "GDK_DEBUG")].into_iter().filter(|(on, _)| *on).map(|(_, n)| n).collect()
+}
+
 /// Makes `win` draw with the graphics card, unlike the rest of the shell. For what moves, scrolls and
 /// changes size: drawing on the CPU, GTK 4.24 tells KWin in every frame that the whole window changed
 /// (its two buffers keep marking each other as outdated), and KWin copies and blurs it all again.
@@ -71,8 +109,8 @@ pub fn with_gpu(display: &gdk::Display, realize: impl FnOnce()) {
 /// Command that starts something for the user. Our renderer choice is not theirs to inherit.
 pub fn user_command(program: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
-    if RENDERER_IS_OURS.load(std::sync::atomic::Ordering::Relaxed) {
-        cmd.env_remove("GSK_RENDERER");
+    for name in own_variables() {
+        cmd.env_remove(name);
     }
     cmd
 }

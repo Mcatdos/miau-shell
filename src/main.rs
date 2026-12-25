@@ -24,6 +24,7 @@ mod notifications;
 mod osd;
 mod overflow_drawer;
 mod phone;
+mod photos;
 mod plasma_import;
 mod popup;
 mod plasmoids;
@@ -118,6 +119,10 @@ fn main() {
     // so temporary decoded images/buffers return immediately via munmap(), and trim eagerly.
     state::configure_low_ram_allocator();
 
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == photos::WORD) {
+        return photos::run(args.collect());
+    }
     state::choose_renderer();
 
     let app = gtk4::Application::builder().application_id(APP_ID).build();
@@ -393,6 +398,19 @@ fn main() {
             });
             app.add_action(&act);
         }
+
+        // The picture viewer is another process: `path of the picture`
+        {
+            let act = gio::SimpleAction::new("wallpaper", Some(glib::VariantTy::STRING));
+            let st = shared.clone();
+            act.connect_activate(move |_, param| {
+                if let Some(path) = param.and_then(|p| p.str()).filter(|p| std::path::Path::new(p).is_file()) {
+                    slides::put(&st, path.to_string());
+                }
+            });
+            app.add_action(&act);
+        }
+        std::thread::spawn(photos::install);
 
         let desktop_win = desktop::build_desktop(
             app,
