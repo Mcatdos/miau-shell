@@ -1,23 +1,25 @@
 //! One picture at a time, with everything around it like in the Photos of Windows 11.
 
 use super::acts;
-use super::decode::{self, Frame, Kind, Opened};
+use super::decode::{self, Kind, Opened};
 use super::files::{self, Background, Item};
 use super::icons::Glyph;
 use super::info::Info;
 use super::look::{self, choice, divider, entry};
 use super::meta::{self, Turn};
+use super::motion::{self, Player};
 use super::strip::Strip;
 use super::view::{Canvas, Mode, LEAST, MOST};
 use super::window::Window;
 use crate::ui::{background, hbox, vbox};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// A picture that is already open.
 pub struct Ready {
@@ -30,6 +32,8 @@ pub struct Ready {
     pub alpha: bool,
     pub exif: Option<meta::Exif>,
     pub histogram: Box<[[u32; 256]; 4]>,
+    /// The file has more detail than `texture`.
+    partial: bool,
 }
 
 /// Bytes of pictures that wait, besides the one in sight.
@@ -42,7 +46,8 @@ struct Inner {
     title: gtk4::Label,
     stage: gtk4::Stack,
     canvas: Canvas,
-    video: gtk4::Video,
+    /// Starting everything that plays videos takes longer than opening a photo.
+    video: OnceCell<gtk4::Video>,
     compare: gtk4::Grid,
     note: gtk4::Label,
     others: RefCell<Vec<Canvas>>,
@@ -62,14 +67,23 @@ struct Inner {
     ready: RefCell<Vec<Rc<Ready>>>,
     now: RefCell<Option<Rc<Ready>>>,
     turn: Cell<u32>,
-    frames: RefCell<Option<Receiver<Frame>>>,
+    player: RefCell<Option<Player>>,
+    /// When the frame in sight has to end.
+    due: Cell<Option<Instant>>,
+    waiting: RefCell<Option<glib::SourceId>>,
+    speed: Cell<f64>,
+    paused: Cell<bool>,
+    pause: gtk4::Button,
+    /// The whole picture is being opened.
+    sharpening: Cell<bool>,
     folder: RefCell<Option<(PathBuf, gio::FileMonitor)>>,
     looking: Cell<bool>,
     slides: Cell<bool>,
     slide_turn: Cell<u32>,
     slide_bar: gtk4::Box,
     slide_play: gtk4::Button,
-    awake: RefCell<Option<u32>>,
+    /// Who asked not to turn the screen off, and its ticket.
+    awake: RefCell<Option<(gtk4::Application, u32)>>,
     hide_turn: Cell<u32>,
     pointer: Cell<(f64, f64)>,
 }
@@ -84,8 +98,6 @@ impl Viewer {
         let title = look::cut("", "title");
         title.set_xalign(0.5);
         let canvas = Canvas::new(10.0);
-        let video = gtk4::Video::new();
-        video.set_autoplay(true);
         let compare = gtk4::Grid::new();
         compare.set_row_homogeneous(true);
         compare.set_column_homogeneous(true);
@@ -98,7 +110,6 @@ impl Viewer {
         stage.set_hexpand(true);
         stage.set_vexpand(true);
         stage.add_named(&canvas, Some("picture"));
-        stage.add_named(&video, Some("video"));
         stage.add_named(&compare, Some("compare"));
         stage.add_named(&note, Some("note"));
 
@@ -280,6 +291,9 @@ impl Viewer {
             }
         });
         center.append(&scan);
+        let pause = button("pause", "Pausar la animación (K)", |v| v.pause());
+        pause.set_visible(false);
+        center.append(&pause);
         foot.append(&center);
         let zooms = hbox(0);
         zooms.append(&button("fit", "Ajustar a la ventana (Ctrl+0)", |v| {
@@ -331,7 +345,7 @@ impl Viewer {
             title,
             stage,
             canvas,
-            video,
+            video: OnceCell::new(),
             compare,
             note,
             others: RefCell::default(),
@@ -351,7 +365,13 @@ impl Viewer {
             ready: RefCell::default(),
             now: RefCell::default(),
             turn: Cell::new(0),
-            frames: RefCell::default(),
+            player: RefCell::default(),
+            due: Cell::new(None),
+            waiting: RefCell::default(),
+            speed: Cell::new(1.0),
+            paused: Cell::new(false),
+            pause,
+            sharpening: Cell::new(false),
             folder: RefCell::default(),
             looking: Cell::new(false),
             slides: Cell::new(false),
@@ -385,7 +405,10 @@ impl Viewer {
         let i = &self.0;
         {
             let me = self.clone();
-            i.canvas.connect_changed(move || me.show_zoom());
+            i.canvas.connect_changed(move || {
+                me.show_zoom();
+                me.sharpen();
+            });
         }
         {
             let me = self.clone();
@@ -456,6 +479,16 @@ impl Viewer {
                     me.stop_slides();
                 }
                 me.arrange_full();
+            });
+        }
+        {
+            // Nobody sees it: it waits
+            let me = self.clone();
+            i.win.win().connect_suspended_notify(move |w| {
+                if !w.is_suspended() {
+                    me.0.due.set(None);
+                    me.next_frame(me.0.turn.get());
+                }
             });
         }
         i.win.thumbs().connect_ready({
@@ -618,8 +651,7 @@ impl Viewer {
         let i = &self.0;
         i.turn.set(i.turn.get() + 1);
         i.now.take();
-        i.frames.take();
-        i.video.set_file(None::<&gio::File>);
+        self.stop_moving();
         i.canvas.show(None, (1, 1), false, false, Duration::ZERO);
         i.note.set_text(words);
         i.stage.set_visible_child_name("note");
@@ -634,7 +666,8 @@ impl Viewer {
         let i = &self.0;
         let turn = i.turn.get() + 1;
         i.turn.set(turn);
-        i.frames.take();
+        i.player.take();
+        i.pause.set_visible(false);
         i.title.set_text(&item.name());
         i.win.win().set_title(Some(&format!("{} — Fotos", item.name())));
         self.show_turners();
@@ -645,7 +678,7 @@ impl Viewer {
         if video {
             i.now.take();
             i.canvas.show(None, (1, 1), false, false, Duration::ZERO);
-            i.video.set_file(Some(&gio::File::for_path(&item.path)));
+            self.video().set_file(Some(&gio::File::for_path(&item.path)));
             i.stage.set_visible_child_name("video");
             i.facts[0].set_text(&decode::extension(&item.path).to_uppercase());
             i.facts[1].set_text("Video");
@@ -653,7 +686,9 @@ impl Viewer {
             i.info.show(&item, None);
             return;
         }
-        i.video.set_file(None::<&gio::File>);
+        if let Some(v) = i.video.get() {
+            v.set_file(None::<&gio::File>);
+        }
         let known = i.ready.borrow().iter().find(|r| r.path == item.path && r.changed == item.changed).cloned();
         if let Some(r) = known {
             self.present(r, &item);
@@ -667,7 +702,7 @@ impl Viewer {
         }
         let me = self.clone();
         let path = item.path.clone();
-        background(move || prepare(&path), move |result| {
+        let done = move |result: Result<Ready, String>| {
             // Another one was asked for before this one was ready
             if me.0.turn.get() != turn {
                 return;
@@ -676,7 +711,76 @@ impl Viewer {
                 Ok(r) => me.present(Rc::new(Ready { changed: item.changed, ..r }), &item),
                 Err(why) => me.nothing(&why),
             }
+        };
+        let least = self.least();
+        match started(&path) {
+            // It has been opening since before there was a window, and now it is almost always ready
+            Some(thread) => {
+                let until = Instant::now() + Duration::from_millis(60);
+                while !thread.is_finished() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if thread.is_finished() {
+                    return done(thread.join().unwrap_or_else(|_| Err("No se pudo abrir".into())));
+                }
+                background(move || thread.join().unwrap_or_else(|_| Err("No se pudo abrir".into())), done);
+            }
+            None => background(move || prepare(&path, Some(least)), done),
+        }
+    }
+
+    /// Longest side that is worth having to see it whole.
+    fn least(&self) -> usize {
+        let i = &self.0;
+        let c = &i.canvas;
+        let screen = i.win.win().surface().and_then(|s| gtk4::prelude::WidgetExt::display(i.win.win()).monitor_at_surface(&s)).map(|m| m.geometry());
+        let sides = [c.width(), c.height(), screen.map_or(0, |g| g.width().max(g.height()))];
+        let most = sides.into_iter().max().filter(|m| *m > 100).unwrap_or(START as i32);
+        (most as f64 * i.win.win().surface().map_or(1.0, |s| s.scale())) as usize
+    }
+
+    /// From this close the picture has more to show than what was opened.
+    fn sharpen(&self) {
+        let i = &self.0;
+        let now = i.now.borrow().clone();
+        let Some(r) = now.filter(|r| r.partial && !i.sharpening.get()) else { return };
+        if i.canvas.zoom() <= r.texture.width() as f64 / r.natural.0.max(1) as f64 * 1.05 {
+            return;
+        }
+        i.sharpening.set(true);
+        let (me, path) = (self.clone(), r.path.clone());
+        background(move || prepare(&path, None), move |whole| {
+            me.0.sharpening.set(false);
+            let Ok(whole) = whole else { return };
+            let same = me.0.now.borrow().as_ref().is_some_and(|n| Rc::ptr_eq(n, &r));
+            if !same {
+                // It may be another one that needs it
+                return me.sharpen();
+            }
+            let whole = Rc::new(Ready { changed: r.changed, partial: false, ..whole });
+            me.0.canvas.sharpen(whole.texture.clone());
+            let mut ready = me.0.ready.borrow_mut();
+            ready.retain(|x| x.path != whole.path);
+            ready.push(whole.clone());
+            *me.0.now.borrow_mut() = Some(whole);
         });
+    }
+
+    fn video(&self) -> &gtk4::Video {
+        self.0.video.get_or_init(|| {
+            let v = gtk4::Video::new();
+            v.set_autoplay(true);
+            self.0.stage.add_named(&v, Some("video"));
+            v
+        })
+    }
+
+    fn stop_moving(&self) {
+        self.0.player.take();
+        self.0.pause.set_visible(false);
+        if let Some(v) = self.0.video.get() {
+            v.set_file(None::<&gio::File>);
+        }
     }
 
     /// The small copy, stretched, until the real one arrives.
@@ -707,29 +811,78 @@ impl Viewer {
         }
         let animated = r.animated;
         *i.now.borrow_mut() = Some(r);
+        i.pause.set_visible(animated);
+        i.canvas.set_moving(animated);
         if animated {
-            *i.frames.borrow_mut() = Some(decode::play(&item.path));
-            self.next_frame(i.turn.get());
+            *i.player.borrow_mut() = Some(Player::new(&item.path));
+            i.due.set(None);
+            self.set_paused(false);
         }
+        self.sharpen();
         self.ahead();
     }
 
+    /// Each frame ends when it has to, no matter how long drawing it took. The ones that are late are skipped.
     fn next_frame(&self, turn: u32) {
         let i = &self.0;
-        if i.turn.get() != turn {
+        // Only one waits at a time
+        if let Some(w) = i.waiting.take() {
+            w.remove();
+        }
+        if i.turn.get() != turn || i.paused.get() || i.win.win().is_suspended() {
             return;
         }
-        let frame = i.frames.borrow().as_ref().map(|f| f.try_recv());
-        let wait = match frame {
-            Some(Ok(f)) => {
-                i.canvas.sharpen(f.texture);
-                f.lasts
+        let now = Instant::now();
+        let mut due = i.due.get().unwrap_or(now);
+        // It was stopped, or this computer cannot go that fast: from here on
+        if now.saturating_duration_since(due) > Duration::from_millis(400) {
+            due = now;
+        }
+        let mut show = None;
+        let wait = loop {
+            let next = i.player.borrow_mut().as_mut().map(Player::next);
+            match next {
+                Some(motion::Turn::Ready(f)) => {
+                    due += f.lasts.div_f64(i.speed.get());
+                    show = Some(f.texture);
+                    if due > now {
+                        break Some(due - now);
+                    }
+                }
+                Some(motion::Turn::NotYet) => break Some(Duration::from_millis(3)),
+                _ => break None,
             }
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => Duration::from_millis(8),
-            _ => return,
         };
-        let me = self.clone();
-        glib::timeout_add_local_once(wait, move || me.next_frame(turn));
+        i.due.set(Some(due));
+        if let Some(t) = show {
+            i.canvas.sharpen(t);
+        }
+        if let Some(wait) = wait {
+            let me = self.clone();
+            let id = glib::timeout_add_local_full(wait, glib::Priority::DEFAULT, move || {
+                me.0.waiting.take();
+                me.next_frame(turn);
+                glib::ControlFlow::Break
+            });
+            i.waiting.replace(Some(id));
+        }
+    }
+
+    fn pause(&self) {
+        if self.0.player.borrow().is_some() {
+            self.set_paused(!self.0.paused.get());
+        }
+    }
+
+    fn set_paused(&self, on: bool) {
+        let i = &self.0;
+        i.paused.set(on);
+        look::set_icon(&i.pause, if on { "play" } else { "pause" });
+        i.pause.set_tooltip_text(Some(if on { "Seguir (K)" } else { "Pausar la animación (K)" }));
+        if !on {
+            i.due.set(None);
+            self.next_frame(i.turn.get());
+        }
     }
 
     /// Opens the ones beside, so that passing to them is immediate.
@@ -764,10 +917,13 @@ impl Viewer {
                 }
                 let again = me.clone();
                 let path = item.path.clone();
+                let least = me.least();
                 background(
                     move || {
-                        let fits = decode::size_of(&path).is_none_or(|(w, h)| (w as usize * h as usize * 4) < AHEAD / 2);
-                        fits.then(|| prepare(&path).ok()).flatten()
+                        // A photo comes smaller than it is
+                        let fits = |(w, h): (u32, u32)| (w as usize * h as usize * 4) < AHEAD / 2;
+                        let fits = decode::is_photo(&path) || decode::size_of(&path).is_none_or(fits);
+                        fits.then(|| prepare(&path, Some(least)).ok()).flatten()
                     },
                     move |r| {
                         if let Some(r) = r.filter(|r| again.is_near(&r.path)) {
@@ -787,8 +943,9 @@ impl Viewer {
         n > 0 && [at, (at + 1) % n, (at + n - 1) % n].iter().any(|k| list[*k].path == path)
     }
 
+    /// If it is all there.
     pub fn texture_of(&self, path: &Path) -> Option<gdk::Texture> {
-        self.0.now.borrow().as_ref().filter(|r| r.path == path).map(|r| r.texture.clone())
+        self.0.now.borrow().as_ref().filter(|r| r.path == path && !r.partial).map(|r| r.texture.clone())
     }
 
     pub fn size_of(&self, path: &Path) -> Option<(usize, usize)> {
@@ -799,8 +956,7 @@ impl Viewer {
     pub fn rest(&self) {
         let i = &self.0;
         i.turn.set(i.turn.get() + 1);
-        i.frames.take();
-        i.video.set_file(None::<&gio::File>);
+        self.stop_moving();
         i.ready.borrow_mut().clear();
         i.now.take();
         i.canvas.show(None, (1, 1), false, false, Duration::ZERO);
@@ -909,6 +1065,11 @@ impl Viewer {
             e.push(entry("rotate-left", "Girar a la izquierda", "Ctrl+Mayús+R", act(|v| v.rotate(Turn::Left))));
             e.push(entry("mirror", "Voltear", "", act(|v| v.rotate(Turn::Mirror))));
             e.push(entry("compare", "Comparar con la siguiente", "", act(|v| v.compare_next())));
+            if self.0.player.borrow().is_some() {
+                let me = self.clone();
+                let over = over.clone().upcast::<gtk4::Widget>();
+                e.push(entry("play", "Velocidad de la animación…", "", move || me.speed_menu(&over, at)));
+            }
             e.push(divider(""));
         }
         e.extend(acts::common(win, paths));
@@ -918,6 +1079,19 @@ impl Viewer {
         e.push(entry("sun", "Fondo y rueda del mouse…", "", move || me.look_menu(&over_w, at)));
         e.push(entry("trash", "Mover a la papelera", "Supr", act(|v| v.trash(false))));
         look::menu(over, at, e);
+    }
+
+    fn speed_menu(&self, over: &gtk4::Widget, at: Option<(f64, f64)>) {
+        let now = self.0.speed.get();
+        let speeds = [(0.25, "Un cuarto"), (0.5, "La mitad"), (1.0, "Normal"), (1.5, "Una vez y media"), (2.0, "El doble")];
+        let e = speeds.map(|(k, name)| {
+            let me = self.clone();
+            choice(name, now == k, move || {
+                me.0.speed.set(k);
+                me.set_paused(false);
+            })
+        });
+        look::menu(over, at, e.into());
     }
 
     fn look_menu(&self, over: &gtk4::Widget, at: Option<(f64, f64)>) {
@@ -974,7 +1148,7 @@ impl Viewer {
             self.0.compare.attach(&over, (n % columns) as i32, (n / columns) as i32, 1, 1);
             all.push(c.clone());
             let path = path.clone();
-            background(move || prepare(&path), move |r| {
+            background(move || prepare(&path, None), move |r| {
                 if let Ok(r) = r {
                     c.show(Some(r.texture), r.natural, r.alpha, false, Duration::ZERO);
                 }
@@ -1076,8 +1250,12 @@ impl Viewer {
         i.slides.set(true);
         look::set_icon(&i.slide_play, "pause");
         i.win.set_full(true);
-        let app = i.win.win().application();
-        *i.awake.borrow_mut() = app.map(|a| a.inhibit(Some(i.win.win()), gtk4::ApplicationInhibitFlags::IDLE, Some("Presentación")));
+        let app = gtk4::Application::builder().application_id(super::APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        if app.register(gio::Cancellable::NONE).is_ok() {
+            app.add_window(i.win.win());
+            let ticket = app.inhibit(Some(i.win.win()), gtk4::ApplicationInhibitFlags::IDLE, Some("Presentación"));
+            *i.awake.borrow_mut() = Some((app, ticket));
+        }
         self.next_slide();
     }
 
@@ -1093,7 +1271,7 @@ impl Viewer {
                 return;
             }
             // A video is seen until its end
-            let video = i.video.media_stream().filter(|_| me.item().is_some_and(|x| x.kind == Kind::Video));
+            let video = i.video.get().and_then(|v| v.media_stream()).filter(|_| me.item().is_some_and(|x| x.kind == Kind::Video));
             if video.is_some_and(|v| v.is_playing() && !v.is_ended()) {
                 return me.next_slide();
             }
@@ -1124,8 +1302,9 @@ impl Viewer {
             return;
         }
         i.slide_turn.set(0);
-        if let (Some(c), Some(app)) = (i.awake.take(), i.win.win().application()) {
-            app.uninhibit(c);
+        if let Some((app, ticket)) = i.awake.take() {
+            app.uninhibit(ticket);
+            app.remove_window(i.win.win());
         }
         i.slide_bar.set_visible(false);
         i.win.set_full(false);
@@ -1177,7 +1356,7 @@ impl Viewer {
             K::F5 => self.start_slides(),
             K::space if i.slides.get() => self.pause_slides(),
             K::space if self.item().is_some_and(|x| x.kind == Kind::Video) => {
-                if let Some(v) = i.video.media_stream() {
+                if let Some(v) = i.video.get().and_then(|v| v.media_stream()) {
                     v.set_playing(!v.is_playing());
                 }
             }
@@ -1205,22 +1384,46 @@ impl Viewer {
             K::p | K::P if control => acts::print(&i.win, paths.clone()),
             K::c | K::C if control && shift => acts::copy_path(&i.win, &paths),
             K::c | K::C if control => acts::copy(&i.win, &paths),
+            K::s | K::S if control && shift => acts::convert(&i.win, paths.clone()),
             K::s | K::S if control => acts::resize(&i.win, paths.clone()),
             K::o | K::O if control => acts::choose_folder(&i.win),
             K::l | K::L => self.toggle_star(),
+            K::k | K::K => self.pause(),
             _ => return false,
         }
         true
     }
 }
 
-fn prepare(path: &Path) -> Result<Ready, String> {
-    let Opened { pixels, natural, format, animated, alpha, exif } = decode::open(path)?;
+fn prepare(path: &Path, least: Option<usize>) -> Result<Ready, String> {
+    let Opened { pixels, natural, partial, format, animated, alpha, exif } = decode::open_for(path, least)?;
     // Cards cannot draw anything longer than this
     const LONGEST: usize = 16_000;
     let histogram = Box::new(pixels.histogram());
     let pixels = if pixels.w.max(pixels.h) > LONGEST { pixels.shrunk(LONGEST) } else { pixels };
-    Ok(Ready { path: path.to_path_buf(), changed: 0, texture: pixels.into_texture().upcast(), natural, format, animated, alpha, exif, histogram })
+    let texture = pixels.into_texture().upcast();
+    Ok(Ready { path: path.to_path_buf(), changed: 0, texture, natural, format, animated, alpha, exif, histogram, partial })
+}
+
+/// Longest side of the screen, until there is a window to ask.
+const START: usize = 1920;
+
+type Opening = Option<(PathBuf, JoinHandle<Result<Ready, String>>)>;
+static FIRST: Mutex<Opening> = Mutex::new(None);
+
+/// Begins to open the first picture while the program still has nothing on screen.
+pub fn start(file: &Path) {
+    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    if decode::kind(&file) == Some(Kind::Picture) {
+        let path = file.clone();
+        let thread = std::thread::spawn(move || prepare(&path, Some(START)));
+        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = Some((file, thread));
+    }
+}
+
+fn started(file: &Path) -> Option<JoinHandle<Result<Ready, String>>> {
+    let (path, thread) = FIRST.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    (path == file).then_some(thread)
 }
 
 pub fn percent_text(zoom: f64) -> String {

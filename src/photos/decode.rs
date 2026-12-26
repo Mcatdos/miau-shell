@@ -3,18 +3,19 @@
 
 use super::meta::{self, Exif};
 use super::pixels::Pixels;
-use gtk4::{gdk, gdk_pixbuf, glib};
-use image::{AnimationDecoder, ImageDecoder, ImageFormat};
+use super::{motion, native};
+use gtk4::gdk_pixbuf;
+use image::{ImageDecoder, ImageFormat};
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{sync_channel, Receiver};
-use std::time::Duration;
 
 pub struct Opened {
     pub pixels: Pixels,
     /// What it measures; a drawing without pixels has been given some.
     pub natural: (usize, usize),
+    /// There is more detail in the file than in `pixels`.
+    pub partial: bool,
     /// "JPEG", "PNG"...
     pub format: String,
     pub animated: bool,
@@ -56,10 +57,21 @@ pub fn can_be_saved(file: &Path) -> bool {
     matches!(extension(file).as_str(), "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "webp" | "bmp" | "tif" | "tiff" | "tga" | "qoi")
 }
 
+/// The kind that can be opened smaller than it is.
+pub fn is_photo(file: &Path) -> bool {
+    matches!(extension(file).as_str(), "jpg" | "jpeg" | "jpe" | "jfif")
+}
+
 /// Side given to a drawing without pixels.
 const DRAWING: usize = 2048;
 
 pub fn open(file: &Path) -> Result<Opened, String> {
+    open_for(file, None)
+}
+
+/// With `least`, a photo may come at a half, a quarter or an eighth of its size, if its longest side is
+/// still at least that: ten times sooner, and it looks the same until it is seen from closer.
+pub fn open_for(file: &Path, least: Option<usize>) -> Result<Opened, String> {
     let ext = extension(file);
     let failed = |e: &dyn std::fmt::Display| format!("No se pudo abrir: {e}");
     if matches!(ext.as_str(), "svg" | "svgz") {
@@ -75,8 +87,22 @@ pub fn open(file: &Path) -> Result<Opened, String> {
     });
     // A raw is a TIFF too, but with the picture of the sensor
     if let Some(format) = format.filter(|_| !RAWS.contains(&ext.as_str())) {
-        if let Some(done) = known(&data, format) {
-            return Ok(done);
+        if let Some(done) = quick(&data, format, least).or_else(|| known(&data, format)) {
+            return Ok(Opened { animated: motion::moves(&data), ..done });
+        }
+    }
+    if native::is_heif(&data).is_some() {
+        if let Some((mut pixels, profile)) = native::heif(&data) {
+            if let Some(profile) = profile {
+                to_screen_colors(&mut pixels, &profile);
+            }
+            let name = if data[8..12].starts_with(b"avi") { "AVIF" } else { "HEIC" };
+            return Ok(Opened { animated: motion::moves(&data), ..plain(pixels, name, meta::exif_anywhere(&data)) });
+        }
+    }
+    if data.starts_with(b"\0\0\0\x0cJXL ") || data.starts_with(&[0xFF, 0x0A]) {
+        if let Some(pixels) = jpeg_xl(file) {
+            return Ok(Opened { animated: motion::moves(&data), ..plain(pixels, "JPEG XL", meta::exif_anywhere(&data)) });
         }
     }
     if data.starts_with(b"8BPS") {
@@ -112,58 +138,89 @@ pub fn small(file: &Path, side: usize) -> Option<Pixels> {
     if matches!(ext.as_str(), "svg" | "svgz") {
         return Some(drawing(file, side)?.pixels);
     }
-    if let Some(p) = small_jpeg(file, side) {
-        return Some(p);
-    }
-    let data = std::fs::read(file).ok()?;
-    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        if let Ok(image::DynamicImage::ImageRgb8(img)) = image::load_from_memory_with_format(&data, ImageFormat::Jpeg) {
-            let exif = meta::exif_of_jpeg(&data);
-            drop(data);
-            let p = Pixels::shrunk_from_rgb(&img, img.width() as usize, img.height() as usize, side);
-            let orientation = exif.map_or(1, |e| e.orientation());
-            return Some(super::shape::Geometry { orientation, ..Default::default() }.apply(p));
+    Some(open_for(file, Some(side)).ok()?.pixels.shrunk(side))
+}
+
+/// The colors of a JPEG travel in pieces of 64 KB.
+fn profile_of_jpeg(data: &[u8]) -> Option<Vec<u8>> {
+    const NAME: &[u8] = b"ICC_PROFILE\0";
+    let mut parts: Vec<(u8, &[u8])> = meta::blocks(data)
+        .into_iter()
+        .filter(|b| b.0 == 0xE2)
+        .filter_map(|(_, from, to)| data.get(from + 4..to)?.strip_prefix(NAME))
+        .filter_map(|p| Some((*p.first()?, p.get(2..)?)))
+        .collect();
+    parts.sort_by_key(|p| p.0);
+    let out = parts.into_iter().flat_map(|p| p.1).copied().collect::<Vec<u8>>();
+    (!out.is_empty()).then_some(out)
+}
+
+/// With the decoders of the system, if they are there.
+fn quick(data: &[u8], format: ImageFormat, least: Option<usize>) -> Option<Opened> {
+    match format {
+        ImageFormat::Jpeg => {
+            let (mut pixels, (w, h)) = native::jpeg(data, least)?;
+            if let Some(profile) = profile_of_jpeg(data) {
+                to_screen_colors(&mut pixels, &profile);
+            }
+            let partial = pixels.w < w;
+            let exif = meta::exif_of_jpeg(data);
+            let orientation = exif.as_ref().map_or(1, |e| e.orientation());
+            let pixels = super::shape::Geometry { orientation, ..Default::default() }.apply(pixels);
+            let natural = if orientation > 4 { (h, w) } else { (w, h) };
+            Some(Opened { pixels, natural, partial, format: "JPEG".into(), animated: false, alpha: false, exif })
         }
+        ImageFormat::WebP => {
+            let mut about = image::codecs::webp::WebPDecoder::new(Cursor::new(data)).ok()?;
+            if about.has_animation() {
+                return None;
+            }
+            let exif = about.exif_metadata().ok().flatten().and_then(|e| Exif::new(&e));
+            let mut pixels = native::webp(data)?;
+            if let Some(profile) = about.icc_profile().ok().flatten() {
+                to_screen_colors(&mut pixels, &profile);
+            }
+            let orientation = exif.as_ref().map_or(1, |e| e.orientation());
+            let pixels = super::shape::Geometry { orientation, ..Default::default() }.apply(pixels);
+            Some(plain(pixels, "WebP", exif))
+        }
+        _ => None,
+    }
+}
+
+/// `djxl` works with all the processors, and gives the colors of the screen.
+fn jpeg_xl(file: &Path) -> Option<Pixels> {
+    let mut run = Command::new("djxl");
+    run.arg(file).args(["-", "--output_format", "pam", "--bits_per_sample", "8", "--color_space", "RGB_D65_SRG_Rel_SRG", "--quiet"]);
+    let out = run.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    pam(&out.stdout)
+}
+
+/// "P7 WIDTH 640 HEIGHT 480 DEPTH 4 MAXVAL 255 TUPLTYPE RGB_ALPHA ENDHDR" and then the pixels.
+fn pam(data: &[u8]) -> Option<Pixels> {
+    const END: &[u8] = b"ENDHDR\n";
+    let at = data[..data.len().min(512)].windows(END.len()).position(|w| w == END)?;
+    let head = std::str::from_utf8(&data[..at]).ok()?;
+    let number = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)?.trim().parse::<usize>().ok());
+    let (w, h, depth) = (number("WIDTH")?, number("HEIGHT")?, number("DEPTH")?);
+    if number("MAXVAL")? != 255 || w == 0 || h == 0 {
         return None;
     }
-    drop(data);
-    Some(open(file).ok()?.pixels.shrunk(side))
-}
-
-/// A JPEG can be opened directly at an eighth, a quarter or half of its size, ten times faster. The program
-/// that knows how comes with the library that GTK itself uses.
-fn small_jpeg(file: &Path, side: usize) -> Option<Pixels> {
-    let mut from = BufReader::with_capacity(4096, std::fs::File::open(file).ok()?);
-    let (w, h) = size_of_jpeg(&mut from)?;
-    let part = [8, 4, 2].into_iter().find(|k| (w.max(h) / k) as usize >= side)?;
-    let out = Command::new("djpeg").args(["-scale", &format!("1/{part}"), "-ppm"]).arg(file).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    let (w, h, pixels) = ppm(&out.stdout)?;
-    let mut head = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(file).ok()?, 256 << 10), &mut head).ok()?;
-    let orientation = meta::exif_of_jpeg(&head).map_or(1, |e| e.orientation());
-    Some(super::shape::Geometry { orientation, ..Default::default() }.apply(Pixels::shrunk_from_rgb(pixels, w, h, side)))
-}
-
-/// Width, height and colors: "P6 640 480 255" and then the pixels.
-fn ppm(data: &[u8]) -> Option<(usize, usize, &[u8])> {
-    let mut at = data.starts_with(b"P6").then_some(2)?;
-    let mut number = || {
-        while data.get(at)?.is_ascii_whitespace() {
-            at += 1;
-        }
-        let from = at;
-        while data.get(at)?.is_ascii_digit() {
-            at += 1;
-        }
-        std::str::from_utf8(&data[from..at]).ok()?.parse::<usize>().ok()
-    };
-    let (w, h, most) = (number()?, number()?, number()?);
-    let pixels = data.get(at + 1..at + 1 + w.checked_mul(h)?.checked_mul(3)?)?;
-    (most == 255 && w > 0 && h > 0).then_some((w, h, pixels))
+    let from = data.get(at + END.len()..)?.get(..w.checked_mul(h)?.checked_mul(depth)?)?;
+    let mut out = Pixels::new(w, h);
+    let to = out.data.as_chunks_mut::<4>().0.iter_mut();
+    match depth {
+        1 => to.zip(from).for_each(|(t, p)| *t = [*p, *p, *p, 255]),
+        2 => to.zip(from.as_chunks::<2>().0).for_each(|(t, p)| *t = [p[0], p[0], p[0], p[1]]),
+        3 => to.zip(from.as_chunks::<3>().0).for_each(|(t, p)| *t = [p[0], p[1], p[2], 255]),
+        4 => to.zip(from.as_chunks::<4>().0).for_each(|(t, p)| *t = *p),
+        _ => return None,
+    }
+    Some(out)
 }
 
 fn plain(pixels: Pixels, format: &str, exif: Option<Exif>) -> Opened {
-    Opened { natural: (pixels.w, pixels.h), alpha: pixels.has_alpha(), format: format.into(), animated: false, exif, pixels }
+    Opened { natural: (pixels.w, pixels.h), alpha: pixels.has_alpha(), partial: false, format: format.into(), animated: false, exif, pixels }
 }
 
 fn known(data: &[u8], format: ImageFormat) -> Option<Opened> {
@@ -176,6 +233,10 @@ fn known(data: &[u8], format: ImageFormat) -> Option<Opened> {
     let exif = decoder.exif_metadata().ok().flatten().and_then(|e| Exif::new(&e));
     let profile = decoder.icc_profile().ok().flatten();
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let (ImageFormat::Hdr, image::DynamicImage::ImageRgb32F(light)) = (format, &mut img) {
+        // It says how much light there is, and the screen wants to know how bright it looks
+        light.iter_mut().for_each(|v| *v = if *v <= 0.003_130_8 { *v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 });
+    }
     if let Some(o) = exif.as_ref().and_then(|e| image::metadata::Orientation::from_exif(e.orientation())) {
         img.apply_orientation(o);
     }
@@ -191,18 +252,7 @@ fn known(data: &[u8], format: ImageFormat) -> Option<Opened> {
         ImageFormat::Hdr => "HDR",
         other => &other.extensions_str()[0].to_uppercase(),
     };
-    let mut out = plain(pixels, name, exif);
-    out.animated = is_animated(data, format);
-    Some(out)
-}
-
-fn is_animated(data: &[u8], format: ImageFormat) -> bool {
-    match format {
-        ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(data)).is_ok_and(|d| d.into_frames().take(2).filter(Result::is_ok).count() > 1),
-        ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(data)).is_ok_and(|d| d.has_animation()),
-        ImageFormat::Png => image::codecs::png::PngDecoder::new(Cursor::new(data)).is_ok_and(|d| d.is_apng().unwrap_or(false)),
-        _ => false,
-    }
+    Some(plain(pixels, name, exif))
 }
 
 /// Pictures made for other kinds of screens, with the colors of this one.
@@ -244,6 +294,9 @@ pub fn from_pixbuf(p: &gdk_pixbuf::Pixbuf) -> Option<Pixels> {
 
 /// An SVG, with its longest side as asked.
 pub fn drawing(file: &Path, side: usize) -> Option<Opened> {
+    if let Some((pixels, natural)) = std::fs::read(file).ok().and_then(|d| native::svg(&d, side)) {
+        return Some(Opened { natural, ..plain(pixels, "SVG", None) });
+    }
     let (_, w, h) = gdk_pixbuf::Pixbuf::file_info(file)?;
     let (w, h) = (w.max(1), h.max(1));
     let k = side as f64 / w.max(h) as f64;
@@ -430,46 +483,12 @@ pub fn size_of(file: &Path) -> Option<(u32, u32)> {
         let turned = decoder.exif_metadata().ok().flatten().and_then(|e| Exif::new(&e)).is_some_and(|e| e.orientation() > 4);
         return Some(if turned { (h, w) } else { (w, h) });
     }
-    None
-}
-
-pub struct Frame {
-    pub texture: gdk::Texture,
-    pub lasts: Duration,
-}
-
-/// The frames of an animation, over and over. Only two wait in memory; it ends when nobody listens.
-pub fn play(file: &Path) -> Receiver<Frame> {
-    let (send, receive) = sync_channel(2);
-    let file = file.to_path_buf();
-    std::thread::spawn(move || {
-        let Ok(data) = std::fs::read(&file) else { return };
-        let data = glib::Bytes::from_owned(data);
-        loop {
-            let from = Cursor::new(data.clone());
-            let frames = match image::guess_format(&data) {
-                Ok(ImageFormat::Gif) => image::codecs::gif::GifDecoder::new(from).ok().map(|d| d.into_frames()),
-                Ok(ImageFormat::WebP) => image::codecs::webp::WebPDecoder::new(from).ok().map(|d| d.into_frames()),
-                Ok(ImageFormat::Png) => image::codecs::png::PngDecoder::new(from).and_then(|d| d.apng()).ok().map(|d| d.into_frames()),
-                _ => None,
-            };
-            let mut shown = 0;
-            for frame in frames.into_iter().flatten().map_while(Result::ok) {
-                let (n, d) = frame.delay().numer_denom_ms();
-                // Browsers slow down the ones that say nothing, and so are they made
-                let ms = Some(n / d.max(1)).filter(|ms| *ms > 10).unwrap_or(100);
-                let pixels = Pixels::from_image(frame.into_buffer().into());
-                shown += 1;
-                if send.send(Frame { texture: pixels.into_texture().into(), lasts: Duration::from_millis(ms as u64) }).is_err() {
-                    return;
-                }
-            }
-            if shown < 2 {
-                return;
-            }
-        }
-    });
-    receive
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(file).ok()?, 4096), &mut head).ok()?;
+    if native::is_heif(&head).is_some() {
+        return native::size_of_heif(&std::fs::read(file).ok()?);
+    }
+    motion::jxl_head(&head).map(|h| h.0)
 }
 
 #[cfg(test)]
@@ -516,10 +535,27 @@ mod tests {
 
     #[test]
     fn pictures_from_another_program() {
-        assert_eq!(ppm(b"P6\n2 1\n255\nabcdef"), Some((2, 1, &b"abcdef"[..])));
-        assert_eq!(ppm(b"P6\n2 1\n255\nabcde"), None);
-        assert_eq!(ppm(b"P5\n2 1\n255\nab"), None);
-        assert_eq!(ppm(b"P6\n2"), None);
+        let p = pam(b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\nabcdef").unwrap();
+        assert_eq!((p.w, p.h, p.at(1, 0)), (2, 1, [b'd', b'e', b'f', 255]));
+        assert!(pam(b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\nabcde").is_none());
+        assert!(pam(b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 1\nMAXVAL 65535\nENDHDR\nabcdef").is_none());
+        assert!(pam(b"").is_none());
+    }
+
+    #[test]
+    fn photos_come_smaller_when_that_is_enough() {
+        let mut out = Cursor::new(Vec::new());
+        image::RgbImage::from_fn(640, 320, |x, _| image::Rgb([(x / 3) as u8, 80, 40])).write_to(&mut out, ImageFormat::Jpeg).unwrap();
+        let data = meta::turned(&out.into_inner(), 6);
+        let whole = quick(&data, ImageFormat::Jpeg, None).or_else(|| known(&data, ImageFormat::Jpeg)).unwrap();
+        assert_eq!(((whole.pixels.w, whole.pixels.h), whole.natural, whole.partial), ((320, 640), (320, 640), false));
+        // Not every computer has the library
+        if let Some(part) = quick(&data, ImageFormat::Jpeg, Some(150)) {
+            assert_eq!(((part.pixels.w, part.pixels.h), part.natural, part.partial), ((80, 160), (320, 640), true));
+            let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 12);
+            assert!(near(part.pixels.at(40, 80), whole.pixels.at(160, 320)));
+        }
+        assert!(native::jpeg(&data[..40], None).is_none());
     }
 
     #[test]

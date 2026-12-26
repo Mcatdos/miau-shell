@@ -2,6 +2,8 @@
 //! the shell does not carry their memory: everything goes away when the window closes.
 
 mod acts;
+mod convert;
+mod converter;
 mod decode;
 mod editor;
 mod files;
@@ -13,6 +15,8 @@ mod info;
 mod look;
 mod marks;
 mod meta;
+mod motion;
+mod native;
 mod pixels;
 mod save;
 mod shape;
@@ -26,10 +30,12 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use std::path::{Path, PathBuf};
 
+
 pub const APP_ID: &str = "dev.obed.MiauFotos";
 /// First argument of the program.
 pub const WORD: &str = "fotos";
 const EDIT: &str = "--editar";
+const CONVERT: &str = "--convertir";
 
 const ICON: &str = include_str!("fotos.svg");
 
@@ -39,34 +45,48 @@ image/svg+xml-compressed;image/x-icon;image/vnd.microsoft.icon;image/x-tga;image
 image/x-portable-anymap;image/qoi;image/vnd.radiance;image/vnd.adobe.photoshop;image/x-psd;image/openraster;application/x-krita;image/x-xcf;\
 image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-adobe-dng;image/x-fuji-raf;image/x-panasonic-rw2;image/x-olympus-orf;";
 
-/// `miau-shell fotos [--editar] [files or folder]`
+/// `miau-shell fotos [--editar | --convertir] [files or folder]`
 pub fn run(args: Vec<std::ffi::OsString>) {
+    let [edit, convert] = [EDIT, CONVERT].map(|word| args.iter().any(|a| a == word));
+    let paths: Vec<PathBuf> = args.iter().filter(|a| *a != EDIT && *a != CONVERT).filter_map(|a| gio::File::for_commandline_arg(a).path()).collect();
+    // While GTK wakes up
+    if let ([first, ..], false) = (&paths[..], edit || convert) {
+        viewer::start(first);
+    }
     crate::state::draw_everything_with_gpu();
     crate::state::use_dialogs_of_the_desktop();
     glib::set_prgname(Some(APP_ID));
     glib::set_application_name("Fotos");
-    let edit = args.iter().any(|a| a == EDIT);
-    let paths: Vec<PathBuf> = args.iter().filter(|a| *a != EDIT).filter_map(|a| gio::File::for_commandline_arg(a).path()).collect();
-    // Each window is a process: closing it gives everything back
-    let app = gtk4::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
-    app.connect_activate(move |app| {
-        if app.active_window().is_some() {
-            return;
+    if gtk4::init().is_err() {
+        eprintln!("Fotos necesita una sesión gráfica");
+        std::process::exit(1);
+    }
+    look::load_style();
+    // Each window is a process: closing it gives everything back. There is no `gtk4::Application`, because
+    // presenting itself to the rest of the session takes it longer than everything else together
+    let until = glib::MainLoop::new(None, false);
+    if convert {
+        let c = converter::Converter::open(None, paths, || {});
+        let quit = until.clone();
+        c.win().connect_destroy(move |_| quit.quit());
+        drop(c);
+        return until.run();
+    }
+    let win = window::Window::new();
+    {
+        let until = until.clone();
+        win.win().connect_destroy(move |_| until.quit());
+    }
+    match &paths[..] {
+        [one] if edit && one.is_file() => {
+            win.show_viewer();
+            win.edit(one, true);
         }
-        crate::icons::apply_kde_icon_theme();
-        look::load_style();
-        let win = window::Window::new(app);
-        match &paths[..] {
-            [one] if edit && one.is_file() => {
-                win.show_viewer();
-                win.edit(one, true);
-            }
-            _ => win.open(&paths),
-        }
-        win.win().present();
-        offer(&win, !paths.is_empty());
-    });
-    app.run_with_args::<&str>(&[]);
+        _ => win.open(&paths),
+    }
+    win.win().present();
+    offer(&win, !paths.is_empty());
+    until.run();
 }
 
 /// Opens it from the shell.
@@ -97,7 +117,13 @@ pub fn install() {
     let text = format!(
         "[Desktop Entry]\nType=Application\nName=Fotos\nGenericName=Visor de imágenes\nComment=Ver, ordenar y editar imágenes\nExec=\"{program}\" {WORD} %F\nIcon={APP_ID}\n\
          Terminal=false\nCategories=Graphics;Viewer;Photography;GTK;\nKeywords=imagen;foto;galería;visor;editar;recortar;gwenview;photos;picture;\nStartupWMClass={APP_ID}\nMimeType={TYPES}\n\
-         Actions=edit;\n\n[Desktop Action edit]\nName=Editar imagen\nIcon=document-edit\nExec=\"{program}\" {WORD} {EDIT} %f\n"
+         Actions=edit;convert;\n\n[Desktop Action edit]\nName=Editar imagen\nIcon=document-edit\nExec=\"{program}\" {WORD} {EDIT} %f\n\n\
+         [Desktop Action convert]\nName=Convertir imágenes\nIcon=document-export\nExec=\"{program}\" {WORD} {CONVERT} %F\n"
+    );
+    // For the menu of the files in Dolphin
+    let service = format!(
+        "[Desktop Entry]\nType=Service\nMimeType={TYPES}video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;\nActions=convert;\nX-KDE-Priority=TopLevel\n\n\
+         [Desktop Action convert]\nName=Convertir…\nIcon={APP_ID}\nExec=\"{program}\" {WORD} {CONVERT} %F\n"
     );
     let put = |file: PathBuf, text: &str| {
         if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
@@ -108,6 +134,10 @@ pub fn install() {
     };
     put(data.join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg")), ICON);
     put(entry, &text);
+    let menu = data.join("kio/servicemenus").join(format!("{APP_ID}.desktop"));
+    put(menu.clone(), &service);
+    // Dolphin only trusts the ones that can be run
+    let _ = std::fs::set_permissions(menu, std::os::unix::fs::PermissionsExt::from_mode(0o755));
 }
 
 const MAIN_TYPES: [&str; 12] = [

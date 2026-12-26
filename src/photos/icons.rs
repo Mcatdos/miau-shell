@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 /// Lines, and after a "|" what is filled.
 fn drawing(name: &str) -> &'static str {
     match name {
+        "convert" => "M4 8 A6.2 6.2 0 0 1 15.5 6.8 M15.8 3.5 V7 H12.3 M16 12 A6.2 6.2 0 0 1 4.5 13.2 M4.2 16.5 V13 H7.7",
         "back" => "M9 4.5 L3.5 10 L9 15.5 M3.8 10 H16.5",
         "compare" => "M10 2.5 V17.5 M8 4.5 H4.5 A1.5 1.5 0 0 0 3 6 V14 A1.5 1.5 0 0 0 4.5 15.5 H8 M12 4.5 H15.5 A1.5 1.5 0 0 1 17 6 V14 A1.5 1.5 0 0 1 15.5 15.5 H12",
         "undo" => "M3.5 4 V8.5 H8 M3.8 8.3 C6 5 10.5 4 13.5 6.5 C16.5 9 16 13.5 12.5 15.8",

@@ -7,6 +7,8 @@
 #define MIAU_MAX_RECTS      48
 #define MIAU_MAX_LIVE       4
 
+#define MIAU_FLAG_APPS      1u
+
 enum MiauWinId {
     MIAU_WIN_NONE         = 0,
     MIAU_WIN_DOCK         = 1,
@@ -18,6 +20,9 @@ enum MiauWinId {
     MIAU_WIN_PREVIEW      = 7,
     MIAU_WIN_NOTIFICATION = 8,
     MIAU_WIN_WIDGETS      = 9,
+    // Other programs of the shell, as whole windows: they may be in another process
+    MIAU_WIN_APP          = 10,
+    MIAU_WIN_APP_MENU     = 11,
 };
 
 struct MiauSurfaceParams {
@@ -100,7 +105,7 @@ struct MiauGlassShm {
     float    passthrough_alpha;
     uint32_t rect_count;
     uint32_t config_gen;
-    uint32_t pad0;
+    uint32_t flags; // what the running effect can do, for the other programs: MIAU_FLAG_*
     struct MiauSurfaceParams surfaces[5];
     struct MiauYoshukeParams yoshuke;
     struct MiauGlassRect     rects[MIAU_MAX_RECTS];

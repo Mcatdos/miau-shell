@@ -155,6 +155,8 @@ pub struct Settings {
     pub slide_loop: bool,
     pub slide_shuffle: bool,
     pub quality: u8,
+    /// Extension of the last format that something was converted to.
+    pub convert_to: String,
     pub width: i32,
     pub height: i32,
     pub maximized: bool,
@@ -187,6 +189,7 @@ impl Default for Settings {
             slide_loop: true,
             slide_shuffle: false,
             quality: 92,
+            convert_to: "jpg".into(),
             width: 1100,
             height: 680,
             maximized: false,
@@ -258,6 +261,18 @@ pub fn free(folder: &Path, stem: &str, extension: &str) -> PathBuf {
     let dot = if extension.is_empty() { "" } else { "." };
     let named = |n: u32| folder.join(if n == 1 { format!("{stem}{dot}{extension}") } else { format!("{stem} ({n}){dot}{extension}") });
     (1..).map(named).find(|p| !p.exists()).expect("there is always another number")
+}
+
+/// The same, already there and empty, so that nobody else can take it meanwhile.
+pub fn claim(folder: &Path, stem: &str, extension: &str) -> std::io::Result<PathBuf> {
+    loop {
+        let file = free(folder, stem, extension);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+            Ok(_) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]

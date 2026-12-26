@@ -4,46 +4,23 @@ use super::icons::Glyph;
 use super::marks;
 use crate::theme::{Rgb, Theme};
 use crate::ui::{hbox, vbox};
-use gtk4::gdk;
 use gtk4::prelude::*;
-use std::cell::Cell;
+use gtk4::{gdk, gio, glib};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 const CSS: &str = include_str!("style.css");
+/// What changes when there is glass behind the windows.
+const GLASS: &str = include_str!("glass.css");
 
-/// The style, with the colors chosen for the shell. Light if the colors of KDE are.
+/// The style, with the colors chosen for the shell. When the panels of the shell are glass so are the
+/// windows of this, with the same settings; without it, light or dark as the colors of KDE.
 pub fn load_style() {
-    let Some(display) = gdk::Display::default() else {
-        return;
-    };
     if let Some((s, font)) = gtk4::Settings::default().zip(crate::kde_look::system_font()) {
         s.set_gtk_font_name(Some(&font));
     }
-    let config = dirs::config_dir().unwrap_or_default();
-    let theme: Theme = std::fs::read(config.join("miau-shell/config.json"))
-        .ok()
-        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-        .and_then(|v| serde_json::from_value(v.get("theme")?.clone()).ok())
-        .unwrap_or_default();
-    let light = std::fs::read_to_string(config.join("kdeglobals")).is_ok_and(|t| is_light(&t));
-    let accent = if light { theme.accent.mix(Rgb::BLACK, 0.3) } else { theme.accent };
-    let ground = if light { Rgb(243, 243, 243).mix(theme.accent, 0.05) } else { Rgb(32, 34, 40).mix(theme.tint, 0.55) };
-    let ink = if light { Rgb(24, 26, 32) } else { Rgb::WHITE };
-    let on = if light { Rgb::WHITE } else { Rgb(10, 14, 20) };
-    let vars = format!(
-        "window.photos {{ --accent: {}; --on: {}; --ground: {}; --panel: {}; --raised: {}; --ink: {}; --menu: {}; }}\n",
-        accent.hex(),
-        on.hex(),
-        ground.hex(),
-        ground.mix(Rgb::WHITE, if light { 0.7 } else { 0.065 }).hex(),
-        ground.mix(if light { Rgb::BLACK } else { Rgb::WHITE }, if light { 0.05 } else { 0.11 }).hex(),
-        ink.hex(),
-        ground.mix(Rgb::WHITE, if light { 0.8 } else { 0.045 }).hex(),
-    );
-    let provider = gtk4::CssProvider::new();
-    provider.load_from_string(&(vars + CSS));
-    gtk4::style_context_add_provider_for_display(&display, &provider, gtk4::STYLE_PROVIDER_PRIORITY_USER + 1);
-    ACCENT.set(accent);
+    refresh_style();
     marks::FAMILY.get_or_init(|| {
         gtk4::Settings::default()
             .and_then(|s| s.gtk_font_name())
@@ -51,6 +28,97 @@ pub fn load_style() {
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| "Sans".into())
     });
+    // Whatever is changed in the shell is seen here at once
+    let waiting = Rc::new(Cell::new(false));
+    let folder = dirs::config_dir().unwrap_or_default();
+    for file in ["miau-shell/config.json", "kdeglobals"] {
+        let monitor = gio::File::for_path(folder.join(file)).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
+        let Ok(monitor) = monitor else { continue };
+        let waiting = waiting.clone();
+        monitor.connect_changed(move |_, _, _, _| {
+            if waiting.replace(true) {
+                return;
+            }
+            let waiting = waiting.clone();
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                waiting.set(false);
+                refresh_style();
+            });
+        });
+        MONITORS.with_borrow_mut(|m| m.push(monitor));
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Shell {
+    #[serde(default)]
+    theme: Theme,
+    #[serde(default = "yes")]
+    dark: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Reads again what it depends on. Also when somebody comes back to the window, in case the glass is gone.
+pub fn refresh_style() {
+    let Some(display) = gdk::Display::default() else { return };
+    let config = dirs::config_dir().unwrap_or_default();
+    let shell: Shell = std::fs::read(config.join("miau-shell/config.json"))
+        .ok()
+        .and_then(|d| serde_json::from_slice(&d).ok())
+        .unwrap_or(Shell { theme: Theme::default(), dark: true });
+    let glass = crate::kwin_glass_bridge::apps_have_glass();
+    let light = if glass { !shell.dark } else { std::fs::read_to_string(config.join("kdeglobals")).is_ok_and(|t| is_light(&t)) };
+    let (css, accent) = style(&shell.theme, light, glass);
+    ACCENT.set(accent);
+    STYLE.with_borrow_mut(|slot| {
+        let (provider, now) = slot.get_or_insert_with(|| {
+            let provider = gtk4::CssProvider::new();
+            gtk4::style_context_add_provider_for_display(&display, &provider, gtk4::STYLE_PROVIDER_PRIORITY_USER + 1);
+            (provider, String::new())
+        });
+        if *now != css {
+            provider.load_from_string(&css);
+            *now = css;
+        }
+    });
+}
+
+fn style(theme: &Theme, light: bool, glass: bool) -> (String, Rgb) {
+    let accent = if light { theme.accent.mix(Rgb::BLACK, 0.3) } else { theme.accent };
+    let ground = if light { Rgb(243, 243, 243).mix(theme.accent, 0.05) } else { Rgb(32, 34, 40).mix(theme.tint, 0.55) };
+    let ground = if glass { theme.glass(!light) } else { ground };
+    let ink = match (light, glass) {
+        (true, _) => Rgb(24, 26, 32),
+        (false, true) => theme.text,
+        _ => Rgb::WHITE,
+    };
+    let on = if light { Rgb::WHITE } else { Rgb(10, 14, 20) };
+    let round = |base: f32| (base * theme.roundness).round();
+    let vars = format!(
+        "window.photos {{ --accent: {}; --on: {}; --ground: {}; --panel: {}; --raised: {}; --ink: {}; --menu: {}; --edge: {}; \
+         --edge-seen: {:.0}%; --round: {}px; --round-menu: {}px; --round-part: {}px; }}\n",
+        accent.hex(),
+        on.hex(),
+        ground.hex(),
+        ground.mix(Rgb::WHITE, if light { 0.7 } else { 0.065 }).hex(),
+        ground.mix(if light { Rgb::BLACK } else { Rgb::WHITE }, if light { 0.05 } else { 0.11 }).hex(),
+        ink.hex(),
+        ground.mix(Rgb::WHITE, if light { 0.8 } else { 0.045 }).hex(),
+        theme.edge.hex(),
+        theme.edge_strength.clamp(0.0, 1.0) * 100.0,
+        round(crate::kwin_glass_bridge::APP_RADIUS),
+        round(crate::kwin_glass_bridge::APP_MENU_RADIUS),
+        round(8.0),
+    );
+    (vars + CSS + if glass { GLASS } else { "" }, accent)
+}
+
+thread_local! {
+    static STYLE: RefCell<Option<(gtk4::CssProvider, String)>> = const { RefCell::new(None) };
+    static MONITORS: RefCell<Vec<gio::FileMonitor>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {

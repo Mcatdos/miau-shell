@@ -1,0 +1,21 @@
+/* The glass itself is drawn by KWin behind the window, cut with the same corners. */
+window.photos { background-color: color-mix(in srgb, var(--ground) 38%, transparent); }
+window.photos.csd { border-radius: var(--round); box-shadow: 0 8px 30px rgba(0,0,0,.42); outline: 1px solid color-mix(in srgb, var(--edge) var(--edge-seen), transparent); outline-offset: -1px; }
+window.photos.csd.maximized, window.photos.csd.tiled { border-radius: 0; }
+window.photos.csd.fullscreen { background-color: var(--ground); border-radius: 0; outline: none; }
+window.photos.csd button.win.close { border-top-right-radius: var(--round); }
+window.photos.csd.maximized button.win.close, window.photos.csd.tiled button.win.close { border-top-right-radius: 0; }
+
+button.tool, button.soft, button.main, button.plain, button.wide { border-radius: var(--round-part); }
+.foot { background-color: color-mix(in srgb, var(--ink) 5%, transparent); }
+.panel { background-color: color-mix(in srgb, var(--ink) 6%, transparent); border-radius: var(--round-menu); border-color: color-mix(in srgb, var(--ink) 10%, transparent); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ink) 9%, transparent); }
+.fold, button.place { border-radius: var(--round-part); }
+
+popover.menu > contents { background-color: color-mix(in srgb, var(--menu) 42%, transparent); border-radius: var(--round-menu); border-color: color-mix(in srgb, var(--ink) 9%, transparent); box-shadow: 0 6px 20px rgba(0,0,0,.34); padding: 5px; }
+popover.menu .menu-row { border-radius: calc(var(--round-menu) - 5px); }
+tooltip, tooltip.background { border-radius: var(--round-menu); }
+
+/* Over the picture: it blurs what is under it by itself */
+.toast, .chosen, .over { background-color: color-mix(in srgb, var(--menu) 55%, transparent); backdrop-filter: blur(16px) saturate(1.5); border-radius: var(--round-menu); border-color: color-mix(in srgb, var(--ink) 16%, transparent); box-shadow: 0 5px 18px rgba(0,0,0,.35), inset 0 1px 0 color-mix(in srgb, var(--ink) 14%, transparent); }
+button.turn { background-color: color-mix(in srgb, var(--menu) 38%, transparent); backdrop-filter: blur(12px) saturate(1.5); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent), 0 3px 12px rgba(0,0,0,.3); }
+button.turn:hover { background-color: color-mix(in srgb, var(--menu) 62%, transparent); }

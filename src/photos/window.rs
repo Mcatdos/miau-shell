@@ -23,7 +23,7 @@ pub enum Page {
 }
 
 struct Inner {
-    win: gtk4::ApplicationWindow,
+    win: gtk4::Window,
     settings: RefCell<Settings>,
     thumbs: Thumbs,
     phones: OnceCell<Phones>,
@@ -41,15 +41,13 @@ struct Inner {
 pub struct Window(Rc<Inner>);
 
 impl Window {
-    pub fn new(app: &gtk4::Application) -> Self {
+    pub fn new() -> Self {
         let settings = Settings::load();
-        let win = gtk4::ApplicationWindow::builder()
-            .application(app)
+        let win = gtk4::Window::builder()
             .title("Fotos")
             .default_width(settings.width.clamp(480, 4000))
             .default_height(settings.height.clamp(360, 3000))
             .maximized(settings.maximized)
-            .icon_name(super::APP_ID)
             .build();
         win.add_css_class("photos");
         let stack = || {
@@ -107,12 +105,17 @@ impl Window {
                 glib::Propagation::Proceed
             });
         }
+        me.0.win.connect_is_active_notify(|w| {
+            if w.is_active() {
+                look::refresh_style();
+            }
+        });
         me.listen_keys();
         me.take_drops();
         me
     }
 
-    pub fn win(&self) -> &gtk4::ApplicationWindow {
+    pub fn win(&self) -> &gtk4::Window {
         &self.0.win
     }
 
@@ -342,7 +345,7 @@ impl Window {
         }
         let show = {
             let big = big.downgrade();
-            move |w: &gtk4::ApplicationWindow| {
+            move |w: &gtk4::Window| {
                 if let Some(b) = big.upgrade() {
                     look::set_icon(&b, if w.is_maximized() { "restore" } else { "max" });
                     b.set_tooltip_text(Some(if w.is_maximized() { "Restaurar" } else { "Maximizar" }));

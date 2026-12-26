@@ -146,9 +146,14 @@ extern "C" {
 
 /// Letting everything else go first. In a thread of its own, because there is no way back.
 fn small_and_quiet(file: &Path) -> Option<Pixels> {
+    be_quiet();
+    small(file)
+}
+
+/// From now on this thread lets everything else go first.
+pub fn be_quiet() {
     // Safety: it only changes the priority of this thread
     unsafe { nice(12) };
-    small(file)
 }
 
 fn small(file: &Path) -> Option<Pixels> {

@@ -184,6 +184,11 @@ fn main() {
                     ])
                     .spawn();
             }
+            kwin_glass_bridge::KwinPluginStatus::Behind(_) => {
+                let _ = std::process::Command::new("notify-send")
+                    .args(["-a", "MiauShell", "El cristal tiene una versión nueva", "Ahora también lo tienen las ventanas de Fotos. Está en Ajustes → Cristal → Actualizar ahora."])
+                    .spawn();
+            }
             _ => {}
         }
         jobs::serve(shared.clone(), notif_center.clone());

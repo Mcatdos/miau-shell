@@ -408,16 +408,23 @@ pub fn common(win: &Window, paths: Vec<PathBuf>) -> Vec<Entry> {
         add("pencil", "Cambiar nombre", "F2", |w, p| rename(w, &p[0]));
     }
     if paths.iter().all(|p| decode::kind(p) == Some(Kind::Picture)) {
-        add("resize", "Cambiar tamaño o formato…", "", resize);
+        add("resize", "Cambiar tamaño…", "Ctrl+S", resize);
         if let [_] = paths[..] {
             add("wallpaper", "Poner como fondo", "", |w, p| wallpaper(w, &p[0]));
         }
     }
+    add("convert", "Convertir…", "Ctrl+Mayús+S", convert);
     if let [_] = paths[..] {
         add("folder", "Mostrar en su carpeta", "", |_, p| show_in_folder(&p[0]));
     }
     add("info", "Propiedades", "Alt+Entrar", |_, p| properties(&p));
     out
+}
+
+/// To any other format.
+pub fn convert(win: &Window, paths: Vec<PathBuf>) {
+    let me = win.clone();
+    super::converter::Converter::open(Some(win.win()), paths, move || changed(&me, &[]));
 }
 
 // ---------------------------------------------------------- size and format

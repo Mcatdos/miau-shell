@@ -281,7 +281,7 @@ fn tidy(n: f64) -> String {
 }
 
 /// Where each block of a JPEG is: marker, start (at the FF) and end.
-fn blocks(jpeg: &[u8]) -> Vec<(u8, usize, usize)> {
+pub fn blocks(jpeg: &[u8]) -> Vec<(u8, usize, usize)> {
     let mut out = Vec::new();
     let mut at = 2;
     if !jpeg.starts_with(&[0xFF, 0xD8]) {

@@ -91,6 +91,8 @@ mod imp {
         pub map: Cell<bool>,
         pub checks: Cell<bool>,
         pub alpha: Cell<bool>,
+        /// It changes many times per second.
+        pub moving: Cell<bool>,
         pub wheel_turns_pages: Cell<bool>,
         /// Where the zoom is going: value, point of the widget and point of the picture.
         pub going: Cell<Option<(f64, (f64, f64), (f64, f64))>>,
@@ -164,6 +166,12 @@ impl Canvas {
         }
         i.alpha.set(alpha);
         self.set_size(natural, keep);
+    }
+
+    /// A picture that moves is not still enough to notice how it is made smaller, and the good way has to
+    /// prepare several copies of each frame.
+    pub fn set_moving(&self, on: bool) {
+        self.imp().moving.set(on);
     }
 
     /// The same picture in better detail.
@@ -467,7 +475,12 @@ impl Canvas {
             checks(snapshot, &area);
         }
         if let Some(t) = &*i.texture.borrow() {
-            snapshot.append_scaled_texture(t, filter_for(i.zoom.get(), t.width() as f64 / i.size.get().0.max(1.0)), &area);
+            let detail = t.width() as f64 / i.size.get().0.max(1.0);
+            let filter = match filter_for(i.zoom.get(), detail) {
+                gsk::ScalingFilter::Trilinear if i.moving.get() && i.zoom.get() > detail * 0.5 => gsk::ScalingFilter::Linear,
+                other => other,
+            };
+            snapshot.append_scaled_texture(t, filter, &area);
         }
         let painter = i.painter.borrow().clone();
         if let Some(painter) = painter {

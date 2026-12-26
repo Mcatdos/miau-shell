@@ -34,12 +34,12 @@ impl Pixels {
     }
 
     pub fn has_alpha(&self) -> bool {
-        self.data.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
+        format(&self.data) == gdk::MemoryFormat::R8g8b8a8
     }
 
     /// Without copying them.
     pub fn into_texture(self) -> gdk::MemoryTexture {
-        gdk::MemoryTexture::new(self.w as i32, self.h as i32, gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_owned(self.data), self.w * 4)
+        gdk::MemoryTexture::new(self.w as i32, self.h as i32, format(&self.data), &glib::Bytes::from_owned(self.data), self.w * 4)
     }
 
     pub fn part(&self, x: usize, y: usize, w: usize, h: usize) -> Pixels {
@@ -66,14 +66,7 @@ impl Pixels {
             return self.clone();
         }
         let side = |v: usize| (v * most / longest).max(1);
-        averaged(&self.data, (self.w, self.h), (side(self.w), side(self.h)), |p: &[u8; 4]| *p)
-    }
-
-    /// Straight from what a photo gives, without making it bigger first.
-    pub fn shrunk_from_rgb(data: &[u8], w: usize, h: usize, most: usize) -> Pixels {
-        let longest = w.max(h).max(1);
-        let side = |v: usize| if longest <= most { v } else { (v * most / longest).max(1) };
-        averaged(data, (w, h), (side(w), side(h)), |p: &[u8; 3]| [p[0], p[1], p[2], 255])
+        averaged(&self.data, (self.w, self.h), (side(self.w), side(self.h)))
     }
 
     /// Any size, with a good filter.
@@ -103,8 +96,16 @@ impl Pixels {
     }
 }
 
+/// What GTK has to know about these colors. The card draws the ones without transparency straight away; the
+/// others it prepares first.
+pub fn format(data: &[u8]) -> gdk::MemoryFormat {
+    // Many at once: this looks at all of them
+    let opaque = data.chunks(4096).all(|part| part.as_chunks::<4>().0.iter().fold(255, |a, p| a & p[3]) == 255);
+    if opaque { gdk::MemoryFormat::R8g8b8x8 } else { gdk::MemoryFormat::R8g8b8a8 }
+}
+
 /// Each pixel of the small one is the average of what falls on it.
-fn averaged<const N: usize>(data: &[u8], (fw, fh): (usize, usize), (w, h): (usize, usize), color: impl Fn(&[u8; N]) -> [u8; 4] + Sync) -> Pixels {
+fn averaged(data: &[u8], (fw, fh): (usize, usize), (w, h): (usize, usize)) -> Pixels {
     let mut out = Pixels::new(w, h);
     let edges = |i: usize, from: usize, to: usize| (i * from / to, ((i + 1) * from).div_ceil(to));
     rows(&mut out.data, w * 4, |y, line| {
@@ -113,9 +114,8 @@ fn averaged<const N: usize>(data: &[u8], (fw, fh): (usize, usize), (w, h): (usiz
             let (x0, x1) = edges(x, fw, w);
             let (mut sum, mut alpha, mut count) = ([0u32; 3], 0u32, 0u32);
             for row in y0..y1 {
-                let start = row * fw * N;
-                for p in data[start + x0 * N..start + x1 * N].as_chunks::<N>().0 {
-                    let p = color(p);
+                let start = row * fw * 4;
+                for p in data[start + x0 * 4..start + x1 * 4].as_chunks::<4>().0 {
                     let a = p[3] as u32;
                     for c in 0..3 {
                         sum[c] += p[c] as u32 * a;
@@ -517,9 +517,6 @@ mod tests {
         q.paste(&part, 62, 7);
         assert_eq!((q.at(63, 7), q.at(61, 7)), (p.at(11, 2), [0; 4]));
         assert_eq!(p.resized(128, 16).w, 128);
-        let rgb: Vec<u8> = p.data.as_chunks::<4>().0.iter().flat_map(|c| [c[0], c[1], c[2]]).collect();
-        assert_eq!(Pixels::shrunk_from_rgb(&rgb, 64, 8, 16), s);
-        assert_eq!(Pixels::shrunk_from_rgb(&rgb, 64, 8, 500), p);
     }
 
     #[test]

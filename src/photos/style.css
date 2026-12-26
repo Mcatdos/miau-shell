@@ -152,3 +152,19 @@ video controls button:hover { background-color: rgba(255,255,255,.12); }
 video controls scale { margin: 0 8px; }
 video controls scale trough { background: rgba(255,255,255,.35); }
 video image.osd, video .osd.circular { background: rgba(22,23,28,.7); color: #fff; border-radius: 99px; padding: 16px; min-width: 32px; min-height: 32px; }
+
+.convert { padding: 4px 18px 18px; min-width: 740px; }
+.convert .files { background-color: color-mix(in srgb, var(--ink) 4%, transparent); border-radius: 8px; padding: 4px; }
+.convert .file { padding: 4px 4px 4px 6px; }
+.convert .file button.tool { min-width: 28px; min-height: 28px; }
+.convert .little { border-radius: 5px; background-color: color-mix(in srgb, var(--ink) 8%, transparent); }
+.convert .bad { color: #ff8a80; opacity: 1; }
+.convert dropdown > button { min-height: 32px; border-radius: 6px; }
+.convert progressbar trough, .convert progressbar progress { min-height: 5px; border-radius: 9px; border: none; box-shadow: none; }
+.convert progressbar trough { background: color-mix(in srgb, var(--ink) 14%, transparent); }
+.convert progressbar progress { background: var(--accent); }
+flowboxchild { padding: 0; }
+flowboxchild:hover, flowboxchild:focus { background: none; }
+button.chip-format { min-height: 30px; padding: 0 4px; font-size: 11.5px; background-color: color-mix(in srgb, var(--ink) 6%, transparent); }
+button.chip-format:hover { background-color: color-mix(in srgb, var(--ink) 12%, transparent); }
+button.chip-format.on { background-color: var(--accent); color: var(--on); }

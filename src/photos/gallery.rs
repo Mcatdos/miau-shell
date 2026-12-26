@@ -681,13 +681,16 @@ impl Gallery {
             win.change_settings(|s| s.asked = true);
         }));
         let win = self.0.win.clone();
-        all.append(&look::Dial::new("Calidad al guardar JPEG", (60.0, 100.0), s.quality as f64, " %", move |v| win.change_settings(|s| s.quality = v as u8)).row);
+        all.append(&look::Dial::new("Calidad al guardar JPEG y WebP", (60.0, 100.0), s.quality as f64, " %", move |v| win.change_settings(|s| s.quality = v as u8)).row);
         all.append(&look::line());
         let tips = [
             ("← →", "Anterior y siguiente"),
             ("Rueda, Ctrl + −", "Acercar y alejar"),
             ("Ctrl+E", "Editar"),
             ("Ctrl+R", "Girar"),
+            ("Ctrl+S", "Cambiar tamaño"),
+            ("Ctrl+Mayús+S", "Convertir a otro formato"),
+            ("K", "Pausar una animación"),
             ("F · F5 · F11", "Tira, presentación, pantalla completa"),
             ("0 a 5 · L", "Estrellas y favorita"),
             ("F2 · F7 · F8", "Nombre, copiar a, mover a"),
@@ -755,7 +758,8 @@ impl Gallery {
                 look::popover(b, &row).popup();
             }));
             add("rotate", "Girar", Box::new(|g, _, p| acts::turn(&g.0.win, p, Turn::Right)));
-            add("resize", "Cambiar tamaño o formato", Box::new(|g, _, p| acts::resize(&g.0.win, p)));
+            add("resize", "Cambiar tamaño", Box::new(|g, _, p| acts::resize(&g.0.win, p)));
+            add("convert", "Convertir a otro formato", Box::new(|g, _, p| acts::convert(&g.0.win, p)));
             add("share", "Compartir", Box::new(|g, b, p| acts::share(&g.0.win, b, p)));
             add("print", "Imprimir", Box::new(|g, _, p| acts::print(&g.0.win, p)));
             add("copy", "Copiar", Box::new(|g, _, p| acts::copy(&g.0.win, &p)));
@@ -878,6 +882,8 @@ impl Gallery {
             K::F8 => acts::send_to_folder(&i.win, meant, true),
             K::c | K::C if control && shift => acts::copy_path(&i.win, &meant),
             K::c | K::C if control => acts::copy(&i.win, &meant),
+            K::s | K::S if control && shift => acts::convert(&i.win, meant),
+            K::s | K::S if control => acts::resize(&i.win, meant),
             K::p | K::P if control => acts::print(&i.win, meant),
             K::r | K::R if control => acts::turn(&i.win, meant, if shift { Turn::Left } else { Turn::Right }),
             K::_0 | K::_1 | K::_2 | K::_3 | K::_4 | K::_5 => {
