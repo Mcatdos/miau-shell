@@ -1,0 +1,10 @@
+{
+  "name": "Vapor",
+  "author": "miau-shell",
+  "about": "Como el modo Big Picture de Steam: filas de juegos y su imagen detrás",
+  "colors": { "ground": "#0E141B", "ground2": "#1B2838", "panel": "#23262E", "text": "#FFFFFF", "muted": "#8B929A", "accent": "#1A9FFF", "on_accent": "#FFFFFF", "focus": "#FFFFFF", "play": "#59BF40" },
+  "home": { "view": "row", "shape": "portrait", "size": 310, "gap": 16, "radius": 4, "grow": 0.0, "ring": 3, "glow": 26 },
+  "library": { "view": "wall", "shape": "portrait", "size": 262, "gap": 22, "radius": 4, "grow": 0.07, "ring": 3, "glow": 24 },
+  "background": { "kind": "blur", "shade": 0.42 },
+  "bar": "top"
+}

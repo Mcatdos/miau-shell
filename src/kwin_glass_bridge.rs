@@ -24,10 +24,6 @@ pub const WIN_CONTEXT_MENU: u32 = 6;
 pub const WIN_PREVIEW: u32 = 7;
 pub const WIN_NOTIFICATION: u32 = 8;
 pub const WIN_WIDGETS: u32 = 9;
-const WIN_APP: u32 = 10;
-const WIN_APP_MENU: u32 = 11;
-/// The effect that is running knows about the windows of our other programs.
-const FLAG_APPS: u32 = 1;
 
 // Fixed rect slot indices
 pub const SLOT_DOCK: usize = 0;
@@ -39,14 +35,6 @@ pub const SLOT_CONTEXT_MENU: usize = 5;
 pub const SLOT_PREVIEW: usize = 6;
 pub const SLOT_NOTIFICATION: usize = 7;
 pub const SLOT_WIDGETS_START: usize = 8;
-/// The last ones are for the programs that are not in this process. They cost nothing without windows.
-const SLOT_APP: usize = MIAU_MAX_RECTS - 2;
-const SLOT_APP_MENU: usize = MIAU_MAX_RECTS - 1;
-const SLOT_WIDGETS_END: usize = SLOT_APP;
-
-/// Corners of the windows and of the menus of those programs, before the theme rounds them.
-pub const APP_RADIUS: f32 = 14.0;
-pub const APP_MENU_RADIUS: f32 = 12.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -137,7 +125,7 @@ pub struct MiauGlassShm {
     pub passthrough_alpha: f32,
     pub rect_count: u32,
     pub config_gen: u32,
-    pub flags: u32,
+    pub pad0: u32,
     pub surfaces: [MiauSurfaceParams; 5],
     pub yoshuke: MiauYoshukeParams,
     pub rects: [MiauGlassRect; MIAU_MAX_RECTS],
@@ -148,8 +136,6 @@ pub struct MiauGlassShm {
 pub enum KwinPluginStatus {
     Active(String),
     NeedsUpdate { kwin_ver: String, plugin_ver: String },
-    /// It runs, but the shell brings a newer one that knows more.
-    Behind(String),
     InstalledInactive(String),
     NotInstalled(String),
 }
@@ -166,7 +152,6 @@ extern "C" {
         fd: i32,
         offset: i64,
     ) -> *mut std::ffi::c_void;
-    fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
     fn close(fd: i32) -> i32;
 }
 
@@ -186,7 +171,6 @@ static SHM_WRITER: OnceLock<Mutex<Option<ShmWriter>>> = OnceLock::new();
 static KWIN_PLUGIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The loaded effect knows how to move windows (it may be older than the shell).
 static KWIN_CAN_MOVE: AtomicBool = AtomicBool::new(false);
-static KWIN_KNOWS_APPS: AtomicBool = AtomicBool::new(false);
 static KWIN_GPU_ENABLED_BY_USER: AtomicBool = AtomicBool::new(true);
 
 fn with_shm<F: FnOnce(&mut ShmWriter)>(f: F) {
@@ -248,9 +232,6 @@ fn init_shm() -> Option<ShmWriter> {
             alpha: 1.0,
             pad0: 0.0,
         };
-        for (slot, win_id, surface_idx, radius) in [(SLOT_APP, WIN_APP, 1, APP_RADIUS), (SLOT_APP_MENU, WIN_APP_MENU, 2, APP_MENU_RADIUS)] {
-            slots[slot] = MiauGlassRect { win_id, surface_idx, radius, scale_x: 1.0, scale_y: 1.0, alpha: 1.0, ..Default::default() };
-        }
         let mut w = ShmWriter { ptr: shm, slots };
         flush_rects(&mut w);
         Some(w)
@@ -363,14 +344,6 @@ fn note_effect(active: bool, caps: Option<glib::Variant>) {
         let caps = caps.as_deref().and_then(|c| c.lines().find_map(|l| l.strip_prefix("caps="))).unwrap_or_default();
         let can = |what: &str| caps.split(',').any(|c| c == what);
         KWIN_CAN_MOVE.store(can("live"), Ordering::Relaxed);
-        KWIN_KNOWS_APPS.store(can("apps"), Ordering::Relaxed);
-        let flags = if can("apps") { FLAG_APPS } else { 0 };
-        with_shm(|w| {
-            // Safety: the mapping lives as long as the program
-            if unsafe { (*w.ptr).flags } != flags {
-                write_shm(w, |shm| shm.flags = flags);
-            }
-        });
     }
 }
 
@@ -537,35 +510,6 @@ pub fn sync_config(cfg: &ShellConfig) {
     });
 }
 
-/// Whether the windows of another program (this one, `miau-shell fotos`) have glass behind right now: the
-/// shell is running with it turned on, and the effect knows about them.
-pub fn apps_have_glass() -> bool {
-    let read = || -> Option<bool> {
-        let cname = CString::new(MIAU_GLASS_SHM_NAME).ok()?;
-        let size = std::mem::size_of::<MiauGlassShm>();
-        // Safety: it is only read, and only if the whole of it is there
-        let (magic, enabled, flags, pid) = unsafe {
-            let fd = shm_open(cname.as_ptr(), 0, 0);
-            if fd < 0 {
-                return None;
-            }
-            let whole = fs::metadata(format!("/proc/self/fd/{fd}")).is_ok_and(|m| m.len() >= size as u64);
-            let raw = if whole { mmap(ptr::null_mut(), size, 1, MAP_SHARED, fd, 0) } else { ptr::null_mut() };
-            close(fd);
-            if raw.is_null() || raw == usize::MAX as *mut std::ffi::c_void {
-                return None;
-            }
-            let shm = &*(raw as *const MiauGlassShm);
-            let said = (shm.magic, shm.enabled, shm.flags, shm.owner_pid);
-            munmap(raw, size);
-            said
-        };
-        let alive = fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|n| n.trim() == "miau-shell");
-        Some(magic == MIAU_GLASS_MAGIC && enabled != 0 && flags & FLAG_APPS != 0 && alive)
-    };
-    read().unwrap_or(false)
-}
-
 /// Updates the dock corner radius (`-1.0` = full pill, `0.0` = full-width flat bar).
 pub fn set_dock_radius(radius: f32) {
     with_shm(|w| {
@@ -649,12 +593,12 @@ pub fn clear_slot(slot: usize) {
 /// Replaces all desktop widget slots (`SLOT_WIDGETS_START..MIAU_MAX_RECTS`) in one atomic seqlock write!
 pub fn set_desktop_widget_rects(widgets: &[MiauGlassRect]) {
     with_shm(|w| {
-        for i in SLOT_WIDGETS_START..SLOT_WIDGETS_END {
+        for i in SLOT_WIDGETS_START..MIAU_MAX_RECTS {
             w.slots[i] = MiauGlassRect::default();
         }
         for (idx, r) in widgets.iter().enumerate() {
             let slot = SLOT_WIDGETS_START + idx;
-            if slot >= SLOT_WIDGETS_END {
+            if slot >= MIAU_MAX_RECTS {
                 break;
             }
             w.slots[slot] = *r;
@@ -677,7 +621,7 @@ pub fn update_desktop_widget_slot(
     rot_deg: f32,
 ) {
     let slot = SLOT_WIDGETS_START + widget_index;
-    if slot >= SLOT_WIDGETS_END {
+    if slot >= MIAU_MAX_RECTS {
         return;
     }
     set_panel_rect(
@@ -737,11 +681,7 @@ pub fn check_kwin_plugin_status() -> KwinPluginStatus {
     }
     if query_kwin_effect_active() {
         KWIN_PLUGIN_ACTIVE.store(true, Ordering::Relaxed);
-        if KWIN_KNOWS_APPS.load(Ordering::Relaxed) {
-            KwinPluginStatus::Active(kwin_ver)
-        } else {
-            KwinPluginStatus::Behind(kwin_ver)
-        }
+        KwinPluginStatus::Active(kwin_ver)
     } else {
         KWIN_PLUGIN_ACTIVE.store(false, Ordering::Relaxed);
         KwinPluginStatus::InstalledInactive(kwin_ver)

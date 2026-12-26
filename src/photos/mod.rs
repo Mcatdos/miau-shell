@@ -4,20 +4,20 @@
 mod acts;
 mod convert;
 mod converter;
-mod decode;
+pub mod decode;
 mod editor;
 mod files;
 mod gallery;
 mod grid;
 mod heal;
-mod icons;
+pub mod icons;
 mod info;
 mod look;
 mod marks;
 mod meta;
-mod motion;
+pub mod motion;
 mod native;
-mod pixels;
+pub mod pixels;
 mod save;
 mod shape;
 mod strip;
@@ -101,7 +101,7 @@ pub fn open(files: &[&Path], edit: bool) {
 }
 
 /// Where this program is, also after an update has replaced it.
-fn own_path() -> PathBuf {
+pub fn own_path() -> PathBuf {
     let path = std::env::current_exe().unwrap_or_else(|_| "miau-shell".into());
     PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)").to_string())
 }
@@ -125,19 +125,21 @@ pub fn install() {
         "[Desktop Entry]\nType=Service\nMimeType={TYPES}video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;\nActions=convert;\nX-KDE-Priority=TopLevel\n\n\
          [Desktop Action convert]\nName=Convertir…\nIcon={APP_ID}\nExec=\"{program}\" {WORD} {CONVERT} %F\n"
     );
-    let put = |file: PathBuf, text: &str| {
-        if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
-            return;
-        }
-        let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(file, text);
-    };
     put(data.join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg")), ICON);
     put(entry, &text);
     let menu = data.join("kio/servicemenus").join(format!("{APP_ID}.desktop"));
     put(menu.clone(), &service);
     // Dolphin only trusts the ones that can be run
     let _ = std::fs::set_permissions(menu, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+}
+
+/// Writes a file, if it does not say that already.
+pub fn put(file: PathBuf, text: &str) {
+    if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
+        return;
+    }
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(file, text);
 }
 
 const MAIN_TYPES: [&str; 12] = [

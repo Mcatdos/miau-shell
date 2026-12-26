@@ -1361,3 +1361,97 @@ scrollbar slider {
     background: rgba(239, 68, 68, 0.72);
     color: white;
 }
+
+/* The clock */
+.clock-big {
+    font-size: 46px;
+    font-weight: 300;
+    font-feature-settings: "tnum";
+    margin: 10px 0 8px;
+}
+
+.clock-number {
+    font-size: 40px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+}
+
+.clock-wheel {
+    min-width: 72px;
+}
+
+.clock-wheel .clock-number {
+    margin: -4px 0;
+}
+
+.clock-alarm {
+    font-size: 21px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}
+
+.clock-days {
+    margin: 8px 12px 4px;
+}
+
+.clock-days .p-btn {
+    padding: 4px 0;
+    min-width: 0;
+}
+
+.clock-note {
+    font-size: 12px;
+    color: alpha(var(--fg), 0.6);
+    margin: 2px 0 10px;
+}
+
+.clock-buttons {
+    margin: 10px 12px 4px;
+}
+
+.alarm {
+    padding: 30px 34px 26px;
+    min-width: 330px;
+}
+
+.alarm-time {
+    font-size: 84px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: var(--fg);
+}
+
+.alarm-label {
+    font-size: 20px;
+    color: alpha(var(--fg), 0.86);
+    margin-bottom: 20px;
+}
+
+.alarm-later,
+.alarm-stop {
+    border: none;
+    border-radius: calc(16px * var(--round));
+    font-size: 18px;
+    font-weight: 700;
+    margin-top: 8px;
+}
+
+.alarm-later {
+    min-height: 72px;
+    background: var(--accent);
+    color: var(--on-accent);
+}
+
+.alarm-later:hover {
+    background: var(--accent-hi);
+}
+
+.alarm-stop {
+    min-height: 46px;
+    background: alpha(var(--fg), 0.14);
+    color: var(--fg);
+}
+
+.alarm-stop:hover {
+    background: alpha(var(--fg), 0.24);
+}

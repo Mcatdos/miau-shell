@@ -5,6 +5,7 @@ mod calc;
 mod calendar;
 mod capture;
 mod clipboard;
+mod clock;
 mod context_menu;
 mod desktop;
 mod desktop_icons;
@@ -42,6 +43,7 @@ mod theme;
 mod tile_grid;
 mod tools;
 mod tray;
+mod tv;
 mod ui;
 mod wallpaper;
 mod weather;
@@ -120,8 +122,10 @@ fn main() {
     state::configure_low_ram_allocator();
 
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == photos::WORD) {
-        return photos::run(args.collect());
+    match args.next() {
+        Some(a) if a == photos::WORD => return photos::run(args.collect()),
+        Some(a) if a == tv::WORD => return tv::run(args.collect()),
+        _ => {}
     }
     state::choose_renderer();
 
@@ -184,11 +188,6 @@ fn main() {
                     ])
                     .spawn();
             }
-            kwin_glass_bridge::KwinPluginStatus::Behind(_) => {
-                let _ = std::process::Command::new("notify-send")
-                    .args(["-a", "MiauShell", "El cristal tiene una versión nueva", "Ahora también lo tienen las ventanas de Fotos. Está en Ajustes → Cristal → Actualizar ahora."])
-                    .spawn();
-            }
             _ => {}
         }
         jobs::serve(shared.clone(), notif_center.clone());
@@ -196,6 +195,7 @@ fn main() {
         let disks = disks::Disks::watch();
         let phones = phone::Phones::watch();
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
+        let clock = clock::Clock::start(app, &shared, notif_center.clone());
         let recorder = recorder::Recorder::new(shared.clone(), notif_center.clone(), osd.clone());
         let capture = capture::Capture::new(app, shared.clone(), notif_center.clone(), osd.clone(), recorder.clone());
         let tools = tools::Tools::new(notif_center.clone(), osd.clone(), capture.clone(), recorder.clone());
@@ -212,6 +212,7 @@ fn main() {
             disks.clone(),
             phones.clone(),
             tools.clone(),
+            clock.clone(),
         );
         {
             let (notifs, all) = (notif_center.clone(), disks.clone());
@@ -387,12 +388,14 @@ fn main() {
                     Some("record-window") => return films.film(tools::Film::Window),
                     Some("record-pause") => return films.recorder().toggle_pause(),
                     Some("replay") => return films.recorder().save_replay(),
+                    Some("tv") => return tv::open(),
                     Some("audio") => quick_panel::QuickTab::Audio,
                     Some("network") => quick_panel::QuickTab::Network,
                     Some("power") => quick_panel::QuickTab::Power,
                     Some("bluetooth") => quick_panel::QuickTab::Bluetooth,
                     Some("notifications") => quick_panel::QuickTab::Notifications,
                     Some("disks") => quick_panel::QuickTab::Disks,
+                    Some("clock") => quick_panel::QuickTab::Clock,
                     Some("calendar") => quick_panel::QuickTab::Calendar,
                     Some("phone") => quick_panel::QuickTab::Phone,
                     Some("screens") => quick_panel::QuickTab::Screens,
@@ -400,6 +403,17 @@ fn main() {
                     _ => return,
                 };
                 qp.toggle_at(tab, mid);
+            });
+            app.add_action(&act);
+        }
+
+        // `gapplication action dev.obed.MiauShell alarm "'5:45 Despertar'"`
+        {
+            let act = gio::SimpleAction::new("alarm", Some(glib::VariantTy::STRING));
+            act.connect_activate(move |_, param| {
+                if let Some(text) = param.and_then(|p| p.str()) {
+                    clock.quick_alarm(text);
+                }
             });
             app.add_action(&act);
         }
@@ -415,7 +429,11 @@ fn main() {
             });
             app.add_action(&act);
         }
-        std::thread::spawn(photos::install);
+        std::thread::spawn(|| {
+            photos::install();
+            tv::install();
+            clock::install();
+        });
 
         let desktop_win = desktop::build_desktop(
             app,

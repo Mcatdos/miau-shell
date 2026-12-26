@@ -1,0 +1,11 @@
+{
+  "name": "Arcade",
+  "author": "miau-shell",
+  "about": "Una rueda de títulos, luces de neón y una pantalla vieja",
+  "font": "monospace",
+  "colors": { "ground": "#07020F", "ground2": "#3A0A5E", "panel": "#160726", "text": "#E9FFFB", "muted": "#A97BE0", "accent": "#FF2BD6", "on_accent": "#0A0014", "focus": "#00F0FF", "play": "#00F0FF" },
+  "home": { "view": "wheel", "shape": "wide", "size": 330, "gap": 10, "radius": 0, "grow": 0.0, "ring": 4, "glow": 46, "names": true },
+  "library": { "view": "wall", "shape": "portrait", "size": 232, "gap": 26, "radius": 0, "grow": 0.09, "ring": 4, "glow": 38, "dim": 0.45 },
+  "background": { "kind": "grid", "shade": 0.0, "scanlines": 0.22 },
+  "bar": "top"
+}

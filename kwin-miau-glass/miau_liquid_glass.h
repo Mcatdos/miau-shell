@@ -58,7 +58,6 @@ private:
     uint32_t identifyWindow(KWin::EffectWindow *w, const MiauGlassShm &snap) const;
     void updateBackgroundItems();
     void claimAnimations(KWin::EffectWindow *w);
-    void noteApp(KWin::EffectWindow *w);
     bool ensureShaders();
     bool ensureBuffers(int w, int h);
     void renderPassQuad(KWin::GLFramebuffer *dstFbo, KWin::GLShader *shader, KWin::GLTexture *srcTex, float offset);
@@ -97,9 +96,6 @@ private:
     };
     std::unordered_map<KWin::RenderView *, ViewState> m_views;
     ViewState *m_view = nullptr;
-
-    // Windows of the other programs of the shell, which are in a process of their own
-    std::unordered_map<const KWin::EffectWindow *, uint32_t> m_apps;
 
     // Last `gen` of each live window whose new content has arrived
     std::unordered_map<uint32_t, uint32_t> m_landed;

@@ -493,10 +493,6 @@ pub fn build_settings_window(
                         ),
                         "Actualizar ahora",
                     ),
-                    crate::kwin_glass_bridge::KwinPluginStatus::Behind(_) => (
-                        "Hay una versión nueva del cristal: también lo pone en las ventanas de Fotos".to_string(),
-                        "Actualizar ahora",
-                    ),
                     crate::kwin_glass_bridge::KwinPluginStatus::InstalledInactive(ver) => (
                         format!(
                             "Plugin GPU KWin {ver} instalado pero inactivo (usando respaldo)"

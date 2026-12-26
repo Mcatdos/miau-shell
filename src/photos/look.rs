@@ -11,11 +11,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const CSS: &str = include_str!("style.css");
-/// What changes when there is glass behind the windows.
-const GLASS: &str = include_str!("glass.css");
 
-/// The style, with the colors chosen for the shell. When the panels of the shell are glass so are the
-/// windows of this, with the same settings; without it, light or dark as the colors of KDE.
+/// The style, with the colors chosen for the shell. Light if the colors of KDE are.
 pub fn load_style() {
     if let Some((s, font)) = gtk4::Settings::default().zip(crate::kde_look::system_font()) {
         s.set_gtk_font_name(Some(&font));
@@ -53,25 +50,18 @@ pub fn load_style() {
 struct Shell {
     #[serde(default)]
     theme: Theme,
-    #[serde(default = "yes")]
-    dark: bool,
 }
 
-fn yes() -> bool {
-    true
-}
-
-/// Reads again what it depends on. Also when somebody comes back to the window, in case the glass is gone.
-pub fn refresh_style() {
+/// Reads again what it depends on.
+fn refresh_style() {
     let Some(display) = gdk::Display::default() else { return };
     let config = dirs::config_dir().unwrap_or_default();
-    let shell: Shell = std::fs::read(config.join("miau-shell/config.json"))
+    let theme = std::fs::read(config.join("miau-shell/config.json"))
         .ok()
-        .and_then(|d| serde_json::from_slice(&d).ok())
-        .unwrap_or(Shell { theme: Theme::default(), dark: true });
-    let glass = crate::kwin_glass_bridge::apps_have_glass();
-    let light = if glass { !shell.dark } else { std::fs::read_to_string(config.join("kdeglobals")).is_ok_and(|t| is_light(&t)) };
-    let (css, accent) = style(&shell.theme, light, glass);
+        .and_then(|d| serde_json::from_slice::<Shell>(&d).ok())
+        .map_or_else(Theme::default, |s| s.theme);
+    let light = std::fs::read_to_string(config.join("kdeglobals")).is_ok_and(|t| is_light(&t));
+    let (css, accent) = style(&theme, light);
     ACCENT.set(accent);
     STYLE.with_borrow_mut(|slot| {
         let (provider, now) = slot.get_or_insert_with(|| {
@@ -86,20 +76,13 @@ pub fn refresh_style() {
     });
 }
 
-fn style(theme: &Theme, light: bool, glass: bool) -> (String, Rgb) {
+fn style(theme: &Theme, light: bool) -> (String, Rgb) {
     let accent = if light { theme.accent.mix(Rgb::BLACK, 0.3) } else { theme.accent };
     let ground = if light { Rgb(243, 243, 243).mix(theme.accent, 0.05) } else { Rgb(32, 34, 40).mix(theme.tint, 0.55) };
-    let ground = if glass { theme.glass(!light) } else { ground };
-    let ink = match (light, glass) {
-        (true, _) => Rgb(24, 26, 32),
-        (false, true) => theme.text,
-        _ => Rgb::WHITE,
-    };
+    let ink = if light { Rgb(24, 26, 32) } else { Rgb::WHITE };
     let on = if light { Rgb::WHITE } else { Rgb(10, 14, 20) };
-    let round = |base: f32| (base * theme.roundness).round();
     let vars = format!(
-        "window.photos {{ --accent: {}; --on: {}; --ground: {}; --panel: {}; --raised: {}; --ink: {}; --menu: {}; --edge: {}; \
-         --edge-seen: {:.0}%; --round: {}px; --round-menu: {}px; --round-part: {}px; }}\n",
+        "window.photos {{ --accent: {}; --on: {}; --ground: {}; --panel: {}; --raised: {}; --ink: {}; --menu: {}; }}\n",
         accent.hex(),
         on.hex(),
         ground.hex(),
@@ -107,13 +90,8 @@ fn style(theme: &Theme, light: bool, glass: bool) -> (String, Rgb) {
         ground.mix(if light { Rgb::BLACK } else { Rgb::WHITE }, if light { 0.05 } else { 0.11 }).hex(),
         ink.hex(),
         ground.mix(Rgb::WHITE, if light { 0.8 } else { 0.045 }).hex(),
-        theme.edge.hex(),
-        theme.edge_strength.clamp(0.0, 1.0) * 100.0,
-        round(crate::kwin_glass_bridge::APP_RADIUS),
-        round(crate::kwin_glass_bridge::APP_MENU_RADIUS),
-        round(8.0),
     );
-    (vars + CSS + if glass { GLASS } else { "" }, accent)
+    (vars + CSS, accent)
 }
 
 thread_local! {

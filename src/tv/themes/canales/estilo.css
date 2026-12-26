@@ -1,0 +1,8 @@
+.head { background: linear-gradient(to bottom, #FFFFFF, #D3DAE1); border-top: calc(3 * var(--u)) solid #34B6E4; border-radius: calc(60 * var(--u)) calc(60 * var(--u)) 0 0; box-shadow: 0 calc(-4 * var(--u)) calc(16 * var(--u)) rgba(60, 90, 120, .16); }
+.clock { color: #7C8A97; font-weight: 400; }
+.foot { background: none; }
+.choice, .play { border-radius: 999px; }
+.choice.at { background: white; color: #34B6E4; box-shadow: 0 0 0 calc(4 * var(--u)) #34B6E4; }
+.play { background: white; color: #34B6E4; box-shadow: 0 0 0 calc(3 * var(--u)) #B9C6D0; }
+.play.at { background: #34B6E4; color: white; box-shadow: 0 0 0 calc(5 * var(--u)) #A7E1F5; }
+.side { border-radius: calc(36 * var(--u)); margin: calc(20 * var(--u)); }

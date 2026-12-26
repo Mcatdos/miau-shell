@@ -1,0 +1,10 @@
+{
+  "name": "Cruceta",
+  "author": "miau-shell",
+  "about": "Grupos de lado a lado, juegos de arriba a abajo y olas de seda detrás",
+  "colors": { "ground": "#1B0A2E", "ground2": "#A02A6B", "panel": "#2A1040", "text": "#FFFFFF", "muted": "#D9B8D4", "accent": "#FF79B0", "on_accent": "#2A0A1E", "focus": "#FFFFFF", "play": "#FF79B0" },
+  "home": { "view": "cross", "shape": "wide", "size": 92, "gap": 22, "radius": 3, "grow": 0.0, "ring": 0, "glow": 20, "names": true },
+  "library": { "view": "cross", "shape": "wide", "size": 92, "gap": 22, "radius": 3, "grow": 0.0, "ring": 0, "glow": 20, "names": true },
+  "background": { "kind": "waves", "shade": 0.0 },
+  "bar": "top"
+}

@@ -47,8 +47,24 @@ impl Player {
         // Nobody will hear the ones that are left when this goes away, and the thread ends
         let (send, from) = sync_channel(AHEAD);
         let file = file.to_path_buf();
-        std::thread::spawn(move || read(&file, &send));
+        std::thread::spawn(move || {
+            if let Some(frames) = std::fs::read(&file).ok().and_then(|data| frames_of(data, Some(&file))) {
+                read(frames, &send, true);
+            }
+        });
         Self { from, kept: Vec::new(), weight: 0, complete: false, at: 0 }
+    }
+
+    /// Only once, without keeping anything: after the last one there is nothing else.
+    pub fn once(data: Vec<u8>) -> Self {
+        let (send, from) = sync_channel(AHEAD);
+        std::thread::spawn(move || {
+            if let Some(frames) = frames_of(data, None) {
+                read(frames, &send, false);
+            }
+        });
+        // It is already over what can be kept
+        Self { from, kept: Vec::new(), weight: KEEP, complete: false, at: 0 }
     }
 
     pub fn next(&mut self) -> Turn {
@@ -89,11 +105,7 @@ trait Frames: Send {
     fn start_over(&mut self) -> bool;
 }
 
-fn read(file: &Path, send: &SyncSender<Said>) {
-    let Some(mut frames) = frames_of(file) else {
-        let _ = send.send(Said::Done);
-        return;
-    };
+fn read(mut frames: Box<dyn Frames>, send: &SyncSender<Said>, again: bool) {
     let (w, h) = frames.size();
     if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > 100_000_000) {
         return;
@@ -113,7 +125,7 @@ fn read(file: &Path, send: &SyncSender<Said>) {
             }
         }
         // It is all on the other side, or there is nothing to repeat
-        if given < 2 || given * w * h * 4 <= KEEP {
+        if !again || given < 2 || given * w * h * 4 <= KEEP {
             let _ = send.send(Said::Done);
             return;
         }
@@ -138,8 +150,8 @@ fn texture(canvas: &[u8], (w, h): (usize, usize), patch: Patch, before: Option<&
     b.build().upcast()
 }
 
-fn frames_of(file: &Path) -> Option<Box<dyn Frames>> {
-    let data = std::fs::read(file).ok()?;
+/// Without `file`, only of the kinds that are read here.
+fn frames_of(data: Vec<u8>, file: Option<&Path>) -> Option<Box<dyn Frames>> {
     if data.starts_with(b"GIF8") {
         return Some(Box::new(Gif::new(data)?));
     }
@@ -147,12 +159,12 @@ fn frames_of(file: &Path) -> Option<Box<dyn Frames>> {
         return Some(Box::new(Apng::new(data)?));
     }
     if data.get(8..12) == Some(b"WEBP") {
-        return match WebPFrames::new(data) {
+        return match WebPFrames::new(data.clone()) {
             Some(w) => Some(Box::new(w)),
-            None => Some(Box::new(SlowWebP::new(std::fs::read(file).ok()?)?)),
+            None => Some(Box::new(SlowWebP::new(data)?)),
         };
     }
-    Some(Box::new(Piped::new(file)?))
+    Some(Box::new(Piped::new(file?)?))
 }
 
 /// Whether it has more than one frame, without reading them.

@@ -1,6 +1,7 @@
 //! Panels that open from the icons of the taskbar: sound, network, energy, Bluetooth and notices.
 //! Each icon has its own; they share one window because only one is open at a time.
 
+use crate::clock::{self, Clock};
 use crate::disks::{size_text, Disks, Volume};
 use crate::glass_panel::GlassPanelOptions;
 use crate::icons::make_themed_icon;
@@ -35,6 +36,7 @@ pub enum QuickTab {
     Notifications,
     Disks,
     Calendar,
+    Clock,
     Phone,
     Screens,
     Tools,
@@ -50,6 +52,7 @@ pub struct QuickPanel {
     phones: Phones,
     state: SharedState,
     tools: Tools,
+    clock: Clock,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
 }
@@ -63,6 +66,7 @@ impl QuickPanel {
         disks: Disks,
         phones: Phones,
         tools: Tools,
+        clock: Clock,
     ) -> Self {
         let root = ui::vbox(0);
         root.add_css_class("p-panel");
@@ -97,6 +101,7 @@ impl QuickPanel {
             phones: phones.clone(),
             state: state.clone(),
             tools: tools.clone(),
+            clock: clock.clone(),
             opening_at: Rc::new(Cell::new(None)),
         };
         popup.connect_visibility(move |open| {
@@ -123,6 +128,13 @@ impl QuickPanel {
             let p = panel.clone();
             phones.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Phone {
+                    p.load();
+                }
+            });
+            let p = panel.clone();
+            // Something has sounded, or it was changed from outside
+            clock.connect_rang(move || {
+                if p.is_visible() && p.showing.get() == QuickTab::Clock {
                     p.load();
                 }
             });
@@ -217,6 +229,21 @@ impl QuickPanel {
                 let popup = self.popup.clone();
                 let weather = crate::weather::card(&self.state, Rc::new(move || popup.refit()));
                 crate::calendar::build(&self.body, &weather);
+                let clock = ui::row_button(&ui::row(Some(&ui::icon("alarm-symbolic", 18)), "Reloj", &self.clock.summary()));
+                let me = self.clone();
+                clock.connect_clicked(move |_| {
+                    me.showing.set(QuickTab::Clock);
+                    let me = me.clone();
+                    glib::idle_add_local_once(move || me.load());
+                });
+                self.body.append(&clock);
+                self.content_ready();
+            }
+            QuickTab::Clock => {
+                ui::clear(&self.body);
+                let (refit, hold) = (self.popup.clone(), self.popup.clone());
+                let host = clock::panel::Host { refit: Rc::new(move || refit.refit()), hold: Rc::new(move || hold.hold_open(300)) };
+                clock::panel::build(&self.body, &self.clock, host);
                 self.content_ready();
             }
         }
@@ -1027,6 +1054,7 @@ impl QuickPanel {
         if tools::has("zbarimg") {
             add("view-barcode-qr", "Leer un código QR", "De cualquier parte de la pantalla", with(Tools::read_code));
         }
+        add("input-gaming-symbolic", "Modo TV", "Tus juegos en grande, con el control", Box::new(crate::tv::open));
         if tools::has("plasma-emojier") {
             add("face-smile-symbolic", "Emojis", "", Box::new(|| crate::apps::run_command("plasma-emojier", &[])));
         }

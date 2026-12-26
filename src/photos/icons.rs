@@ -97,6 +97,18 @@ fn drawing(name: &str) -> &'static str {
         "gear" => "M10 7.3 a2.7 2.7 0 1 0 0 5.4 a2.7 2.7 0 1 0 0 -5.4 Z M8.8 2.8 H11.2 L11.7 5 L13.5 6 L15.6 5.3 L16.9 7.4 L15.3 9 V11 L16.9 12.6 L15.6 14.7 L13.5 14 L11.7 15 L11.2 17.2 H8.8 L8.3 15 L6.5 14 L4.4 14.7 L3.1 12.6 L4.7 11 V9 L3.1 7.4 L4.4 5.3 L6.5 6 L8.3 5 Z",
         "keyboard" => "M4 5 H16 A1.2 1.2 0 0 1 17.2 6.2 V13.8 A1.2 1.2 0 0 1 16 15 H4 A1.2 1.2 0 0 1 2.8 13.8 V6.2 A1.2 1.2 0 0 1 4 5 Z M5.5 8 H6 M8.3 8 H8.8 M11.2 8 H11.7 M14 8 H14.5 M7 12 H13",
         "bulb" => "M7.5 13.5 C7.5 11.5 5.2 10.5 5.2 7.6 A4.8 4.8 0 0 1 14.8 7.6 C14.8 10.5 12.5 11.5 12.5 13.5 Z M7.8 15.5 H12.2 M8.6 17.3 H11.4",
+        "home" => "M3.5 9.5 L10 3.8 L16.5 9.5 M5 8.5 V16.2 H8.3 V12 H11.7 V16.2 H15 V8.5",
+        "library" => "M3.5 4 H7 V16 H3.5 Z M8.7 4 H12.2 V16 H8.7 Z M13.4 4.9 L16 4.2 L18 15 L15.4 15.7 Z",
+        "pad" => "M6.2 5.5 H13.8 C16.5 5.5 17.5 9 17.8 12.2 C18 14.6 15.6 15.4 14.2 13.6 L13 12 H7 L5.8 13.6 C4.4 15.4 2 14.6 2.2 12.2 C2.5 9 3.5 5.5 6.2 5.5 Z M7 7.3 V10.3 M5.5 8.8 H8.5|M12.3 7.6 a0.8 0.8 0 1 0 1.6 0 a0.8 0.8 0 1 0 -1.6 0 Z M13.6 9.6 a0.8 0.8 0 1 0 1.6 0 a0.8 0.8 0 1 0 -1.6 0 Z",
+        "power" => "M10 3 V9.5 M6.3 5.2 A6.3 6.3 0 1 0 13.7 5.2",
+        "moon" => "M16.3 11.8 A6.8 6.8 0 1 1 8.2 3.7 A5.4 5.4 0 0 0 16.3 11.8 Z",
+        "exit" => "M8.5 3.5 H5 A1.5 1.5 0 0 0 3.5 5 V15 A1.5 1.5 0 0 0 5 16.5 H8.5 M8 10 H16.8 M13.3 6.5 L16.8 10 L13.3 13.5",
+        "trophy" => "M6 3.5 H14 V8 A4 4 0 0 1 6 8 Z M6 5 H3.5 C3.5 7.5 4.5 8.8 6.3 9 M14 5 H16.5 C16.5 7.5 15.5 8.8 13.7 9 M10 12 V14.5 M7 16.5 H13 M8 16.5 C8 15.2 8.8 14.5 10 14.5 C11.2 14.5 12 15.2 12 16.5",
+        "volume" => "M3.5 8 H6 L10 4.5 V15.5 L6 12 H3.5 Z M12.6 7.5 C13.8 9 13.8 11 12.6 12.5 M14.8 5.6 C17 8.2 17 11.8 14.8 14.4",
+        "battery" => "M4 6.5 H14.5 A1.2 1.2 0 0 1 15.7 7.7 V12.3 A1.2 1.2 0 0 1 14.5 13.5 H4 A1.2 1.2 0 0 1 2.8 12.3 V7.7 A1.2 1.2 0 0 1 4 6.5 Z M17.6 9 V11|M4.6 8.2 H11 V11.8 H4.6 Z",
+        "screen" => "M4 4.5 H16 A1.2 1.2 0 0 1 17.2 5.7 V12.8 A1.2 1.2 0 0 1 16 14 H4 A1.2 1.2 0 0 1 2.8 12.8 V5.7 A1.2 1.2 0 0 1 4 4.5 Z M7 16.8 H13 M10 14 V16.8",
+        "download" => "M10 3.5 V12.5 M6 8.8 L10 12.8 L14 8.8 M4 16.2 H16",
+        "film" => "M4.5 4 H15.5 A1.2 1.2 0 0 1 16.7 5.2 V14.8 A1.2 1.2 0 0 1 15.5 16 H4.5 A1.2 1.2 0 0 1 3.3 14.8 V5.2 A1.2 1.2 0 0 1 4.5 4 Z M6.8 4 V16 M13.2 4 V16 M3.3 8 H6.8 M3.3 12 H6.8 M13.2 8 H16.7 M13.2 12 H16.7",
         _ => "M5 5 H15 V15 H5 Z",
     }
 }
@@ -128,7 +140,11 @@ mod imp {
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let me = self.obj();
-            let side = self.size.get() as f32;
+            // With no size of its own, it takes what the style gives it
+            let side = match self.size.get() {
+                0 => me.width().min(me.height()) as f32,
+                s => s as f32,
+            };
             let (x, y) = ((me.width() as f32 - side) / 2.0, (me.height() as f32 - side) / 2.0);
             snapshot.save();
             snapshot.translate(&graphene::Point::new(x, y));
@@ -146,6 +162,24 @@ mod imp {
             snapshot.restore();
         }
     }
+}
+
+/// The same drawings, for whoever draws by itself.
+pub fn draw(to: &gtk4::Snapshot, name: &str, area: &graphene::Rect, color: &gtk4::gdk::RGBA) {
+    let (lines, fill) = drawing(name).split_once('|').unwrap_or((drawing(name), ""));
+    to.save();
+    to.translate(&area.top_left());
+    to.scale(area.width() / 20.0, area.height() / 20.0);
+    if let Some(p) = gsk::Path::parse(fill).ok().filter(|_| !fill.is_empty()) {
+        to.append_fill(&p, gsk::FillRule::Winding, color);
+    }
+    if let Some(p) = gsk::Path::parse(lines).ok().filter(|_| !lines.is_empty()) {
+        let stroke = gsk::Stroke::new(1.25);
+        stroke.set_line_cap(gsk::LineCap::Round);
+        stroke.set_line_join(gsk::LineJoin::Round);
+        to.append_stroke(&p, &stroke, color);
+    }
+    to.restore();
 }
 
 glib::wrapper! {

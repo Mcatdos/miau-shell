@@ -1,0 +1,8 @@
+.head, .foot { background: none; }
+.clock { color: #00F0FF; }
+.title { text-transform: uppercase; }
+.side { background: alpha(#160726, .97); border-right: calc(4 * var(--u)) solid #FF2BD6; }
+.choice, .play { border-radius: 0; text-transform: uppercase; }
+.choice.at { background: #FF2BD6; color: #0A0014; box-shadow: 0 0 calc(24 * var(--u)) #FF2BD6; }
+.play { background: none; color: #00F0FF; box-shadow: inset 0 0 0 calc(3 * var(--u)) #00F0FF; }
+.play.at { background: #00F0FF; color: #0A0014; box-shadow: 0 0 calc(30 * var(--u)) #00F0FF; }

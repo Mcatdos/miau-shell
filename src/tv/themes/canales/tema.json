@@ -1,0 +1,10 @@
+{
+  "name": "Canales",
+  "author": "miau-shell",
+  "about": "Claro y redondito: una pared de canales, con un reloj grande abajo",
+  "colors": { "ground": "#F4F6F8", "ground2": "#DCE3EA", "panel": "#FFFFFF", "text": "#4A5560", "muted": "#8A97A3", "accent": "#34B6E4", "on_accent": "#FFFFFF", "focus": "#34B6E4", "play": "#34B6E4" },
+  "home": { "view": "wall", "shape": "wide", "size": 142, "gap": 24, "radius": 26, "grow": 0.05, "ring": 5, "glow": 0 },
+  "library": { "view": "wall", "shape": "square", "size": 170, "gap": 24, "radius": 40, "grow": 0.06, "ring": 5, "glow": 0 },
+  "background": { "kind": "plain" },
+  "bar": "bottom"
+}

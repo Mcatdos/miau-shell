@@ -105,11 +105,6 @@ impl Window {
                 glib::Propagation::Proceed
             });
         }
-        me.0.win.connect_is_active_notify(|w| {
-            if w.is_active() {
-                look::refresh_style();
-            }
-        });
         me.listen_keys();
         me.take_drops();
         me

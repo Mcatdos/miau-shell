@@ -1,0 +1,7 @@
+window.tv { font-weight: 300; }
+.head { background: none; }
+.foot { background: none; }
+.side { background: linear-gradient(to right, color-mix(in srgb, var(--ground) 96%, transparent), color-mix(in srgb, var(--ground) 55%, transparent)); }
+.choice { border-radius: 0; }
+.choice.at { background: linear-gradient(to right, alpha(white, .28), transparent); color: white; box-shadow: none; }
+.play.at, .play { border-radius: 0; }

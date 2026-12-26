@@ -30,13 +30,8 @@ MiauLiquidGlassEffect::MiauLiquidGlassEffect()
     ensureShmMapped();
     connect(effects, &EffectsHandler::windowDeleted, this, [this](EffectWindow *w) {
         m_glassItems.erase(w);
-        m_apps.erase(w);
         markAllDirty();
     });
-    connect(effects, &EffectsHandler::windowAdded, this, &MiauLiquidGlassEffect::noteApp);
-    for (EffectWindow *w : effects->stackingOrder()) {
-        noteApp(w);
-    }
     // The shell animates its own panels. Glide, Scale or Fade would paint them into an empty offscreen
     // buffer while they open, and the glass, which samples what is behind, would come out black.
     connect(effects, &EffectsHandler::windowAdded, this, &MiauLiquidGlassEffect::claimAnimations);
@@ -202,34 +197,8 @@ static uint64_t glassKey(const EffectWindow *w, uint32_t index)
     return (uint64_t(reinterpret_cast<uintptr_t>(w)) << 8) ^ index;
 }
 
-// Fotos: its windows are glass from side to side, and so are its menus.
-void MiauLiquidGlassEffect::noteApp(EffectWindow *w)
-{
-    if (!w) {
-        return;
-    }
-    if (w->windowClass().contains(QLatin1String("dev.obed.MiauFotos"), Qt::CaseInsensitive)) {
-        m_apps[w] = w->isPopupWindow() ? MIAU_WIN_APP_MENU : MIAU_WIN_APP;
-        return;
-    }
-    // A menu may come without a name, but it belongs to the same program
-    for (const auto &[other, kind] : m_apps) {
-        if (other->pid() == w->pid()) {
-            m_apps[w] = w->isPopupWindow() ? MIAU_WIN_APP_MENU : MIAU_WIN_APP;
-            return;
-        }
-    }
-}
-
 void MiauLiquidGlassEffect::claimAnimations(EffectWindow *w)
 {
-    // Its glass cannot follow what other effects do while a window appears or goes away
-    if (m_apps.contains(w)) {
-        const QVariant self = QVariant::fromValue(static_cast<void *>(this));
-        w->setData(WindowAddedGrabRole, self);
-        w->setData(WindowClosedGrabRole, self);
-        return;
-    }
     MiauGlassShm snap{};
     if (!w || !ensureShmMapped() || !readSnapshot(snap) || w->pid() != snap.owner_pid) {
         return;
@@ -271,14 +240,7 @@ static RectF sampledBounds(const EffectWindow *w, const MiauGlassRect &gr)
 
 uint32_t MiauLiquidGlassEffect::identifyWindow(EffectWindow *w, const MiauGlassShm &snap) const
 {
-    if (!w || w->isDeleted() || !w->isVisible()) {
-        return MIAU_WIN_NONE;
-    }
-    if (const auto app = m_apps.find(w); app != m_apps.end()) {
-        // In full screen there is nothing behind to be seen
-        return w->isFullScreen() ? uint32_t(MIAU_WIN_NONE) : app->second;
-    }
-    if (w->pid() != snap.owner_pid) {
+    if (!w || w->pid() != snap.owner_pid || w->isDeleted() || !w->isVisible()) {
         return MIAU_WIN_NONE;
     }
     if (w->isDesktop()) {
@@ -398,7 +360,7 @@ uint32_t MiauLiquidGlassEffect::identifyWindow(EffectWindow *w, const MiauGlassS
 QString MiauLiquidGlassEffect::debug(const QString &) const
 {
     QString out;
-    out += QStringLiteral("caps=live,apps\n"); // read by the shell
+    out += QStringLiteral("caps=live\n"); // read by the shell
     out += QStringLiteral("shm_mapped=%1 valid=%2 shaders_ok=%3 shaders_failed=%4 drawn=%5\n")
                .arg(m_shm != nullptr)
                .arg(m_frameSnapValid)
@@ -841,14 +803,11 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     // 2. Determine blur strength for active engine
     const uint32_t sidx = std::min<uint32_t>(gr.surface_idx, 4);
     const MiauSurfaceParams &sp = snap.surfaces[sidx];
-    // A window has a lot to read on it: a little blur, even if the panels are as clear as water, keeps the
-    // words of what is behind from mixing with its own
-    const float frost = gr.win_id == MIAU_WIN_APP ? std::max(sp.frost, 0.14f) : sp.frost;
     float blurPx = 0.0f;
     if (snap.engine == 1 && sp.use_liquid != 0) {
         blurPx = std::clamp(snap.yoshuke.blur_radius, 0.0f, 32.0f);
     } else if (sp.use_liquid != 0) {
-        blurPx = frost < 0.04f ? 0.0f : std::clamp((2.0f + frost * 26.0f) * (0.75f + 0.25f * snap.intensity), 0.0f, 32.0f);
+        blurPx = sp.frost < 0.04f ? 0.0f : std::clamp((2.0f + sp.frost * 26.0f) * (0.75f + 0.25f * snap.intensity), 0.0f, 32.0f);
     } else {
         blurPx = 14.0f;
     }
@@ -888,10 +847,7 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
         backToScreen();
     }
 
-    // Against the sides of the screen a window has no corners
-    const Window *kw = w->window();
-    const bool square = gr.win_id == MIAU_WIN_APP && kw && (kw->maximizeMode() != MaximizeRestore || kw->quickTileMode() != QuickTileMode(QuickTileFlag::None));
-    const float radius = square ? 0.0f : (gr.radius < 0.0f) ? (rh * 0.5f) : std::clamp(gr.radius, 0.0f, std::min(rw, rh) * 0.5f);
+    const float radius = (gr.radius < 0.0f) ? (rh * 0.5f) : std::clamp(gr.radius, 0.0f, std::min(rw, rh) * 0.5f);
 
     ShaderBinder binder(m_glassShader.get());
     GLShader *sh = m_glassShader.get();
@@ -921,7 +877,7 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     sh->setUniform("u_thickness", sp.thickness);
     sh->setUniform("u_rim", sp.rim);
     sh->setUniform("u_refraction", sp.refraction);
-    sh->setUniform("u_frost", blurPx < 1.0f ? 0.0f : frost);
+    sh->setUniform("u_frost", blurPx < 1.0f ? 0.0f : sp.frost);
     sh->setUniform("u_rim_clear", sp.rim_clear);
     sh->setUniform("u_chroma", sp.chroma);
     sh->setUniform("u_specular", sp.specular);
@@ -986,15 +942,6 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     if (!prevBlend) glDisable(GL_BLEND);
 }
 
-// Whether that is what one of the monitors shows.
-static bool isScreen(const RectF &area)
-{
-    const auto screens = effects->screens();
-    return std::any_of(screens.begin(), screens.end(), [&](const auto *screen) {
-        return RectF(screen->geometry()) == area;
-    });
-}
-
 bool MiauLiquidGlassEffect::drawWindow(const RenderTarget &renderTarget,
                                        const RenderViewport &viewport,
                                        EffectWindow *w,
@@ -1006,10 +953,7 @@ bool MiauLiquidGlassEffect::drawWindow(const RenderTarget &renderTarget,
         const uint32_t wid = identifyWindow(w, m_frameSnap);
         if (wid != MIAU_WIN_NONE) {
             const uint32_t count = std::min<uint32_t>(m_frameSnap.rect_count, MIAU_MAX_RECTS);
-            // Another effect may be painting the window apart, to minimize it for example: there is nothing
-            // behind it there that could be seen through the glass
-            const bool elsewhere = m_apps.contains(w) && ((mask & PAINT_WINDOW_TRANSFORMED) || !isScreen(viewport.renderRect()));
-            for (uint32_t i = 0; i < count && !elsewhere; ++i) {
+            for (uint32_t i = 0; i < count; ++i) {
                 const auto &gr = m_frameSnap.rects[i];
                 if (gr.win_id == wid && gr.alpha > 0.01f) {
                     renderGlassRect(renderTarget, viewport, w, m_frameSnap, gr, deviceRegion, glassKey(w, i));

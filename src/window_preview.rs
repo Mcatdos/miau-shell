@@ -1,3 +1,4 @@
+use crate::bubble_physics::{BubbleDragHandle, BubblePhysicsTuning};
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
 use crate::kwin_capture::capture_window_thumbnail;
 use crate::kwin_glass_bridge as kwin;
@@ -16,6 +17,8 @@ use std::time::Duration;
 
 const THUMB_W: i32 = 204;
 const THUMB_H: i32 = 122;
+/// Free space at both sides of the screen.
+const SIDE_GAP: i32 = 12;
 
 /// Floating Liquid Glass taskbar hover preview popup (`Layer::Overlay`, `KeyboardMode::None`).
 /// Hovering any open app in the taskbar displays live KWin thumbnails for EVERY open window
@@ -25,8 +28,12 @@ pub struct WindowPreviewPopup {
     win: gtk4::Window,
     glass: GlassPanel,
     root_box: gtk4::Box,
+    /// Comes in like the context menu does.
+    bubble: BubbleDragHandle,
     state: SharedState,
     anchor: Rc<Cell<(i32, i32)>>,
+    /// Middle of the icon it belongs to.
+    middle: Rc<Cell<i32>>,
     pointer_inside: Rc<Cell<bool>>,
     hover_gen: Rc<Cell<u64>>,
     capture_gen: Arc<AtomicU64>,
@@ -85,18 +92,48 @@ impl WindowPreviewPopup {
         root_box.add_css_class("wprev-shell");
 
         glass.set_content(&root_box);
-        win.set_child(Some(&glass.overlay));
+        let fixed = gtk4::Fixed::new();
+        fixed.put(&glass.overlay, 0.0, 0.0);
+        win.set_child(Some(&fixed));
+        let bubble = BubbleDragHandle::attach(
+            &fixed,
+            &glass.overlay,
+            (0.0, 0.0),
+            Some(kwin::WIN_PREVIEW),
+            BubblePhysicsTuning::popup(),
+            || (0.0, 0.0),
+            // It does not leave its icon
+            |_, _, _, _, _, _| false,
+            None,
+            Some(Rc::new(|x, y, w, h, sx, sy, rot| {
+                // At rest it is the whole window: the volume indicator shares this place
+                let (w, h) = if (x, y, sx, sy) == (0.0, 0.0, 1.0, 1.0) { (0.0, 0.0) } else { (w, h) };
+                kwin::set_panel_rect(
+                    kwin::SLOT_PREVIEW, kwin::WIN_PREVIEW, 2, x as f32, y as f32, w as f32, h as f32, 18.0,
+                    sx as f32, sy as f32, rot as f32, 1.0,
+                );
+            })),
+            None,
+        );
 
         // Sync WindowPreview full-window glass slot with KWin GPU shader
         win.connect_show(|_| kwin::hold_whole_window(kwin::SLOT_PREVIEW, kwin::WIN_PREVIEW));
-        win.connect_hide(|_| kwin::release_whole_window(kwin::SLOT_PREVIEW));
+        {
+            let bubble = bubble.clone();
+            win.connect_hide(move |_| {
+                bubble.cancel_anim();
+                kwin::release_whole_window(kwin::SLOT_PREVIEW);
+            });
+        }
 
         let popup = Self {
             win: win.clone(),
             glass: glass.clone(),
             root_box: root_box.clone(),
+            bubble,
             state: state.clone(),
             anchor: anchor.clone(),
+            middle: Rc::new(Cell::new(0)),
             pointer_inside: pointer_inside.clone(),
             hover_gen: hover_gen.clone(),
             capture_gen: capture_gen.clone(),
@@ -288,6 +325,24 @@ impl WindowPreviewPopup {
         );
     }
 
+    /// Gives the panel the size of what it has inside, and puts it over its icon.
+    fn fit(&self) -> (f64, f64) {
+        let sw = self.state.borrow().screen_w as i32;
+        let panel = &self.glass.overlay;
+        panel.set_size_request(-1, -1);
+        let (_, natural) = panel.preferred_size();
+        let (w, h) = (natural.width().min(sw - 2 * SIDE_GAP), natural.height());
+        panel.set_size_request(w, h);
+        let x = (self.middle.get() - w / 2).clamp(SIDE_GAP, (sw - w - SIDE_GAP).max(SIDE_GAP));
+        let bottom = self.anchor.get().1;
+        self.anchor.set((x, bottom));
+        if gtk4_layer_shell::is_supported() {
+            self.win.set_margin(Edge::Left, x);
+            self.win.set_margin(Edge::Bottom, bottom);
+        }
+        (w as f64, h as f64)
+    }
+
     fn show_now(
         &self,
         group_key: String,
@@ -386,6 +441,9 @@ impl WindowPreviewPopup {
                         r.remove(&c);
                         if r.first_child().is_none() {
                             pop_cl.hide_now();
+                        } else {
+                            let (w, h) = pop_cl.fit();
+                            pop_cl.bubble.reshape(0.0, 0.0, w, h);
                         }
                     }
                 });
@@ -485,6 +543,7 @@ impl WindowPreviewPopup {
                 .hscrollbar_policy(gtk4::PolicyType::Automatic)
                 .vscrollbar_policy(gtk4::PolicyType::Never)
                 .propagate_natural_height(true)
+                .propagate_natural_width(true)
                 .max_content_width(max_popup_w - 20)
                 .child(&cards_row)
                 .build();
@@ -494,17 +553,12 @@ impl WindowPreviewPopup {
             self.root_box.append(&cards_row);
         }
 
-        let x = (anchor_x - est_w / 2).clamp(12, (sw - est_w - 12).max(12));
-        let margin_b = (sh - anchor_y_bottom).clamp(10, (sh - 160).max(10));
-        self.anchor.set((x, margin_b));
-
-        if gtk4_layer_shell::is_supported() {
-            self.win.set_margin(Edge::Left, x);
-            self.win.set_margin(Edge::Bottom, margin_b);
-        }
-
+        self.middle.set(anchor_x);
+        self.anchor.set((0, (sh - anchor_y_bottom).clamp(10, (sh - 160).max(10))));
         self.glass.sync_style();
+        let (w, h) = self.fit();
         self.win.present();
+        self.bubble.pop_in_at(0.0, 0.0, w, h);
 
         // Capture live window thumbnails asynchronously off-thread (never blocks GTK main thread!)
         let (tx, rx) = mpsc::channel::<(usize, RgbBuf)>();
