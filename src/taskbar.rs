@@ -581,7 +581,7 @@ pub fn build_taskbar(
                         ov_r.hide();
                         if let Some(b) = btn_w.upgrade() {
                             let (sx, sy) = compute_dock_anchor(&st_r, &win_r, &b);
-                            tm_r.open_context_menu(&item_r, sx, sy, &menu_r);
+                            tm_r.open_context_menu(&item_r, (sx, sy), true, &menu_r);
                         }
                     });
                     btn.add_controller(rc);

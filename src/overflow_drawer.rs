@@ -187,13 +187,32 @@ impl OverflowDrawer {
                 inner.append(&lbl);
                 btn.set_child(Some(&inner));
 
+                // The menu of the app opens beside the pointer and this drawer waits behind, unless the
+                // app shows a menu of its own: that one would be left underneath
+                let open_menu: Rc<dyn Fn(&gtk4::Widget, f64, f64)> = {
+                    let (tray, item, menu, popup) = (tray_mgr.clone(), item.clone(), ctx_menu.clone(), self.popup.clone());
+                    Rc::new(move |from, x, y| {
+                        let at = from
+                            .compute_point(&popup.win, &gtk4::graphene::Point::new(x as f32, y as f32))
+                            .map_or((anchor_x, anchor_y_bottom), |p| (p.x() as i32, p.y() as i32));
+                        if !tray.open_context_menu(&item, at, false, &menu) {
+                            popup.hide();
+                        }
+                    })
+                };
+
                 // Left-click: Activate (or DBusMenu if ItemIsMenu)
                 {
                     let tm_l = tray_mgr.clone();
                     let it_l = item.clone();
                     let mn_l = ctx_menu.clone();
                     let popup = self.popup.clone();
-                    btn.connect_clicked(move |_| {
+                    let open_menu = open_menu.clone();
+                    btn.connect_clicked(move |b| {
+                        if it_l.item_is_menu && !it_l.menu_path.is_empty() {
+                            open_menu(b.upcast_ref(), b.width() as f64 * 0.5, b.height() as f64);
+                            return;
+                        }
                         popup.hide();
                         tm_l.activate(&it_l, anchor_x, anchor_y_bottom, &mn_l);
                     });
@@ -203,14 +222,12 @@ impl OverflowDrawer {
                 {
                     let rc = gtk4::GestureClick::new();
                     rc.set_button(3);
-                    let tm_r = tray_mgr.clone();
-                    let it_r = item.clone();
-                    let mn_r = ctx_menu.clone();
-                    let popup = self.popup.clone();
-                    rc.connect_pressed(move |g, _, _, _| {
+                    let open_menu = open_menu.clone();
+                    rc.connect_pressed(move |g, _, x, y| {
                         g.set_state(gtk4::EventSequenceState::Claimed);
-                        popup.hide();
-                        tm_r.open_context_menu(&it_r, anchor_x, anchor_y_bottom, &mn_r);
+                        if let Some(from) = g.widget() {
+                            open_menu(&from, x, y);
+                        }
                     });
                     btn.add_controller(rc);
                 }
@@ -219,16 +236,7 @@ impl OverflowDrawer {
                 let menu_btn = gtk4::Button::from_icon_name("open-menu-symbolic");
                 menu_btn.add_css_class("p-icon-btn");
                 menu_btn.set_tooltip_text(Some("Abrir menú de esta app"));
-                {
-                    let tm_m = tray_mgr.clone();
-                    let it_m = item.clone();
-                    let mn_m = ctx_menu.clone();
-                    let popup = self.popup.clone();
-                    menu_btn.connect_clicked(move |_| {
-                        popup.hide();
-                        tm_m.open_context_menu(&it_m, anchor_x, anchor_y_bottom, &mn_m);
-                    });
-                }
+                menu_btn.connect_clicked(move |b| open_menu(b.upcast_ref(), 0.0, b.height() as f64));
 
                 row.append(&btn);
                 row.append(&menu_btn);

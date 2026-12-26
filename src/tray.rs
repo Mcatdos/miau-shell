@@ -157,7 +157,7 @@ impl TrayManager {
     /// Left-click action: Activate(x, y) or show its DBusMenu if ItemIsMenu == true.
     pub fn activate(&self, item: &TrayItem, sx: i32, sy: i32, ctx_menu: &GlassContextMenu) {
         if item.item_is_menu && !item.menu_path.is_empty() {
-            self.open_context_menu(item, sx, sy, ctx_menu);
+            self.open_context_menu(item, (sx, sy), true, ctx_menu);
             return;
         }
         let Some(ref conn) = self.conn else {
@@ -179,23 +179,24 @@ impl TrayManager {
                 // A slow answer is not a refusal: the app may still be opening its window
                 let refused = res.is_err_and(|e| !e.matches(gio::IOErrorEnum::TimedOut));
                 if refused && !it.menu_path.is_empty() {
-                    me.open_context_menu(&it, sx, sy, &menu);
+                    me.open_context_menu(&it, (sx, sy), true, &menu);
                 }
             },
         );
     }
 
     /// Right-click action: reads live `com.canonical.dbusmenu` and renders it inside our
-    /// MiauShell Liquid Glass `GlassContextMenu`!
+    /// MiauShell Liquid Glass `GlassContextMenu`! It rests on that point, or hangs from it if not `above`.
+    /// Returns `false` if the application was asked to show a menu of its own instead.
     pub fn open_context_menu(
         &self,
         item: &TrayItem,
-        sx: i32,
-        sy: i32,
+        (sx, sy): (i32, i32),
+        above: bool,
         ctx_menu: &GlassContextMenu,
-    ) {
+    ) -> bool {
         let Some(ref conn) = self.conn else {
-            return;
+            return false;
         };
 
         if !item.menu_path.is_empty() {
@@ -232,8 +233,8 @@ impl TrayManager {
                     },
                 );
                 entries.insert(1, ContextMenuEntry::Separator);
-                ctx_menu.show_at(sx, sy, true, entries);
-                return;
+                ctx_menu.show_at(sx, sy, above, entries);
+                return true;
             }
         }
 
@@ -250,6 +251,7 @@ impl TrayManager {
             gio::Cancellable::NONE,
             |_| {},
         );
+        false
     }
 }
 
