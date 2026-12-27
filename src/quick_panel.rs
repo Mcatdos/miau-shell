@@ -1,6 +1,7 @@
 //! Panels that open from the icons of the taskbar: sound, network, energy, Bluetooth and notices.
 //! Each icon has its own; they share one window because only one is open at a time.
 
+use crate::audio_home::{self, Side};
 use crate::clock::{self, Clock};
 use crate::disks::{size_text, Disks, Volume};
 use crate::glass_panel::GlassPanelOptions;
@@ -289,39 +290,47 @@ impl QuickPanel {
         }
 
         let list = ui::vbox(0);
-        if snap.sinks.len() > 1 {
+        let home = audio_home::view(Side::Out);
+        if snap.sinks.len() > 1 || !home.main.is_empty() && output.is_some_and(|s| s.name != home.main) {
             list.append(&ui::section("Salida"));
             for s in &snap.sinks {
                 self.device_row(&list, s, false);
             }
+            self.missing_and_spare(&list, Side::Out, &home, &snap.sinks);
         }
         list.append(&ui::section("Aplicaciones"));
         if snap.app_streams.is_empty() {
             list.append(&ui::empty("Aquí aparece cada app que esté sonando, con su volumen y su salida."));
         }
-        let outputs: Vec<&str> = snap.sinks.iter().map(|s| s.description.as_str()).collect();
         for app in &snap.app_streams {
-            let media = if app.media_name == app.app_name { "" } else { &app.media_name };
-            let row = ui::row(Some(&make_themed_icon(&app.icon_name, 24)), &app.app_name, media);
-            if outputs.len() > 1 {
-                let pick = gtk4::DropDown::from_strings(&outputs);
-                pick.add_css_class("p-dropdown");
-                pick.set_valign(gtk4::Align::Center);
-                pick.set_size_request(118, -1);
-                pick.set_tooltip_text(Some("Salida de esta app"));
-                if let Some(i) = snap.sinks.iter().position(|s| s.index == app.sink_index) {
-                    pick.set_selected(i as u32);
+            let want = home.want(app.index);
+            // Its own one is not connected
+            let away = want.filter(|w| !snap.sinks.iter().any(|s| s.name == *w));
+            let on = snap.sinks.iter().find(|s| s.index == app.sink_index);
+            let media = match away {
+                Some(_) => on.map_or("Desconectada".into(), |s| format!("Por ahora en {}", s.description)),
+                None if app.media_name == app.app_name => String::new(),
+                None => app.media_name.clone(),
+            };
+            let row = ui::row(Some(&make_themed_icon(&app.icon_name, 24)), &app.app_name, &media);
+            if snap.sinks.len() > 1 || away.is_some() {
+                let mut names = vec![String::new()];
+                let mut labels = vec!["La principal".to_string()];
+                for s in &snap.sinks {
+                    names.push(s.name.clone());
+                    labels.push(s.description.clone());
                 }
-                let names: Vec<String> = snap.sinks.iter().map(|s| s.name.clone()).collect();
-                let (popup, id) = (self.popup.clone(), app.index);
-                pick.connect_selected_notify(move |d| {
-                    // The focus comes back from the list of the dropdown
-                    popup.hold_open(250);
-                    if let Some(name) = names.get(d.selected() as usize) {
-                        sys_control::move_app_to_sink(id, name);
-                    }
-                });
-                row.append(&pick);
+                if let Some(w) = away {
+                    names.push(w.to_string());
+                    labels.push(home.label(w));
+                }
+                let now = on.filter(|s| !s.is_default).map(|s| s.name.as_str());
+                let chosen = want.or(now).and_then(|w| names.iter().position(|n| n == w)).unwrap_or(0);
+                let (id, key) = (app.index, app.key.clone());
+                row.append(&self.device_picker(&labels, chosen, "Salida de esta app", move |n| {
+                    let Some(name) = names.get(n) else { return };
+                    audio_home::choose_app(Side::Out, id, &key, Some(name.clone()).filter(|n| !n.is_empty()));
+                }));
             }
             let block = ui::vbox(2);
             block.add_css_class("p-block");
@@ -341,8 +350,81 @@ impl QuickPanel {
             for s in &snap.sources {
                 self.device_row(&list, s, true);
             }
+            let home = audio_home::view(Side::In);
+            if snap.sources.len() > 1 || !snap.sources.iter().any(|s| s.name == home.main) {
+                self.missing_and_spare(&list, Side::In, &home, &snap.sources);
+            }
         }
         self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+    }
+
+    fn device_picker(&self, labels: &[String], chosen: usize, tip: &str, run: impl Fn(usize) + 'static) -> gtk4::DropDown {
+        let pick = gtk4::DropDown::from_strings(&labels.iter().map(String::as_str).collect::<Vec<_>>());
+        pick.add_css_class("p-dropdown");
+        pick.set_valign(gtk4::Align::Center);
+        pick.set_size_request(118, -1);
+        // Long names whole in the list, and cut in the button: what tells them apart is at the end
+        pick.set_list_factory(pick.factory().as_ref());
+        let short = gtk4::SignalListItemFactory::new();
+        short.connect_setup(|_, item| {
+            let l = gtk4::Label::builder().ellipsize(gtk4::pango::EllipsizeMode::Middle).max_width_chars(15).xalign(0.0).build();
+            if let Some(item) = item.downcast_ref::<gtk4::ListItem>() {
+                item.set_child(Some(&l));
+            }
+        });
+        short.connect_bind(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk4::ListItem>() else { return };
+            if let Some((l, s)) = item.child().and_downcast::<gtk4::Label>().zip(item.item().and_downcast::<gtk4::StringObject>()) {
+                l.set_text(&s.string());
+            }
+        });
+        pick.set_factory(Some(&short));
+        pick.set_tooltip_text(Some(tip));
+        pick.set_selected(chosen as u32);
+        let popup = self.popup.clone();
+        pick.connect_selected_notify(move |d| {
+            // The focus comes back from the list of the dropdown
+            popup.hold_open(600);
+            run(d.selected() as usize);
+        });
+        pick
+    }
+
+    /// The main device when it is not connected, and which one to use then.
+    fn missing_and_spare(&self, list: &gtk4::Box, side: Side, home: &audio_home::View, there: &[AudioDevice]) {
+        let microphone = side == Side::In;
+        if !home.main.is_empty() && !there.iter().any(|d| d.name == home.main) {
+            let icon = if microphone { "audio-input-microphone" } else { "audio-speakers" };
+            let row = ui::row(Some(&make_themed_icon(icon, 18)), &home.label(&home.main), if microphone { "Desconectado · vuelve al conectarlo" } else { "Desconectada · vuelve al conectarla" });
+            row.add_css_class("p-plain");
+            row.add_css_class("p-away");
+            list.append(&row);
+        }
+        let mut names = vec![String::new()];
+        let mut labels = vec!["Automática".to_string()];
+        for d in there {
+            names.push(d.name.clone());
+            labels.push(d.description.clone());
+        }
+        if !home.spare.is_empty() && !names.contains(&home.spare) {
+            names.push(home.spare.clone());
+            labels.push(format!("{} (desconectada)", home.label(&home.spare)));
+        }
+        let chosen = names.iter().position(|n| *n == home.spare).unwrap_or(0);
+        let row = ui::row(None, "De respaldo", if microphone { "Si se desconecta el que se usa" } else { "Si se desconecta la que se usa" });
+        row.add_css_class("p-plain");
+        let tip = if microphone { "Micrófono al que pasan las apps mientras falta el suyo" } else { "Salida a la que pasan las apps mientras falta la suya" };
+        row.append(&self.device_picker(&labels, chosen, tip, move |n| {
+            if let Some(name) = names.get(n) {
+                audio_home::choose_spare(side, name);
+            }
+        }));
+        list.append(&row);
+    }
+
+    /// A device has been connected or has gone.
+    pub fn devices_changed(&self) {
+        self.reload_in(QuickTab::Audio, 350);
     }
 
     /// Click to use the device. The microphone in use shows its slider; the others hide it behind an arrow.
@@ -357,12 +439,8 @@ impl QuickPanel {
         {
             let (me, name) = (self.clone(), dev.name.clone());
             pick.connect_clicked(move |_| {
-                if microphone {
-                    sys_control::set_default_source(&name);
-                } else {
-                    sys_control::set_default_sink(&name);
-                }
-                me.reload_in(QuickTab::Audio, 140);
+                audio_home::choose_main(if microphone { Side::In } else { Side::Out }, &name);
+                me.reload_in(QuickTab::Audio, 260);
             });
         }
         let line = ui::hbox(0);

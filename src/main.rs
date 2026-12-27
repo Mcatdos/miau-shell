@@ -1,5 +1,6 @@
 mod app_search;
 mod apps;
+mod audio_home;
 mod bubble_physics;
 mod calc;
 mod calendar;
@@ -214,6 +215,10 @@ fn main() {
             tools.clone(),
             clock.clone(),
         );
+        {
+            let panel = quick_panel.clone();
+            audio_home::start(move || panel.devices_changed());
+        }
         {
             let (notifs, all) = (notif_center.clone(), disks.clone());
             // Volume and notification about it: it goes away with what was plugged in

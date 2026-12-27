@@ -945,6 +945,15 @@ scrollbar slider {
     background: alpha(var(--fg), 0.16);
 }
 
+/* Rows that are not a button: the main device when it is not connected, and the spare one */
+.p-plain {
+    padding: 8px;
+}
+
+.p-away {
+    opacity: 0.6;
+}
+
 .p-check {
     color: var(--accent-hi);
 }

@@ -25,6 +25,8 @@ pub struct AudioDevice {
 #[derive(Clone, Debug)]
 pub struct AppAudioStream {
     pub index: u32,
+    /// How it is remembered, in `audio_home`.
+    pub key: String,
     pub app_name: String,
     pub media_name: String,
     pub icon_name: String,
@@ -276,6 +278,7 @@ pub fn fetch_audio_snapshot() -> AudioSnapshot {
                 }
                 app_streams.push(AppAudioStream {
                     index,
+                    key: crate::audio_home::key(&item["properties"]),
                     app_name,
                     media_name,
                     icon_name,
@@ -313,10 +316,6 @@ pub fn toggle_sink_mute(name: &str) {
         "pactl",
         &["set-sink-mute".into(), name.to_string(), "toggle".into()],
     );
-}
-
-pub fn set_default_sink(name: &str) {
-    spawn_detached_cmd("pactl", &["set-default-sink".into(), name.to_string()]);
 }
 
 pub fn bump_default_sink_volume(delta_pct: i32) {
@@ -370,10 +369,6 @@ pub fn toggle_source_mute(name: &str) {
     );
 }
 
-pub fn set_default_source(name: &str) {
-    spawn_detached_cmd("pactl", &["set-default-source".into(), name.to_string()]);
-}
-
 pub fn set_app_volume(input_index: u32, pct: u32) {
     let p = pct.min(150);
     spawn_detached_cmd(
@@ -393,18 +388,6 @@ pub fn toggle_app_mute(input_index: u32) {
             "set-sink-input-mute".into(),
             input_index.to_string(),
             "toggle".into(),
-        ],
-    );
-}
-
-/// Routes an individual application audio stream (e.g. Discord or Brave) to a specific output sink!
-pub fn move_app_to_sink(input_index: u32, sink_name: &str) {
-    spawn_detached_cmd(
-        "pactl",
-        &[
-            "move-sink-input".into(),
-            input_index.to_string(),
-            sink_name.to_string(),
         ],
     );
 }
