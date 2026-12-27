@@ -5,7 +5,7 @@ use super::decode::{self, Kind};
 use super::files::{self, Item, Settings};
 use super::look;
 use super::thumbs::Thumbs;
-use crate::ui::{background, hbox, vbox};
+use crate::ui::{background, hbox, vbox, Busy};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, graphene, gsk};
 use std::cell::{Cell, RefCell};
@@ -359,7 +359,7 @@ impl Converter {
         i.win.add_controller(drop);
         // Closing it stops what it was doing. Until then it is alive because of this
         let me = RefCell::new(Some(self.clone()));
-        i.win.connect_destroy(move |_| {
+        i.win.connect_unrealize(move |_| {
             if let Some(w) = me.take().and_then(|c| c.0.work.take()) {
                 w.stop.store(true, Relaxed);
             }
@@ -546,7 +546,9 @@ impl Converter {
         let (paths, next) = (Arc::new(paths), Arc::new(AtomicUsize::new(0)));
         for _ in 0..HANDS.min(paths.len()) {
             let (paths, next, stop, said, options) = (paths.clone(), next.clone(), stop.clone(), said.clone(), options.clone());
+            let busy = Busy::new();
             std::thread::spawn(move || {
+                let _busy = busy;
                 super::thumbs::be_quiet();
                 loop {
                     let n = next.fetch_add(1, Relaxed);

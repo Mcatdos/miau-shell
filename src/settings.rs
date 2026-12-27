@@ -2201,7 +2201,7 @@ pub fn build_settings_window(
         let slot_d = rebuild_slot;
         let st_d = state;
         let pv_d = preview_state;
-        win.connect_destroy(move |_| {
+        win.connect_unrealize(move |_| {
             *slot_d.borrow_mut() = None;
             {
                 let mut pv = pv_d.borrow_mut();

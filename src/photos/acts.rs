@@ -8,7 +8,7 @@ use super::meta::{self, Turn};
 use super::pixels::Pixels;
 use super::save;
 use super::window::Window;
-use crate::ui::{background, hbox, vbox};
+use crate::ui::{background, hbox, vbox, Busy};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 use std::cell::RefCell;
@@ -179,6 +179,7 @@ pub fn send_to_folder(win: &Window, paths: Vec<PathBuf>, moving: bool) {
 }
 
 async fn put_in(win: &Window, paths: Vec<PathBuf>, folder: PathBuf, moving: bool) {
+    let _busy = Busy::new();
     let (mut done, mut last) = (0, String::new());
     for p in &paths {
         if p.parent() == Some(&folder) && moving {
@@ -663,6 +664,7 @@ fn import(win: &Window, from: PathBuf) {
             look::ask(w.win().upcast_ref(), "Importar fotos", &note, "Importar", move || {
                 let (new, to, win) = (new.clone(), to.clone(), win.clone());
                 glib::spawn_future_local(async move {
+                    let _busy = Busy::new();
                     let (total, mut done) = (new.len(), 0);
                     for i in new {
                         use chrono::Datelike;

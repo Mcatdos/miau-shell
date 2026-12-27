@@ -164,6 +164,17 @@ impl Tv {
         }
     }
 
+    /// Asked to open again while it was behind something. A window only gets in front of the others by itself
+    /// when it appears.
+    pub fn come_back(&self) {
+        let win = &self.0.win;
+        if self.0.leaving.get() || win.is_active() {
+            return;
+        }
+        win.set_visible(false);
+        win.present();
+    }
+
     /// Goes back to the desktop.
     pub fn leave(&self) {
         let i = &self.0;

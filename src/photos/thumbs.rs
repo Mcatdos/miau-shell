@@ -177,7 +177,9 @@ fn small(file: &Path) -> Option<Pixels> {
         let mut out = Vec::new();
         let done = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 84).encode(&rgb, p.w as u32, p.h as u32, image::ExtendedColorType::Rgb8);
         if done.is_ok() {
-            let _ = std::fs::write(&ours, out);
+            // The program may end in the middle of it
+            let part = ours.with_extension(format!("{}.tmp", std::process::id()));
+            let _ = std::fs::write(&part, out).and_then(|()| std::fs::rename(&part, &ours));
         }
     }
     Some(p)

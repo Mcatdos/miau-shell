@@ -25,10 +25,13 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 
 pub const APP_ID: &str = "dev.obed.MiauTV";
 /// First argument of the program.
 pub const WORD: &str = "tv";
+const SHOW: &str = "Show";
+const PLACE: &str = "/dev/obed/MiauTV";
 const INSTALL: &str = "--instalar";
 const ICON: &str = include_str!("tv.svg");
 
@@ -91,8 +94,12 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         }
         return;
     }
-    if !only_one() {
-        eprintln!("El modo TV ya está abierto");
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
+    if let Some(bus) = bus.as_ref().filter(|b| !only_one(b)) {
+        // The one that is open comes to the front
+        let _ = bus.emit_signal(None, PLACE, APP_ID, SHOW, None);
+        let _ = bus.flush_sync(gio::Cancellable::NONE);
+        println!("El modo TV ya estaba abierto");
         return;
     }
     crate::state::draw_everything_with_gpu();
@@ -106,19 +113,17 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         s.set_gtk_font_name(Some(&font));
     }
     crate::icons::apply_kde_icon_theme();
-    let until = glib::MainLoop::new(None, false);
     let tv = window::Tv::new();
-    {
-        let until = until.clone();
-        tv.win().connect_destroy(move |_| until.quit());
-    }
+    let _listening = bus.as_ref().map(|bus| {
+        let tv = tv.clone();
+        bus.subscribe_to_signal(None, Some(APP_ID), Some(SHOW), Some(PLACE), None, gio::DBusSignalFlags::NONE, move |_| tv.come_back())
+    });
     tv.start();
-    until.run();
+    crate::ui::run_until_closed(tv.win(), Duration::from_secs(3));
 }
 
-/// Two would fight for the controller. The name is kept until the end of the program.
-fn only_one() -> bool {
-    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return true };
+/// Two would fight for the controller. The name is kept while `bus` is.
+fn only_one(bus: &gio::DBusConnection) -> bool {
     // 4: do not wait in line
     let asked = bus.call_sync(
         Some("org.freedesktop.DBus"),
@@ -131,8 +136,6 @@ fn only_one() -> bool {
         1000,
         gio::Cancellable::NONE,
     );
-    // Without anybody holding it, the connection closes and the name is lost
-    std::mem::forget(bus);
     asked.ok().and_then(|r| r.child_value(0).get::<u32>()) != Some(3)
 }
 

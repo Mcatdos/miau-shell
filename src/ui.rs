@@ -6,7 +6,8 @@ use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 pub fn vbox(spacing: i32) -> gtk4::Box {
     gtk4::Box::new(gtk4::Orientation::Vertical, spacing)
@@ -254,9 +255,48 @@ pub fn grip() -> gtk4::Box {
     g
 }
 
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// While there is one, a program whose window was closed does not end: something is half done.
+pub struct Busy(());
+
+impl Busy {
+    pub fn new() -> Self {
+        BUSY.fetch_add(1, SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, SeqCst);
+    }
+}
+
+/// The life of a program with only one window: until it is closed and what was half done ends, waiting
+/// `most` for that. `destroy` is no use to know it: it only comes when nobody holds the window, and who
+/// draws it does.
+pub fn run_until_closed(win: &gtk4::Window, most: Duration) {
+    let until = glib::MainLoop::new(None, false);
+    let quit = until.clone();
+    win.connect_unrealize(move |_| {
+        let (quit, since) = (quit.clone(), Instant::now());
+        glib::timeout_add_local(Duration::from_millis(20), move || {
+            if BUSY.load(SeqCst) > 0 && since.elapsed() < most {
+                return glib::ControlFlow::Continue;
+            }
+            quit.quit();
+            glib::ControlFlow::Break
+        });
+    });
+    until.run();
+}
+
 /// Runs `work` on another thread and `done` here with its result.
 pub fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(T) + 'static) {
+    let busy = Busy::new();
     glib::spawn_future_local(async move {
+        let _busy = busy;
         if let Ok(v) = gtk4::gio::spawn_blocking(work).await {
             done(v);
         }

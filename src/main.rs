@@ -301,7 +301,7 @@ fn main() {
                 }
                 let w = settings::build_settings_window(&app_c, st_c.clone());
                 let slot_d = slot_c.clone();
-                w.connect_destroy(move |_| {
+                w.connect_unrealize(move |_| {
                     *slot_d.borrow_mut() = None;
                     state::trim_heap();
                 });
@@ -325,7 +325,7 @@ fn main() {
                 }
                 let w = desktop::build_widgets_gallery(&app_c, st_c.clone());
                 let slot_d = slot_c.clone();
-                w.connect_destroy(move |_| {
+                w.connect_unrealize(move |_| {
                     *slot_d.borrow_mut() = None;
                     state::trim_heap();
                 });

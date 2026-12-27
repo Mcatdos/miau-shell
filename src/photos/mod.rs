@@ -26,9 +26,14 @@ mod view;
 mod viewer;
 mod window;
 
+use crate::ui::run_until_closed;
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// For what was being saved or copied when the window was closed.
+const PATIENCE: Duration = Duration::from_secs(600);
 
 
 pub const APP_ID: &str = "dev.obed.MiauFotos";
@@ -64,19 +69,11 @@ pub fn run(args: Vec<std::ffi::OsString>) {
     look::load_style();
     // Each window is a process: closing it gives everything back. There is no `gtk4::Application`, because
     // presenting itself to the rest of the session takes it longer than everything else together
-    let until = glib::MainLoop::new(None, false);
     if convert {
-        let c = converter::Converter::open(None, paths, || {});
-        let quit = until.clone();
-        c.win().connect_destroy(move |_| quit.quit());
-        drop(c);
-        return until.run();
+        let win = converter::Converter::open(None, paths, || {}).win().clone();
+        return run_until_closed(&win, PATIENCE);
     }
     let win = window::Window::new();
-    {
-        let until = until.clone();
-        win.win().connect_destroy(move |_| until.quit());
-    }
     match &paths[..] {
         [one] if edit && one.is_file() => {
             win.show_viewer();
@@ -86,7 +83,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
     }
     win.win().present();
     offer(&win, !paths.is_empty());
-    until.run();
+    run_until_closed(win.win(), PATIENCE);
 }
 
 /// Opens it from the shell.
