@@ -442,11 +442,13 @@ impl AppState {
         if app_id.is_empty() {
             return None;
         }
+        // Every page of the settings runs the same program, which has its own entry
+        let apps = || self.apps.iter().filter(|a| !a.is_setting());
         let needle = app_id.to_lowercase();
         let with_desktop = format!("{needle}.desktop");
         let short = needle.rsplit('.').next().unwrap_or(&needle);
 
-        if let Some(a) = self.apps.iter().find(|a| {
+        if let Some(a) = apps().find(|a| {
             let id_l = a.id.to_lowercase();
             let wm_l = a.wm_class.to_lowercase();
             id_l == with_desktop
@@ -456,7 +458,7 @@ impl AppState {
             return Some(a);
         }
 
-        if let Some(a) = self.apps.iter().find(|a| {
+        if let Some(a) = apps().find(|a| {
             let id_l = a.id.to_lowercase();
             let exec_bin = a
                 .exec
@@ -474,9 +476,7 @@ impl AppState {
             return Some(a);
         }
 
-        self.apps
-            .iter()
-            .find(|a| a.name.to_lowercase() == short || a.name.to_lowercase() == needle)
+        apps().find(|a| a.name.to_lowercase() == short || a.name.to_lowercase() == needle)
     }
 
     pub fn is_pinned(&self, id: &str) -> bool {

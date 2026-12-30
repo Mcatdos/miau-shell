@@ -63,7 +63,7 @@ impl Launcher {
         root.append(&ui::grip());
 
         let (head, detail) = ui::header("Aplicaciones", " ");
-        let sort = ui::icon_button("view-sort-ascending-symbolic", "Ordenar");
+        let sort = ui::icon_button("view-sort-ascending-symbolic", "Ordenar y elegir qué se ve");
         let center = ui::icon_button("zoom-fit-best-symbolic", "Volver al centro (otra vez: tamaño original)");
         let settings = ui::icon_button("configure-symbolic", "Ajustes de miau-shell");
         let power = ui::icon_button("system-shutdown-symbolic", "Apagar, reiniciar o cerrar sesión");
@@ -74,7 +74,7 @@ impl Launcher {
 
         let search = gtk4::SearchEntry::new();
         search.add_css_class("p-search");
-        search.set_placeholder_text(Some("Buscar una aplicación"));
+        search.set_placeholder_text(Some("Buscar aplicaciones y ajustes"));
         search.set_search_delay(60);
         root.append(&search);
         let sum = gtk4::Button::with_label("");
@@ -265,7 +265,7 @@ impl Launcher {
     }
 
     fn warm_up_icons(&self) {
-        let names = self.state.borrow().apps.iter().map(|a| a.icon.clone()).collect();
+        let names = self.state.borrow().apps.iter().filter(|a| !a.is_setting()).map(|a| a.icon.clone()).collect();
         crate::icons::warm_up(names, ICON);
     }
 
@@ -336,9 +336,13 @@ impl Launcher {
         }
         let category = self.category.get();
         let s = self.state.borrow();
-        let (sort, total) = (s.config.launcher_sort, s.apps.len());
+        let sort = s.config.launcher_sort;
         let apps = &s.apps;
         let mut list = search(apps, &query);
+        if !s.config.launcher_settings || (category == AppCategory::All && !searching) {
+            // Between the applications there are too many: they have their own category
+            list.retain(|(_, i)| !apps[*i].is_setting());
+        }
         let mut elsewhere = false;
         if category != AppCategory::All {
             // What is being looked for may be in another category: better there than nowhere
@@ -356,7 +360,7 @@ impl Launcher {
             } else {
                 Ordering::Equal
             };
-            closest.then_with(|| match sort {
+            closest.then_with(|| a.is_setting().cmp(&b.is_setting())).then_with(|| match sort {
                 LauncherSort::NameAsc => by_name(),
                 LauncherSort::NameDesc => by_name().reverse(),
                 LauncherSort::Recent => b.modified_secs.cmp(&a.modified_secs).then_with(by_name),
@@ -369,7 +373,7 @@ impl Launcher {
             0 if sum.is_some() => "Enter copia el resultado".to_string(),
             0 => "Nada coincide".to_string(),
             n if elsewhere => format!("Nada en {} · {n} en otras categorías", category.short_label()),
-            n if n == total => format!("{n} instaladas"),
+            n if !searching && category == AppCategory::All => format!("{n} instaladas"),
             1 => "1 resultado".into(),
             n => format!("{n} resultados"),
         });
@@ -394,10 +398,12 @@ impl Launcher {
     }
 
     fn category_bar(&self) -> gtk4::Box {
-        let names = AppCategory::FILTER_ALL.map(|c| ("", c.short_label()));
+        let with_settings = self.state.borrow().config.launcher_settings;
+        let shown: Vec<_> = AppCategory::FILTER_ALL.into_iter().filter(|c| with_settings || *c != AppCategory::Settings).collect();
+        let names: Vec<_> = shown.iter().map(|c| ("", c.short_label())).collect();
         let me = self.clone();
         let bar = ui::choices(&names, 0, move |i| {
-            me.category.set(AppCategory::FILTER_ALL[i]);
+            me.category.set(shown[i]);
             me.refresh(false);
             // The click took the keyboard: give it back, to keep typing
             if me.popup.is_visible() {
@@ -427,13 +433,13 @@ impl Launcher {
                 } else {
                     tile.root.remove_css_class("p-tile-pinned");
                 }
-                tile.root.set_tooltip_text(Some(&format!(
-                    "{}\n{} · {}{}",
-                    app.name,
-                    app.category.short_label(),
-                    app.formatted_date(),
-                    if pinned { " · fijada en la barra" } else { "" }
-                )));
+                let detail = if app.is_setting() {
+                    "Ajustes del sistema".to_string()
+                } else {
+                    format!("{} · {}", app.category.short_label(), app.formatted_date())
+                };
+                let pinned = if pinned { " · fijada en la barra" } else { "" };
+                tile.root.set_tooltip_text(Some(&format!("{}\n{detail}{pinned}", app.name)));
             }),
             open: Box::new(move |index| open.launch(index)),
             options: Box::new(move |index, tile, x, y| {
@@ -494,6 +500,25 @@ impl Launcher {
                 }),
             });
         }
+        let shown = self.state.borrow().config.launcher_settings;
+        let me = self.clone();
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(ContextMenuEntry::Action {
+            icon: if shown { "object-select-symbolic" } else { "" }.into(),
+            label: "Incluir los ajustes del sistema".into(),
+            destructive: false,
+            on_click: Box::new(move || {
+                {
+                    let mut s = me.state.borrow_mut();
+                    s.config.launcher_settings = !shown;
+                    s.config.save();
+                }
+                me.category.set(AppCategory::All);
+                ui::clear(&me.tabs);
+                me.tabs.append(&me.category_bar());
+                me.refresh(false);
+            }),
+        });
         self.menu.show_at(x, y, false, entries);
     }
 

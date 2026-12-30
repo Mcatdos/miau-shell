@@ -18,11 +18,17 @@ pub enum AppCategory {
     Office,
     System,
     Other,
+    /// Pages of the system settings, not applications.
+    Settings,
 }
 
+/// What we write as the category of the pages of the system settings.
+const SETTINGS_CATEGORY: &str = "x-miau-settings";
+
 impl AppCategory {
-    pub const FILTER_ALL: [AppCategory; 9] = [
+    pub const FILTER_ALL: [AppCategory; 10] = [
         AppCategory::All,
+        AppCategory::Settings,
         AppCategory::Internet,
         AppCategory::Graphics,
         AppCategory::Multimedia,
@@ -55,6 +61,7 @@ impl AppCategory {
             AppCategory::Office => "Oficina",
             AppCategory::System => "Sistema",
             AppCategory::Other => "Otras",
+            AppCategory::Settings => "Ajustes",
         }
     }
 
@@ -69,6 +76,7 @@ impl AppCategory {
             AppCategory::Office => "Oficina y Productividad",
             AppCategory::System => "Sistema y Utilidades",
             AppCategory::Other => "Otras aplicaciones",
+            AppCategory::Settings => "Ajustes y configuración",
         }
     }
 
@@ -77,7 +85,9 @@ impl AppCategory {
         let tokens: Vec<&str> = lower.split(';').map(|s| s.trim()).collect();
         let has = |k: &str| tokens.contains(&k);
 
-        if has("game") {
+        if has(SETTINGS_CATEGORY) {
+            AppCategory::Settings
+        } else if has("game") {
             AppCategory::Games
         } else if has("graphics") || has("2dgraphics") || has("3dgraphics") || has("photography") {
             AppCategory::Graphics
@@ -355,6 +365,10 @@ pub fn show_folder(path: &str) {
 }
 
 impl DesktopApp {
+    pub fn is_setting(&self) -> bool {
+        self.category == AppCategory::Settings
+    }
+
     pub fn launch(&self) {
         self.launch_with(&[]);
     }
@@ -413,6 +427,65 @@ fn changed_at(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Pages of the system settings that do nothing here: for phones, or for what this shell does instead of Plasma.
+const USELESS_PAGES: [&str; 5] = ["cellular_network", "desktoptheme", "landingpage", "mobile_", "wallpaper"];
+
+/// What people call some pages, besides their name.
+const PAGE_WORDS: [(&str, &str); 38] = [
+    ("about-distro", "información equipo computadora versión hardware procesador memoria ram kernel"),
+    ("access", "lupa lector contraste discapacidad"),
+    ("animations", "velocidad movimiento"),
+    ("autostart", "arranque iniciar programas encender"),
+    ("baloofile", "indexar índice"),
+    ("bluetooth", "vincular emparejar inalámbrico audífonos auriculares"),
+    ("bolt", "usb dock"),
+    ("clock", "reloj zona horaria calendario"),
+    ("colors", "tema modo oscuro claro acento"),
+    ("componentchooser", "navegador correo terminal abrir programas"),
+    ("cursortheme", "cursor ratón mouse flecha tamaño"),
+    ("desktoppaths", "carpetas descargas documentos escritorio"),
+    ("filetypes", "extensiones abrir con mime programa"),
+    ("firewall", "seguridad puertos"),
+    ("fontinst", "fuentes tipografías instalar"),
+    ("fonts", "fuentes tipografías texto tamaño dpi"),
+    ("gamecontroller", "control joystick gamepad xbox playstation"),
+    ("kaccounts", "google nube cuenta"),
+    ("keyboard", "distribución idioma teclas numlock"),
+    ("keys", "combinaciones hotkeys teclas"),
+    ("krdpserver", "rdp compartir pantalla"),
+    ("kscreen", "monitor resolución escala hdmi brillo hz frecuencia hdr rotar proyector"),
+    ("kwin_virtualdesktops", "espacios workspaces"),
+    ("lookandfeel", "apariencia modo oscuro claro"),
+    ("mouse", "velocidad puntero clic scroll"),
+    ("networkmanagement", "red internet inalámbrica ethernet cable vpn wi-fi dns ip contraseña"),
+    ("nightlight", "filtro luz azul cálida"),
+    ("nighttime", "amanecer atardecer oscuro"),
+    ("notifications", "avisos no molestar"),
+    ("powerdevilprofilesconfig", "batería suspender hibernar apagar ahorro rendimiento brillo tapa"),
+    ("pulseaudio", "audio volumen micrófono altavoces bocinas audífonos salida entrada"),
+    ("regionandlang", "lenguaje traducción formato moneda"),
+    ("screenlocker", "bloquear contraseña"),
+    ("smserver", "restaurar cerrar confirmar"),
+    ("style", "apariencia widgets gtk"),
+    ("touchpad", "trackpad gestos desplazamiento"),
+    ("users", "cuenta contraseña avatar perfil administrador"),
+    ("webshortcuts", "buscador google"),
+];
+
+const OWN_SETTINGS: &str = "[Desktop Entry]\nType=Application\nName=miau-shell settings\nName[es]=Ajustes de miau-shell\n\
+    Icon=preferences-desktop-theme-global\nKeywords=fondo pantalla escritorio wallpaper barra tareas dock tema cristal widgets apariencia\n\
+    Exec=gapplication action dev.obed.MiauShell panel \"'settings'\"\n";
+
+/// A page of the system settings. Their files ask not to be shown in menus, and say no category.
+fn read_page(text: &str, page: &str, id: String) -> Option<DesktopApp> {
+    if USELESS_PAGES.iter().any(|p| page.starts_with(p)) {
+        return None;
+    }
+    let words = PAGE_WORDS.iter().find(|(p, _)| *p == page).map_or("", |(_, words)| words);
+    let ours = format!("[Desktop Entry]\nCategories={SETTINGS_CATEGORY};\nKeywords[es]={words}\n");
+    parse_entry(&text.replacen("[Desktop Entry]", &ours, 1), id, 0, true)
+}
+
 /// Scans standard XDG + Flatpak `.desktop` directories and returns sorted launchable apps.
 pub fn scan_applications() -> (Vec<DesktopApp>, AppFolders) {
     let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
@@ -432,7 +505,10 @@ pub fn scan_applications() -> (Vec<DesktopApp>, AppFolders) {
         collect_desktop_files(&dir, &dir, &mut seen_ids, &mut apps, &mut folders);
     }
 
-    apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
+    apps.extend(read_page(OWN_SETTINGS, "", "miau-shell-settings".into()));
+
+    // The settings at the end: whoever looks for one application finds the real ones first
+    apps.sort_by(|a, b| a.is_setting().cmp(&b.is_setting()).then_with(|| a.name_lower.cmp(&b.name_lower)));
     (apps, folders)
 }
 
@@ -476,7 +552,11 @@ fn collect_desktop_files(
 
 fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
     let text = fs::read_to_string(path).ok()?;
-    let app = parse_desktop_entry(&text, id, file_mtime_secs(path))?;
+    let page = id.strip_prefix("kcm_").and_then(|p| p.strip_suffix(".desktop")).map(str::to_string);
+    let app = match page {
+        Some(page) => read_page(&text, &page, id)?,
+        None => parse_desktop_entry(&text, id, file_mtime_secs(path))?,
+    };
     Some(DesktopApp { file: path.to_path_buf(), ..app })
 }
 
@@ -561,11 +641,13 @@ fn parse_entry(text: &str, id: String, modified: u64, hidden_too: bool) -> Optio
     let name_lower = name.to_lowercase();
     // Both languages: one may remember "System Monitor" and see "Monitor del sistema"
     let field = |key: &str| fields.get(key).map(String::as_str).unwrap_or_default();
+    // All the pages are of the same program: it tells nothing of them
+    let page = category == AppCategory::Settings;
     let search = Rc::new(SearchText::new(Searchable {
         name: &name,
         other_name: field("Name"),
-        id: &id,
-        exec: &exec,
+        id: if page { id.trim_start_matches("kcm_") } else { &id },
+        exec: if page { "" } else { &exec },
         kind: &format!("{generic_name} {}", field("GenericName")),
         keywords: &format!("{} {}", field("Keywords[es]"), field("Keywords")),
         category: &format!("{} {}", category.section_label(), category.short_label()),
@@ -690,6 +772,27 @@ mod tests {
         assert_eq!(fill_in("app --file=%f --x", &files[..1]), "app --file='/tmp/a b.png' --x");
         assert_eq!(fill_in("app", &files[..1]), "app '/tmp/a b.png'");
         assert_eq!(fill_in("app %U --100%% -n %c", &[]), "app  --100% -n");
+    }
+
+    #[test]
+    fn pages_of_the_settings() {
+        let text = |name: &str| format!("[Desktop Entry]\nType=Application\nNoDisplay=true\nExec=systemsettings kcm_x\nName={name}\n");
+        let read = |page: &str, name: &str| read_page(&text(name), page, format!("kcm_{page}.desktop"));
+        assert!(read("mobile_wifi", "Wi-Fi").is_none());
+        let apps = vec![
+            parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Preferencias del sistema\nExec=systemsettings", "systemsettings.desktop".into(), 0).unwrap(),
+            read("kscreen", "Configuración de la pantalla").unwrap(),
+            read("pulseaudio", "Sonido").unwrap(),
+            read_page(OWN_SETTINGS, "", "miau-shell-settings".into()).unwrap(),
+        ];
+        assert!(!apps[0].is_setting() && apps[1..].iter().all(DesktopApp::is_setting));
+        assert_eq!(apps[1].exec, "systemsettings kcm_x");
+        let find = |query: &str| crate::app_search::search(&apps, query).into_iter().map(|(_, i)| i).collect::<Vec<_>>();
+        assert_eq!(find("resolucion"), [1]);
+        assert_eq!(find("microfono"), [2]);
+        assert_eq!(find("systemsettings"), [0]);
+        assert_eq!(find("fondo de pantalla"), [3]);
+        assert_eq!(find("ajustes").len(), 4);
     }
 
     #[test]

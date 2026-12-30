@@ -572,6 +572,9 @@ pub struct ShellConfig {
     pub desktop_snap: bool,
     #[serde(default)]
     pub launcher_sort: LauncherSort,
+    /// The pages of the system settings are in the drawer too.
+    #[serde(default = "default_true")]
+    pub launcher_settings: bool,
     #[serde(default)]
     pub monitor_connector: Option<String>,
     #[serde(default)]
@@ -625,6 +628,7 @@ impl Default for ShellConfig {
             desktop_snap: false,
             launcher_size: None,
             launcher_sort: LauncherSort::NameAsc,
+            launcher_settings: true,
             monitor_connector: None,
             secondary_dock: SecondaryDockConfig::default(),
             dock_sections: DockSectionsConfig::default(),

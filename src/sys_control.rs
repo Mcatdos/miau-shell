@@ -980,108 +980,6 @@ fn log_out() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-//  BLUETOOTH (`bluetoothctl`)
-// ═══════════════════════════════════════════════════════════════════════════════
-
-#[derive(Clone, Debug)]
-pub struct BtDevice {
-    pub mac: String,
-    pub name: String,
-    pub connected: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BluetoothSnapshot {
-    pub available: bool,
-    pub powered: bool,
-    pub devices: Vec<BtDevice>,
-}
-
-pub fn fetch_bluetooth_snapshot() -> BluetoothSnapshot {
-    let Some(show) = run_cmd_stdout("bluetoothctl", &["show"]) else {
-        return BluetoothSnapshot::default();
-    };
-    let powered = show
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("Powered: yes"));
-
-    if !powered {
-        return BluetoothSnapshot {
-            available: true,
-            powered: false,
-            devices: Vec::new(),
-        };
-    }
-
-    let mut connected_macs = std::collections::HashSet::new();
-    if let Some(conn) = run_cmd_stdout("bluetoothctl", &["devices", "Connected"]) {
-        for line in conn.lines() {
-            let parts: Vec<&str> = line.splitn(3, ' ').collect();
-            if parts.len() >= 2 && parts[0] == "Device" {
-                connected_macs.insert(parts[1].to_string());
-            }
-        }
-    }
-
-    let mut devices = Vec::new();
-    if let Some(paired) = run_cmd_stdout("bluetoothctl", &["devices", "Paired"]) {
-        for line in paired.lines() {
-            let parts: Vec<&str> = line.splitn(3, ' ').collect();
-            if parts.len() >= 3 && parts[0] == "Device" {
-                let mac = parts[1].to_string();
-                let name = parts[2].trim().to_string();
-                let connected = connected_macs.contains(&mac);
-                devices.push(BtDevice {
-                    mac,
-                    name,
-                    connected,
-                });
-            }
-        }
-    }
-    devices.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
-
-    BluetoothSnapshot {
-        available: true,
-        powered,
-        devices,
-    }
-}
-
-fn fetch_bt_summary_fast() -> (bool, bool, usize) {
-    let Some(show) = run_cmd_stdout("bluetoothctl", &["show"]) else {
-        return (false, false, 0);
-    };
-    let powered = show
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("Powered: yes"));
-    if !powered {
-        return (true, false, 0);
-    }
-    let connected = run_cmd_stdout("bluetoothctl", &["devices", "Connected"])
-        .map(|s| s.lines().filter(|l| l.starts_with("Device ")).count())
-        .unwrap_or(0);
-    (true, true, connected)
-}
-
-pub fn set_bt_power(on: bool) {
-    spawn_detached_cmd(
-        "bluetoothctl",
-        &["power".into(), if on { "on" } else { "off" }.into()],
-    );
-}
-
-pub fn bt_toggle_connect(mac: &str, connect: bool) {
-    spawn_detached_cmd(
-        "bluetoothctl",
-        &[
-            if connect { "connect" } else { "disconnect" }.into(),
-            mac.to_string(),
-        ],
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
 //  MPRIS MEDIA CONTROLS (D-Bus native — 0 child processes!)
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -1325,7 +1223,7 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
         ),
     };
 
-    let (bt_available, bt_powered, bt_connected_count) = fetch_bt_summary_fast();
+    let bluetooth = crate::bluetooth::read_now();
 
     TrayStatusSummary {
         vol_pct,
@@ -1337,9 +1235,9 @@ pub fn fetch_tray_status_summary() -> TrayStatusSummary {
         bat_charging,
         bat_tooltip,
         power_profile,
-        bt_available,
-        bt_powered,
-        bt_connected_count,
+        bt_available: bluetooth.available(),
+        bt_powered: bluetooth.powered,
+        bt_connected_count: bluetooth.connected(),
         microphone_users: microphone_users(),
         camera_in_use: camera_in_use(),
     }

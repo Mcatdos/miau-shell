@@ -1,6 +1,7 @@
 mod app_search;
 mod apps;
 mod audio_home;
+mod bluetooth;
 mod bubble_physics;
 mod calc;
 mod calendar;

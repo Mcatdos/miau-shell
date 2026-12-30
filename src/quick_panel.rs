@@ -2,6 +2,7 @@
 //! Each icon has its own; they share one window because only one is open at a time.
 
 use crate::audio_home::{self, Side};
+use crate::bluetooth::{panel::View as BluetoothView, Bluetooth};
 use crate::clock::{self, Clock};
 use crate::disks::{size_text, Disks, Volume};
 use crate::glass_panel::GlassPanelOptions;
@@ -14,7 +15,7 @@ use crate::recorder::{self, RecordConfig, Stage};
 use crate::screens::{self, Screen};
 use crate::state::SharedState;
 use crate::sys_control::{
-    self, AudioDevice, AudioSnapshot, BluetoothSnapshot, MediaInfo, NetworkSnapshot, PowerSnapshot, WifiNetwork,
+    self, AudioDevice, AudioSnapshot, MediaInfo, NetworkSnapshot, PowerSnapshot, WifiNetwork,
 };
 use crate::tools::{self, Film, Shot, Tools};
 use crate::ui;
@@ -54,6 +55,7 @@ pub struct QuickPanel {
     state: SharedState,
     tools: Tools,
     clock: Clock,
+    bluetooth: Bluetooth,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
 }
@@ -103,11 +105,14 @@ impl QuickPanel {
             state: state.clone(),
             tools: tools.clone(),
             clock: clock.clone(),
+            bluetooth: Bluetooth::default(),
             opening_at: Rc::new(Cell::new(None)),
         };
+        let bluetooth = panel.bluetooth.clone();
         popup.connect_visibility(move |open| {
             state.borrow_mut().quick_panel_visible = open;
             if !open {
+                bluetooth.rest();
                 ui::clear(&body);
             }
         });
@@ -172,6 +177,7 @@ impl QuickPanel {
 
     pub fn show_at(&self, tab: QuickTab, x: i32) {
         self.showing.set(tab);
+        self.bluetooth.rest();
         if tab == QuickTab::Notifications {
             self.notifs.mark_all_read();
         }
@@ -207,9 +213,7 @@ impl QuickPanel {
             QuickTab::Audio => self.fetch(QuickTab::Audio, sys_control::fetch_audio_snapshot, Self::build_audio),
             QuickTab::Network => self.load_network(false),
             QuickTab::Power => self.fetch(QuickTab::Power, sys_control::fetch_power_snapshot, Self::build_power),
-            QuickTab::Bluetooth => {
-                self.fetch(QuickTab::Bluetooth, sys_control::fetch_bluetooth_snapshot, Self::build_bluetooth)
-            }
+            QuickTab::Bluetooth => self.load_bluetooth(),
             QuickTab::Notifications => {
                 self.fetch(QuickTab::Notifications, sys_control::fetch_mpris_info, Self::build_notifications)
             }
@@ -791,57 +795,31 @@ impl QuickPanel {
 
     // ------------------------------------------------------------ Bluetooth
 
-    fn build_bluetooth(&self, snap: BluetoothSnapshot) {
-        let connected = snap.devices.iter().filter(|d| d.connected).count();
-        let detail = match (snap.available, snap.powered, connected) {
-            (false, ..) => "No hay adaptador".to_string(),
-            (_, false, _) => "Apagado".into(),
-            (_, _, 0) => "Sin dispositivos conectados".into(),
-            (_, _, 1) => "1 dispositivo conectado".into(),
-            (_, _, n) => format!("{n} dispositivos conectados"),
-        };
-        let (head, status) = ui::header("Bluetooth", &detail);
-        if snap.available {
-            let sw = gtk4::Switch::new();
-            sw.set_active(snap.powered);
-            sw.set_valign(gtk4::Align::Center);
-            let me = self.clone();
-            sw.connect_state_set(move |_, on| {
-                sys_control::set_bt_power(on);
-                me.reload_in(QuickTab::Bluetooth, 450);
-                glib::Propagation::Proceed
-            });
-            head.append(&sw);
-        }
-        self.body.append(&head);
-
-        let list = ui::vbox(0);
-        if !snap.available {
-            list.append(&ui::empty("Este equipo no tiene Bluetooth, o está bloqueado."));
-        } else if !snap.powered {
-            list.append(&ui::empty("Enciéndelo para usar tus dispositivos."));
-        } else if snap.devices.is_empty() {
-            list.append(&ui::empty("No hay dispositivos emparejados."));
-        }
-        for dev in snap.devices.iter().filter(|_| snap.powered) {
-            let detail = if dev.connected { "Conectado" } else { "" };
-            let content = ui::row(Some(&ui::icon("network-bluetooth-activated-symbolic", 18)), &dev.name, detail);
-            if dev.connected {
-                content.append(&ui::check());
+    fn load_bluetooth(&self) {
+        let me = self.clone();
+        let view: Rc<RefCell<Option<Rc<BluetoothView>>>> = Rc::default();
+        let built = view.clone();
+        let ready = move || {
+            if me.wants(QuickTab::Bluetooth) {
+                ui::clear(&me.body);
+                *built.borrow_mut() = Some(BluetoothView::build(&me.body, &me.bluetooth));
+                me.content_ready();
             }
-            let b = ui::row_button(&content);
-            b.set_tooltip_text(Some(if dev.connected { "Clic para desconectar" } else { "Clic para conectar" }));
-            let (me, dev, status) = (self.clone(), dev.clone(), status.clone());
-            b.connect_clicked(move |_| {
-                let doing = if dev.connected { "Desconectando" } else { "Conectando" };
-                status.set_text(&format!("{doing} {}…", dev.name));
-                sys_control::bt_toggle_connect(&dev.mac, !dev.connected);
-                me.reload_in(QuickTab::Bluetooth, 900);
-                me.reload_in(QuickTab::Bluetooth, 3500);
-            });
-            list.append(&b);
-        }
-        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+        };
+        let (me, connected) = (self.clone(), Cell::new(None));
+        self.bluetooth.open(ready, move || {
+            let view = view.borrow().clone();
+            if let Some(view) = view.filter(|_| me.wants(QuickTab::Bluetooth)) {
+                view.fill();
+                me.popup.refit();
+            }
+            // The icon of the taskbar says how many there are
+            let now = me.bluetooth.now();
+            let now = Some((now.powered, now.connected()));
+            if connected.replace(now) != now {
+                crate::state::notify_status_change(&me.state);
+            }
+        });
     }
 
     // -------------------------------------------------------------- notices
