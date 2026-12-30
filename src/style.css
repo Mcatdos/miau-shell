@@ -971,6 +971,75 @@ scrollbar slider {
     opacity: 1;
 }
 
+/* ── Controls and keyboards ── */
+window.controls {
+    background: var(--panel);
+    color: var(--fg);
+}
+
+.ctl-body {
+    border-left: 1px solid alpha(var(--edge), 0.12);
+}
+
+.ctl-side {
+    padding: 0 14px 16px 14px;
+}
+
+.ctl-chosen {
+    background: alpha(var(--accent), 0.24);
+}
+
+.ctl-chosen:hover {
+    background: alpha(var(--accent), 0.32);
+}
+
+.ctl-pressed,
+.ctl-pressed .ctl-cap {
+    background: var(--accent);
+    color: var(--on-accent);
+}
+
+.ctl-pressed .p-name,
+.ctl-pressed .p-detail,
+.ctl-pressed .p-check {
+    color: var(--on-accent);
+}
+
+.ctl-cap {
+    min-width: 44px;
+    padding: 3px 10px;
+    border-radius: calc(8px * var(--round));
+    background: alpha(var(--fg), 0.12);
+    color: var(--fg);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.ctl-add {
+    margin: 0 8px;
+}
+
+.ctl-tiles {
+    margin: 0 8px;
+}
+
+.ctl-tiles flowboxchild {
+    padding: 0;
+    background: none;
+}
+
+.ctl-tile {
+    padding: 8px 12px;
+}
+
+.ctl-tile:not(.ctl-chosen) {
+    background: alpha(var(--fg), 0.08);
+}
+
+.ctl-tile:not(.ctl-chosen):hover {
+    background: alpha(var(--fg), 0.15);
+}
+
 .p-check {
     color: var(--accent-hi);
 }
@@ -1044,6 +1113,10 @@ scrollbar slider {
 
 .p-btn:hover {
     background: alpha(var(--fg), 0.20);
+}
+
+.p-btn:disabled {
+    opacity: 0.45;
 }
 
 .p-btn:checked {

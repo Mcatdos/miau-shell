@@ -15,6 +15,7 @@ use wayland_protocols_plasma::plasma_window_management::client::{
 
 const STATE_ACTIVE: u32 = 0x1;
 const STATE_MINIMIZED: u32 = 0x2;
+const STATE_FULLSCREEN: u32 = 0x8;
 const STATE_DEMANDS_ATTENTION: u32 = 0x80;
 const STATE_SKIP_TASKBAR: u32 = 0x1000;
 
@@ -28,6 +29,7 @@ pub struct OpenWindow {
     pub minimized: bool,
     pub urgent: bool,
     pub skip_taskbar: bool,
+    pub fullscreen: bool,
 }
 
 #[derive(Debug)]
@@ -296,6 +298,7 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for PlasmaWaylandState {
                             minimized: false,
                             urgent: false,
                             skip_taskbar: false,
+                            fullscreen: false,
                         },
                     },
                 );
@@ -325,6 +328,7 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for PlasmaWaylandState {
                             minimized: false,
                             urgent: false,
                             skip_taskbar: false,
+                            fullscreen: false,
                         },
                     },
                 );
@@ -375,15 +379,18 @@ impl Dispatch<OrgKdePlasmaWindow, String> for PlasmaWaylandState {
                     let minimized = (flags & STATE_MINIMIZED) != 0;
                     let urgent = (flags & STATE_DEMANDS_ATTENTION) != 0;
                     let skip_taskbar = (flags & STATE_SKIP_TASKBAR) != 0;
+                    let fullscreen = (flags & STATE_FULLSCREEN) != 0;
                     if e.info.active != active
                         || e.info.minimized != minimized
                         || e.info.urgent != urgent
                         || e.info.skip_taskbar != skip_taskbar
+                        || e.info.fullscreen != fullscreen
                     {
                         e.info.active = active;
                         e.info.minimized = minimized;
                         e.info.urgent = urgent;
                         e.info.skip_taskbar = skip_taskbar;
+                        e.info.fullscreen = fullscreen;
                         state.dirty = true;
                     }
                 }
@@ -615,6 +622,7 @@ fn poll_hyprland_clients() -> Option<Vec<OpenWindow>> {
             minimized: false,
             urgent: false,
             skip_taskbar: false,
+            fullscreen: false,
         });
     }
     Some(out)

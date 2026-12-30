@@ -472,10 +472,6 @@ const PAGE_WORDS: [(&str, &str); 38] = [
     ("webshortcuts", "buscador google"),
 ];
 
-const OWN_SETTINGS: &str = "[Desktop Entry]\nType=Application\nName=miau-shell settings\nName[es]=Ajustes de miau-shell\n\
-    Icon=preferences-desktop-theme-global\nKeywords=fondo pantalla escritorio wallpaper barra tareas dock tema cristal widgets apariencia\n\
-    Exec=gapplication action dev.obed.MiauShell panel \"'settings'\"\n";
-
 /// A page of the system settings. Their files ask not to be shown in menus, and say no category.
 fn read_page(text: &str, page: &str, id: String) -> Option<DesktopApp> {
     if USELESS_PAGES.iter().any(|p| page.starts_with(p)) {
@@ -504,8 +500,6 @@ pub fn scan_applications() -> (Vec<DesktopApp>, AppFolders) {
     for dir in dirs_to_scan {
         collect_desktop_files(&dir, &dir, &mut seen_ids, &mut apps, &mut folders);
     }
-
-    apps.extend(read_page(OWN_SETTINGS, "", "miau-shell-settings".into()));
 
     // The settings at the end: whoever looks for one application finds the real ones first
     apps.sort_by(|a, b| a.is_setting().cmp(&b.is_setting()).then_with(|| a.name_lower.cmp(&b.name_lower)));
@@ -783,7 +777,6 @@ mod tests {
             parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Preferencias del sistema\nExec=systemsettings", "systemsettings.desktop".into(), 0).unwrap(),
             read("kscreen", "Configuración de la pantalla").unwrap(),
             read("pulseaudio", "Sonido").unwrap(),
-            read_page(OWN_SETTINGS, "", "miau-shell-settings".into()).unwrap(),
         ];
         assert!(!apps[0].is_setting() && apps[1..].iter().all(DesktopApp::is_setting));
         assert_eq!(apps[1].exec, "systemsettings kcm_x");
@@ -791,8 +784,7 @@ mod tests {
         assert_eq!(find("resolucion"), [1]);
         assert_eq!(find("microfono"), [2]);
         assert_eq!(find("systemsettings"), [0]);
-        assert_eq!(find("fondo de pantalla"), [3]);
-        assert_eq!(find("ajustes").len(), 4);
+        assert_eq!(find("ajustes").len(), 3);
     }
 
     #[test]

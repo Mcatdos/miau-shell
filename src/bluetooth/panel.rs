@@ -185,6 +185,16 @@ impl View {
         let line = ui::hbox(2);
         line.add_css_class("p-line");
         line.append(&b);
+        if let Some(address) = device.buttons().filter(|_| busy.is_none()) {
+            let b = ui::icon_button("configure-symbolic", "Configurar sus botones");
+            b.add_css_class("p-on-hover");
+            b.connect_clicked(move |_| {
+                if let Some(app) = gtk4::gio::Application::default() {
+                    app.activate_action("controls", Some(&address.to_variant()));
+                }
+            });
+            line.append(&b);
+        }
         if device.paired && busy.is_none() {
             line.append(&self.forget(device));
         }

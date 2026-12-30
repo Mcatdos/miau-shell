@@ -55,6 +55,15 @@ pub struct Device {
     near: bool,
 }
 
+impl Device {
+    /// Its address, if it has buttons to press.
+    pub fn buttons(&self) -> Option<String> {
+        let address = self.path.rsplit_once("/dev_")?.1.replace('_', ":");
+        let pressed = ["Teclado", "Control", ""].contains(&self.kind) && self.connected;
+        pressed.then_some(address)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     adapter: String,

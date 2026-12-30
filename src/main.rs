@@ -9,6 +9,7 @@ mod capture;
 mod clipboard;
 mod clock;
 mod context_menu;
+mod controls;
 mod desktop;
 mod desktop_icons;
 mod disks;
@@ -198,6 +199,7 @@ fn main() {
         let phones = phone::Phones::watch();
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
         let clock = clock::Clock::start(app, &shared, notif_center.clone());
+        let controls = controls::Controls::start(app, &shared, &osd);
         let recorder = recorder::Recorder::new(shared.clone(), notif_center.clone(), osd.clone());
         let capture = capture::Capture::new(app, shared.clone(), notif_center.clone(), osd.clone(), recorder.clone());
         let tools = tools::Tools::new(notif_center.clone(), osd.clone(), capture.clone(), recorder.clone());
@@ -379,6 +381,7 @@ fn main() {
             let cb = clipboard_popup.clone();
             let tl = on_toggle_launcher.clone();
             let settings = on_open_settings.clone();
+            let hands = controls.clone();
             let shoot = capture.clone();
             let films = tools.clone();
             let st_a = shared.clone();
@@ -395,6 +398,7 @@ fn main() {
                     Some("record-pause") => return films.recorder().toggle_pause(),
                     Some("replay") => return films.recorder().save_replay(),
                     Some("tv") => return tv::open(),
+                    Some("controls") => return hands.open(None),
                     Some("audio") => quick_panel::QuickTab::Audio,
                     Some("network") => quick_panel::QuickTab::Network,
                     Some("power") => quick_panel::QuickTab::Power,
@@ -409,6 +413,18 @@ fn main() {
                     _ => return,
                 };
                 qp.toggle_at(tab, mid);
+            });
+            app.add_action(&act);
+        }
+
+        // The buttons of one device, by something of its number
+        {
+            let act = gio::SimpleAction::new("controls", Some(glib::VariantTy::STRING));
+            let panel = quick_panel.clone();
+            act.connect_activate(move |_, param| {
+                // It is asked for from there, and it would cover it
+                panel.hide();
+                controls.open(param.and_then(|p| p.str()).map(str::to_string));
             });
             app.add_action(&act);
         }

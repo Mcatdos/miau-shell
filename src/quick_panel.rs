@@ -1111,6 +1111,15 @@ impl QuickPanel {
             add("view-barcode-qr", "Leer un código QR", "De cualquier parte de la pantalla", with(Tools::read_code));
         }
         add("input-gaming-symbolic", "Modo TV", "Tus juegos en grande, con el control", Box::new(crate::tv::open));
+        {
+            let app = gtk4::gio::Application::default();
+            let open = move || {
+                if let Some(app) = &app {
+                    app.activate_action("panel", Some(&"controls".to_variant()));
+                }
+            };
+            add("input-keyboard-symbolic", "Controles y teclados", "Qué hace cada botón: mouse, teclas, apps…", Box::new(open));
+        }
         if tools::has("plasma-emojier") {
             add("face-smile-symbolic", "Emojis", "", Box::new(|| crate::apps::run_command("plasma-emojier", &[])));
         }
