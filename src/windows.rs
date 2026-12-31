@@ -1,6 +1,9 @@
+use gtk4::glib;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -38,6 +41,27 @@ pub enum WindowCmd {
     Activate(String),
     Close(String),
     ToggleShowDesktopFallback,
+}
+
+thread_local! {
+    static LISTENER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Notes a change and tells the interface about it. Some programs change their title all the time: what
+/// comes together is told only once.
+fn changed(version: &AtomicU64) {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    version.fetch_add(1, Ordering::Release);
+    if !WAITING.swap(true, Ordering::AcqRel) {
+        glib::MainContext::default().invoke(|| {
+            glib::timeout_add_local_once(Duration::from_millis(30), || {
+                WAITING.store(false, Ordering::Release);
+                if let Some(listener) = LISTENER.with_borrow(|l| l.clone()) {
+                    listener();
+                }
+            });
+        });
+    }
 }
 
 pub struct WindowTracker {
@@ -79,13 +103,14 @@ impl WindowTracker {
         }
     }
 
-    pub fn is_showing_desktop(&self) -> bool {
-        self.showing_desktop.load(Ordering::Acquire)
+    /// `run` is called now and after every change, on the main thread.
+    pub fn listen(run: impl Fn() + 'static) {
+        run();
+        LISTENER.set(Some(Rc::new(run)));
     }
 
-    /// Lock-free, zero-allocation version check so idle ticks never lock or clone `Vec<OpenWindow>`.
-    pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+    pub fn is_showing_desktop(&self) -> bool {
+        self.showing_desktop.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> (u64, Vec<OpenWindow>) {
@@ -121,7 +146,7 @@ impl WindowTracker {
         thread::spawn(move || {
             if let Some(next_state) = kwin_toggle_show_desktop_dbus() {
                 sd.store(next_state, Ordering::Release);
-                ver.fetch_add(1, Ordering::Release);
+                changed(&ver);
             } else {
                 let _ = tx_fb.send(WindowCmd::ToggleShowDesktopFallback);
             }
@@ -197,7 +222,7 @@ fn subscribe_kwin_showing_desktop(showing_desktop: Arc<AtomicBool>, version: Arc
                 query_kwin_showing_desktop().unwrap_or(false)
             };
             showing_desktop.store(showing, Ordering::Release);
-            version.fetch_add(1, Ordering::Release);
+            changed(&version);
         },
     );
 }
@@ -236,7 +261,7 @@ impl PlasmaWaylandState {
             })
             .collect();
         *self.shared_windows.lock().unwrap_or_else(|e| e.into_inner()) = list;
-        self.shared_version.fetch_add(1, Ordering::Release);
+        changed(&self.shared_version);
     }
 }
 
@@ -584,7 +609,7 @@ fn run_hyprland_tracker(
             if list != last_snapshot {
                 last_snapshot = list.clone();
                 *shared_windows.lock().unwrap_or_else(|e| e.into_inner()) = list;
-                shared_version.fetch_add(1, Ordering::Release);
+                changed(&shared_version);
             }
         }
         thread::sleep(Duration::from_millis(350));

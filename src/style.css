@@ -373,27 +373,15 @@ scrollbar slider {
     font-weight: 800;
 }
 
-.settings-section {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--accent);
-}
-
 .settings-sub {
     font-size: 14px;
     font-weight: 700;
     opacity: 0.85;
 }
 
-.settings-hint,
-.settings-subtext,
-.settings-value {
+.settings-subtext {
     font-size: 12px;
     opacity: 0.72;
-}
-
-.preview-frame {
-    border-radius: calc(16px * var(--round));
 }
 
 .chip-btn {
@@ -404,18 +392,8 @@ scrollbar slider {
     background: transparent;
 }
 
-.chip-selected {
-    background: var(--accent);
-    color: var(--on-accent);
-}
-
 .link-btn {
     color: var(--accent);
-    border-radius: calc(12px * var(--round));
-}
-
-.danger-btn {
-    color: #FF453A;
     border-radius: calc(12px * var(--round));
 }
 
@@ -842,25 +820,6 @@ scrollbar slider {
 }
 
 /* ── Settings: theme picker ── */
-.theme-chip {
-    padding: 8px 6px;
-    border-radius: 12px;
-    font-size: 12px;
-    font-weight: 500;
-}
-
-.theme-chip-on {
-    box-shadow: inset 0 0 0 2px var(--accent);
-}
-
-.theme-chip-del {
-    min-width: 18px;
-    min-height: 18px;
-    padding: 0;
-    margin: 3px;
-    border-radius: 9999px;
-}
-
 /* ── Panels ──
    Lists are plain rows with a little air; color marks only what is active.
    No transitions here: each step of one redraws the whole panel. */
@@ -971,7 +930,173 @@ scrollbar slider {
     opacity: 1;
 }
 
+/* ── Settings ── */
+.set-pinned {
+    padding: 8px 26px 0 22px;
+}
+
+.set-body {
+    padding: 0 26px 28px 22px;
+}
+
+.set-nav {
+    margin-right: 10px;
+}
+
+.set-title {
+    margin: 0 0 14px;
+    color: var(--fg);
+    font-size: 22px;
+    font-weight: 700;
+}
+
+.set-version {
+    margin: 6px 8px 0;
+    font-size: 11px;
+    color: alpha(var(--fg), 0.45);
+}
+
+.set-section {
+    margin: 22px 4px 7px;
+    font-size: 13px;
+    font-weight: 600;
+    color: alpha(var(--fg), 0.72);
+}
+
+.set-note {
+    margin: 8px 4px 0;
+    font-size: 12px;
+    color: alpha(var(--fg), 0.60);
+}
+
+.set-group {
+    margin-top: 2px;
+    border-radius: calc(12px * var(--round));
+    background: alpha(var(--fg), 0.055);
+}
+
+.set-row {
+    min-height: 32px;
+    padding: 8px 14px;
+}
+
+.set-row + .set-row {
+    border-top: 1px solid alpha(var(--edge), 0.09);
+}
+
+.p-choices.set-pick {
+    margin: 0;
+}
+
+.set-pick .p-choice {
+    padding: 5px 12px;
+}
+
+.set-cards {
+    margin: 2px 0 14px;
+}
+
+.set-cards flowboxchild {
+    padding: 0;
+    background: none;
+}
+
+.set-card {
+    padding: 6px 6px 7px;
+    border: none;
+    border-radius: calc(14px * var(--round));
+    background: none;
+    box-shadow: none;
+}
+
+.set-card:hover {
+    background: alpha(var(--fg), 0.09);
+}
+
+.set-card-on,
+.set-card-on:hover {
+    background: alpha(var(--accent), 0.26);
+}
+
+.set-card-on .p-text {
+    color: var(--accent-text);
+    font-weight: 600;
+}
+
+.set-picture {
+    border-radius: calc(9px * var(--round));
+}
+
+.p-icon-btn.set-delete {
+    margin: 2px;
+    min-width: 22px;
+    min-height: 22px;
+    background: var(--panel);
+}
+
+.set-scene {
+    margin-bottom: 14px;
+    border-radius: calc(16px * var(--round));
+}
+
+.p-choices.set-behind {
+    margin: 10px;
+    background: alpha(var(--panel), 0.72);
+}
+
+.set-behind .p-choice {
+    padding: 4px 10px;
+}
+
+.set-wall {
+    margin-bottom: 4px;
+}
+
+.set-place {
+    padding: 8px 10px 6px;
+    min-height: 76px;
+    border-radius: calc(14px * var(--round));
+    background: alpha(var(--fg), 0.055);
+}
+
+.set-place-bar {
+    background: alpha(var(--accent), 0.13);
+}
+
+.set-place > .p-detail {
+    margin-left: 6px;
+}
+
+.set-place:drop(active) {
+    background: alpha(var(--accent), 0.30);
+}
+
+.set-place flowboxchild {
+    padding: 0;
+    background: none;
+}
+
+.set-part {
+    min-width: 58px;
+    padding: 7px 5px 6px;
+    border: none;
+    border-radius: calc(10px * var(--round));
+    box-shadow: none;
+    color: var(--fg);
+    font-size: 11px;
+    font-weight: 500;
+}
+
+.set-part:not(.ctl-chosen) {
+    background: none;
+}
+
+.set-part:not(.ctl-chosen):hover {
+    background: alpha(var(--fg), 0.10);
+}
+
 /* ── Controls and keyboards ── */
+window.settings,
 window.controls {
     background: var(--panel);
     color: var(--fg);
@@ -1326,6 +1451,30 @@ window.controls {
 .p-tile:hover,
 .p-tile-selected {
     background: alpha(var(--fg), 0.11);
+}
+
+.p-tile-line {
+    margin: 0 2px;
+    padding: 6px 10px;
+    border-radius: calc(10px * var(--round));
+}
+
+/* In line with the columns of the applications */
+.launcher-columns {
+    margin: 0 2px 4px 46px;
+    padding: 0 10px 0 0;
+}
+
+.launcher-columns button {
+    min-height: 24px;
+    padding: 0;
+    border: none;
+    background: none;
+    box-shadow: none;
+}
+
+.launcher-columns button:hover .p-detail {
+    color: var(--fg);
 }
 
 .p-tile-name {

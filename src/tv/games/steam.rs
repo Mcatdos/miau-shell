@@ -10,12 +10,8 @@ pub fn games() -> Vec<Game> {
     let Some(root) = root() else { return Vec::new() };
     let user = user(&root);
     let times = user.as_deref().map(times).unwrap_or_default();
-    let mut all: Vec<Game> = libraries(&root)
-        .iter()
-        .flat_map(|l| fs::read_dir(l.join("steamapps")).into_iter().flatten().flatten())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "acf"))
-        .filter_map(|p| installed(&fs::read_to_string(p).ok()?))
+    let mut all: Vec<Game> = manifests(&root)
+        .filter_map(|text| installed(&text))
         .map(|mut g| {
             let Start::Steam(id) = g.start else { return g };
             if let Some((last, minutes)) = times.get(&id) {
@@ -32,6 +28,27 @@ pub fn games() -> Vec<Game> {
         all.extend(added(user));
     }
     all
+}
+
+/// What each installed game takes in the disk.
+pub fn sizes() -> HashMap<u64, u64> {
+    let Some(root) = root() else { return HashMap::new() };
+    manifests(&root)
+        .filter_map(|text| installed(&text))
+        .filter_map(|g| match g.start {
+            Start::Steam(id) => Some((id, g.bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn manifests(root: &Path) -> impl Iterator<Item = String> {
+    libraries(root)
+        .into_iter()
+        .flat_map(|l| fs::read_dir(l.join("steamapps")).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "acf"))
+        .filter_map(|p| fs::read_to_string(p).ok())
 }
 
 fn root() -> Option<PathBuf> {

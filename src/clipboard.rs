@@ -633,6 +633,7 @@ impl ClipboardPopup {
                 drag_zone: |x, y, w, _| y <= 22.0 || (y <= 66.0 && x <= w - 70.0),
                 strict_focus: false,
                 grab_keyboard: false,
+                quick: false,
             },
             &root,
         );

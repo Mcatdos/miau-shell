@@ -375,6 +375,7 @@ impl DesktopApp {
 
     /// Opens the application, with `files` if there are any.
     pub fn launch_with(&self, files: &[PathBuf]) {
+        self.note_use();
         run(&self.id, &self.name, &fill_in(&self.exec, files), self.terminal);
     }
 
@@ -395,7 +396,13 @@ impl DesktopApp {
         found
     }
 
+    fn note_use(&self) {
+        let id = self.id.clone();
+        std::thread::spawn(move || crate::app_facts::used(&id));
+    }
+
     pub fn launch_action(&self, action: &AppAction) {
+        self.note_use();
         run(&self.id, &self.name, &fill_in(&action.exec, &[]), self.terminal);
     }
 

@@ -71,10 +71,31 @@ glib::wrapper! {
         @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// The name below its icon.
+    Icons,
+    /// The name next to it.
+    Names,
+    /// One per row, with `FACTS` columns of data.
+    Details,
+}
+
+/// Width of each column of data.
+pub const FACTS: [i32; 3] = [112, 96, 84];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TileLook {
+    pub icon: i32,
+    pub shape: Shape,
+}
+
 pub struct Tile {
     pub root: gtk4::Box,
     pub icon: gtk4::Image,
     pub name: gtk4::Label,
+    /// Only with `Shape::Details`.
+    pub facts: Vec<gtk4::Label>,
     /// Which element of the list it shows.
     index: Cell<usize>,
     stale: Cell<bool>,
@@ -91,7 +112,7 @@ pub struct TileActions {
 #[derive(Clone)]
 pub struct TileGrid {
     pub scroll: gtk4::ScrolledWindow,
-    icon_size: i32,
+    look: Rc<Cell<TileLook>>,
     canvas: TileCanvas,
     actions: Rc<RefCell<Option<Rc<TileActions>>>>,
     selected: Rc<Cell<Option<usize>>>,
@@ -99,7 +120,7 @@ pub struct TileGrid {
 }
 
 impl TileGrid {
-    pub fn new(icon_size: i32) -> Self {
+    pub fn new(look: TileLook) -> Self {
         let canvas: TileCanvas = glib::Object::new();
         let view = gtk4::Viewport::new(None::<&gtk4::Adjustment>, None::<&gtk4::Adjustment>);
         view.set_child(Some(&canvas));
@@ -113,7 +134,7 @@ impl TileGrid {
         let me = Self {
             glide: Glide::attach(&scroll),
             scroll,
-            icon_size,
+            look: Rc::new(Cell::new(look)),
             canvas,
             actions: Rc::new(RefCell::new(None)),
             selected: Rc::new(Cell::new(None)),
@@ -142,6 +163,19 @@ impl TileGrid {
 
     pub fn set_actions(&self, actions: TileActions) {
         *self.actions.borrow_mut() = Some(Rc::new(actions));
+    }
+
+    pub fn look(&self) -> TileLook {
+        self.look.get()
+    }
+
+    /// Lets go of what it shows if it has to be drawn in another way. Says whether it did.
+    pub fn set_look(&self, look: TileLook) -> bool {
+        let new = self.look.replace(look) != look;
+        if new {
+            self.clear();
+        }
+        new
     }
 
     pub fn set_columns(&self, columns: usize) {
@@ -292,21 +326,40 @@ impl TileGrid {
     }
 
     fn add_tile(&self) {
-        let root = ui::vbox(8);
+        let look = self.look.get();
+        let below = look.shape == Shape::Icons;
+        let root = if below { ui::vbox(8) } else { ui::hbox(10) };
         root.add_css_class("p-tile");
         let icon = gtk4::Image::new();
-        icon.set_pixel_size(self.icon_size);
+        icon.set_pixel_size(look.icon);
         root.append(&icon);
         let name = ui::label("", "p-tile-name");
-        name.set_xalign(0.5);
-        name.set_max_width_chars(13);
+        if below {
+            name.set_xalign(0.5);
+            name.set_max_width_chars(13);
+        } else {
+            root.add_css_class("p-tile-line");
+            name.set_hexpand(true);
+        }
         root.append(&name);
+        let columns: &[i32] = if look.shape == Shape::Details { &FACTS } else { &[] };
+        let facts = columns
+            .iter()
+            .map(|width| {
+                let fact = ui::label("", "p-detail");
+                fact.set_size_request(*width, -1);
+                fact.set_max_width_chars(1);
+                root.append(&fact);
+                fact
+            })
+            .collect();
         root.set_child_visible(false);
         root.set_parent(&self.canvas);
         let tile = Rc::new(Tile {
             root,
             icon,
             name,
+            facts,
             index: Cell::new(0),
             stale: Cell::new(true),
         });

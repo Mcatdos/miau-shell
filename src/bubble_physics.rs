@@ -16,6 +16,8 @@ pub struct BubblePhysicsTuning {
     pub tilt_gain: f64,
     pub max_tilt_deg: f64,
     pub release_inertia: f64,
+    /// Comes in straight to its place in five frames, without bouncing.
+    pub quick_entrance: bool,
 }
 
 impl BubblePhysicsTuning {
@@ -28,6 +30,7 @@ impl BubblePhysicsTuning {
             tilt_gain: 0.26,
             max_tilt_deg: 6.5,
             release_inertia: 2.4,
+            quick_entrance: false,
         }
     }
 }
@@ -56,6 +59,8 @@ struct BubbleMotionState {
     anim_gen: u64,
     last_frame_us: i64,
     moved_by_user: bool,
+    /// In the entrance of a panel that comes in quickly.
+    hurried: bool,
     tuning: BubblePhysicsTuning,
 }
 
@@ -126,6 +131,7 @@ impl BubbleDragHandle {
             anim_gen: 0,
             last_frame_us: 0,
             moved_by_user: false,
+            hurried: false,
             tuning,
         }));
         let on_frame_slot = Rc::new(RefCell::new(on_frame_pos));
@@ -169,6 +175,7 @@ impl BubbleDragHandle {
                         st.start_y = st.cur_y;
                         st.holding = true;
                         st.engaged = false;
+                        st.hurried = false;
                     }
                     false
                 } else {
@@ -405,6 +412,7 @@ impl BubbleDragHandle {
             st.target_y = ny;
             st.holding = false;
             st.engaged = false;
+            st.hurried = false;
             st.vsx += 0.016;
             st.vsy -= 0.012;
             !st.anim_running
@@ -417,20 +425,21 @@ impl BubbleDragHandle {
     /// Plays a silky VSync soap-bubble pop-in entrance ending cleanly at `(x, y)`!
     /// Uses axis-aligned `translate + scale` (`rot = 0`) so KWin's live blur stays active on frame 1!
     pub fn pop_in_at(&self, x: f64, y: f64, w: f64, h: f64) {
-        let start_loop = {
+        let (start_loop, (drop, sx, sy)) = {
             let Ok(mut st) = self.motion.try_borrow_mut() else {
                 return;
             };
+            st.hurried = st.tuning.quick_entrance;
+            let from = if st.hurried { (6.0, 0.97, 0.96) } else { (14.0, 0.92, 0.88) };
             st.w = w.max(80.0);
             st.h = h.max(60.0);
             st.cur_x = x;
-            st.cur_y = y + 14.0;
+            st.cur_y = y + from.0;
             st.target_x = x;
             st.target_y = y;
             st.vel_x = 0.0;
             st.vel_y = 0.0;
-            st.sx = 0.92;
-            st.sy = 0.88;
+            (st.sx, st.sy) = (from.1, from.2);
             st.rot = 0.0;
             st.vsx = 0.024;
             st.vsy = 0.032;
@@ -438,7 +447,7 @@ impl BubbleDragHandle {
             st.holding = false;
             st.engaged = false;
             st.moved_by_user = false;
-            !st.anim_running
+            (!st.anim_running, from)
         };
         self.pos.set((x, y));
         let w_s = w.max(80.0);
@@ -448,10 +457,10 @@ impl BubbleDragHandle {
             self.release();
             self.draw_at(x, y);
         } else {
-            self.apply_transform(x, y + 14.0, w_s, h_s, 0.92, 0.88, 0.0);
+            self.apply_transform(x, y + drop, w_s, h_s, sx, sy, 0.0);
         }
         if let Some(cb) = self.on_frame_pos.borrow().as_ref().cloned() {
-            cb(x, y + 14.0, w_s, h_s, 0.92, 0.88, 0.0);
+            cb(x, y + drop, w_s, h_s, sx, sy, 0.0);
         }
         if start_loop {
             self.ensure_tick_loop();
@@ -534,7 +543,11 @@ impl BubbleDragHandle {
                     st.last_frame_us = now_us;
 
                     // Smooth bubble follow + frame-rate-independent velocity (exact desktop-widget feel!)
-                    let base_follow: f64 = if st.holding { 0.44 } else { 0.25 };
+                    let base_follow: f64 = match () {
+                        _ if st.holding => 0.44,
+                        _ if st.hurried => 0.45,
+                        _ => 0.25,
+                    };
                     let follow = 1.0 - (1.0 - base_follow).powf(dt_scale);
                     let next_x = st.cur_x + (st.target_x - st.cur_x) * follow;
                     let next_y = st.cur_y + (st.target_y - st.cur_y) * follow;
@@ -561,9 +574,18 @@ impl BubbleDragHandle {
                     };
 
                     // Under-damped spring-damper for organic jelly bubble wobble!
-                    let stiffness = if st.holding { 0.28 } else { 0.23 };
+                    let stiffness = match () {
+                        _ if st.holding => 0.28,
+                        _ if st.hurried => 0.0,
+                        _ => 0.23,
+                    };
                     let base_damp: f64 = if st.holding { 0.68 } else { 0.72 };
                     let damping = base_damp.powf(dt_scale);
+                    if st.hurried {
+                        st.sx += (1.0 - st.sx) * follow;
+                        st.sy += (1.0 - st.sy) * follow;
+                        (st.vsx, st.vsy) = (0.0, 0.0);
+                    }
                     st.vsx = (st.vsx + (goal_sx - st.sx) * stiffness * dt_scale) * damping;
                     st.vsy = (st.vsy + (goal_sy - st.sy) * stiffness * dt_scale) * damping;
                     st.vrot = (st.vrot + (goal_rot - st.rot) * stiffness * dt_scale) * damping;

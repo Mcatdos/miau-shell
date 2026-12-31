@@ -62,6 +62,7 @@ impl OverflowDrawer {
                 drag_zone: |_, y, _, _| y <= 56.0,
                 strict_focus: false,
                 grab_keyboard: false,
+                quick: false,
             },
             &wrapper,
         );

@@ -36,6 +36,8 @@ pub struct PopupSpec {
     pub strict_focus: bool,
     /// Take the keyboard at once, so that typing works without clicking first.
     pub grab_keyboard: bool,
+    /// Opened and closed all the time: a short entrance, and ready for the next one for a while.
+    pub quick: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +84,10 @@ pub struct Popup {
     state: SharedState,
     place: Rc<Cell<Place>>,
     just_opened: Rc<Cell<bool>>,
+    /// How long it keeps what it needs to draw after closing.
+    rest_after: Duration,
+    /// Closed or opened since then: the last count is the good one.
+    rests: Rc<Cell<u32>>,
     on_visibility: Rc<RefCell<Vec<Rc<dyn Fn(bool)>>>>,
     on_moved: Rc<RefCell<Option<Rc<dyn Fn(f64, f64)>>>>,
     /// Extra reasons to stay open when the focus leaves.
@@ -170,7 +176,7 @@ impl Popup {
                 &glass.overlay,
                 (0.0, 0.0),
                 Some(win_id),
-                BubblePhysicsTuning::popup(),
+                BubblePhysicsTuning { quick_entrance: spec.quick, ..BubblePhysicsTuning::popup() },
                 move || {
                     let (w, h) = usable_area(&st_bounds);
                     (w as f64, h as f64)
@@ -215,6 +221,8 @@ impl Popup {
             state: state.clone(),
             place: Rc::new(Cell::new(Place::AboveDock { x: 0.0 })),
             just_opened: Rc::new(Cell::new(false)),
+            rest_after: Duration::from_millis(if spec.quick { 45_000 } else { 400 }),
+            rests: Rc::default(),
             on_visibility: Rc::new(RefCell::new(Vec::new())),
             on_moved,
             keep_open: Rc::new(RefCell::new(None)),
@@ -427,8 +435,13 @@ impl Popup {
     /// The window lets go of its renderer and its buffers in the graphics card, and gets others when it
     /// opens again.
     fn rest(&self) {
-        let win = self.win.clone();
-        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+        let turn = self.rests.get().wrapping_add(1);
+        self.rests.set(turn);
+        let (win, rests) = (self.win.clone(), self.rests.clone());
+        glib::timeout_add_local_once(self.rest_after, move || {
+            if rests.get() != turn {
+                return;
+            }
             if !win.is_visible() {
                 WidgetExt::unrealize(&win);
             }

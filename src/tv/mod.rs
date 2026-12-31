@@ -21,6 +21,8 @@ mod veil;
 mod views;
 mod window;
 
+pub use games::steam_sizes;
+
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use serde::{Deserialize, Serialize};

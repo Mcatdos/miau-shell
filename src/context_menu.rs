@@ -15,6 +15,7 @@ pub enum ContextMenuEntry {
         subtitle: Option<String>,
     },
     Action {
+        /// With `NO_ICON` there is only its room, to line up with the others.
         icon: String,
         label: String,
         destructive: bool,
@@ -28,6 +29,8 @@ pub enum ContextMenuEntry {
     },
     Separator,
 }
+
+pub const NO_ICON: &str = "-";
 
 /// What the application itself offers, for the menus of its icon.
 pub fn app_actions(app: &crate::apps::DesktopApp) -> Vec<ContextMenuEntry> {
@@ -77,6 +80,7 @@ impl GlassContextMenu {
                 drag_zone: |_, _, _, _| true,
                 strict_focus: true,
                 grab_keyboard: false,
+                quick: false,
             },
             &content_box,
         );
@@ -202,7 +206,11 @@ fn make_item_button(icon: &str, label: &str, destructive: bool) -> gtk4::Button 
     }
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     row.set_valign(gtk4::Align::Center);
-    if !icon.is_empty() {
+    if icon == NO_ICON {
+        let room = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        room.set_size_request(18, -1);
+        row.append(&room);
+    } else if !icon.is_empty() {
         row.append(&make_themed_icon(icon, 18));
     }
     let lbl = gtk4::Label::new(Some(label));

@@ -48,6 +48,8 @@ pub struct Game {
 
 const SOURCES: &[fn() -> Vec<Game>] = &[steam::games, apps::games];
 
+pub use steam::sizes as steam_sizes;
+
 /// All of them, by name. It reads files: not for the main thread.
 pub fn find() -> Vec<Game> {
     let mut all: Vec<Game> = SOURCES.iter().flat_map(|source| source()).collect();

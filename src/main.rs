@@ -1,4 +1,5 @@
 mod app_search;
+mod app_facts;
 mod apps;
 mod audio_home;
 mod bluetooth;
@@ -36,7 +37,6 @@ mod quick_panel;
 mod recorder;
 mod screens;
 mod settings;
-mod settings_theme;
 mod shortcuts;
 mod slides;
 mod state;
@@ -62,7 +62,7 @@ use gtk4_layer_shell::LayerShell;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const APP_ID: &str = "dev.obed.MiauShell";
 
@@ -186,7 +186,7 @@ fn main() {
                         "MiauShell",
                         "KWin se actualizó — Liquid Glass GPU",
                         &format!(
-                            "KWin ahora es {kwin_ver} (el plugin era {plugin_ver}). Abre Ajustes → Cristal para recompilarlo en 3s."
+                            "KWin ahora es {kwin_ver} (el plugin era {plugin_ver}). Ábrelo en Ajustes de miau-shell → Cristal para compilarlo de nuevo."
                         ),
                     ])
                     .spawn();
@@ -294,27 +294,22 @@ fn main() {
         );
 
         // Lazy-create & destroy Settings and Widgets Gallery on demand so idle RAM stays minimal!
-        let settings_slot: Rc<RefCell<Option<gtk4::Window>>> = Rc::new(RefCell::new(None));
+        let settings_slot: Rc<RefCell<Option<Rc<settings::Settings>>>> = Rc::default();
         let on_open_settings: Rc<dyn Fn()> = {
-            let app_c = app.clone();
-            let st_c = shared.clone();
-            let slot_c = settings_slot.clone();
+            let (app, state, slot) = (app.clone(), shared.clone(), settings_slot);
             Rc::new(move || {
-                let existing = slot_c.borrow().clone();
-                if let Some(w) = existing {
-                    if w.is_visible() {
-                        w.present();
-                        return;
-                    }
+                let open = slot.borrow().clone();
+                if let Some(settings) = open {
+                    return settings.win.present();
                 }
-                let w = settings::build_settings_window(&app_c, st_c.clone());
-                let slot_d = slot_c.clone();
-                w.connect_unrealize(move |_| {
-                    *slot_d.borrow_mut() = None;
-                    state::trim_heap();
+                let settings = settings::Settings::build(&app, &state);
+                let win = settings.win.clone();
+                let kept = slot.clone();
+                win.connect_unrealize(move |_| {
+                    kept.take();
                 });
-                *slot_c.borrow_mut() = Some(w.clone());
-                w.present();
+                slot.replace(Some(settings));
+                win.present();
             })
         };
 
@@ -347,7 +342,6 @@ fn main() {
             shared.clone(),
             primary_mon.as_ref(),
             ctx_menu.clone(),
-            on_open_settings.clone(),
         );
         // Keep taskbar elevated over fullscreen apps and allow typing in Quick Panel while Launcher is open!
         {
@@ -736,10 +730,23 @@ fn main() {
         }
 
         // Global Windows / Meta key tap + `Win + V` clipboard history listener
-        let meta_listener = hotkey::MetaKeyListener::start();
+        {
+            let toggle = on_toggle_launcher;
+            let (menu, panel, preview) = (ctx_menu, quick_panel, win_preview);
+            hotkey::listen(move |tap| match tap {
+                hotkey::Tap::Soon => launcher.get_ready(),
+                hotkey::Tap::Launcher => toggle(),
+                hotkey::Tap::Clipboard => {
+                    menu.hide();
+                    panel.hide();
+                    preview.hide_now();
+                    launcher.hide();
+                    clipboard_popup.toggle_centered();
+                }
+            });
+        }
         {
             let (st, notifs, first) = (shared.clone(), notif_center.clone(), shared.clone());
-            let clipboard = meta_listener.clipboard_trigger_count.clone();
             shortcuts::listen(move |pressed| match pressed {
                 shortcuts::Shortcut::Task(i) => {
                     let press = st.borrow().press_task.clone();
@@ -764,10 +771,8 @@ fn main() {
                 shortcuts::Shortcut::RecordScreen => tools.film(tools::Film::Screen),
                 shortcuts::Shortcut::RecordWindow => tools.film(tools::Film::Window),
                 shortcuts::Shortcut::SaveReplay => tools.recorder().save_replay(),
-                // The keyboard itself is watched too; whoever comes second is ignored
-                shortcuts::Shortcut::Clipboard => {
-                    clipboard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+                // The keyboard itself is watched too
+                shortcuts::Shortcut::Clipboard => hotkey::heard(hotkey::Tap::Clipboard, hotkey::Source::Desktop),
             }, move || {
                 let st = first.clone();
                 glib::spawn_future_local(async move {
@@ -787,56 +792,14 @@ fn main() {
                 });
             });
         }
-        let last_meta = Rc::new(Cell::new(meta_listener.count()));
-        let last_meta_fire = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
-        let last_clip_key = Rc::new(Cell::new(meta_listener.clipboard_count()));
-        let last_clip_fire = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
-
-        // Sync open windows, Meta key, and Win+V into GTK UI (0 child processes, 0 polling screenshots!)
-        let last_win_ver = Rc::new(Cell::new(0u64));
-        let st_poll = shared.clone();
-        let toggle_meta = on_toggle_launcher;
-        let clip_hk = clipboard_popup;
-        let menu_hk = ctx_menu;
-        let qp_hk = quick_panel;
-        let wp_hk = win_preview;
-        let launcher_hk = launcher;
-        glib::timeout_add_local(Duration::from_millis(60), move || {
-            let mcount = meta_listener.count();
-            if mcount != last_meta.get() {
-                last_meta.set(mcount);
-                // 220ms debounce so simultaneous evdev + KWin D-Bus events never double-toggle!
-                let now = Instant::now();
-                if now.duration_since(last_meta_fire.get()) >= Duration::from_millis(220) {
-                    last_meta_fire.set(now);
-                    toggle_meta();
-                }
-            }
-
-            let ccount = meta_listener.clipboard_count();
-            if ccount != last_clip_key.get() {
-                last_clip_key.set(ccount);
-                let now = Instant::now();
-                if now.duration_since(last_clip_fire.get()) >= Duration::from_millis(220) {
-                    last_clip_fire.set(now);
-                    menu_hk.hide();
-                    qp_hk.hide();
-                    wp_hk.hide_now();
-                    launcher_hk.hide();
-                    clip_hk.toggle_centered();
-                }
-            }
-
-            // Lock-free, zero-allocation version check (only clones Vec<OpenWindow> when windows change!)
-            let cur_ver = st_poll.borrow().window_tracker.version();
-            if cur_ver != last_win_ver.get() {
-                let (ver, list) = st_poll.borrow().window_tracker.snapshot();
-                last_win_ver.set(ver);
-                st_poll.borrow_mut().open_windows = list;
-                state::notify_windows_change(&st_poll);
-            }
-            glib::ControlFlow::Continue
-        });
+        {
+            let st = shared.clone();
+            windows::WindowTracker::listen(move || {
+                let (_, list) = st.borrow().window_tracker.snapshot();
+                st.borrow_mut().open_windows = list;
+                state::notify_windows_change(&st);
+            });
+        }
     });
 
     app.run();

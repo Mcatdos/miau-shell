@@ -5,11 +5,12 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 ## Qué incluye
 - **Barra de tareas flotante (`gtk4-layer-shell`)** con refracción real de Cristal Líquido sobre tu fondo de pantalla actual (detecta el wallpaper de KDE Plasma o Hyprland automáticamente).
 - **Lanzador de aplicaciones** que lee tus `.desktop` instalados (`/usr/share/applications`, `~/.local/share/applications`, Flatpak) con búsqueda instantánea que ordena por parecido (nombre en español o inglés, siglas, tipo de app y palabras clave; perdona acentos y erratas), lanzamiento independiente (`setsid`) y fijado/desfijado en la barra con clic derecho. Cambia de tamaño arrastrando cualquier borde o esquina, y las flechas eligen una app sin salir del buscador.
-- **Menú de configuración de Cristal Líquido** portado de `LiquidGlassActivity.kt`:
-  - Vista previa interactiva con 3 figuras arrastrables (`Mi fondo`, `Rejilla`, `Ondas`).
-  - Tipos de fábrica (`Líquido`, `Escarchado`, `Burbuja`) + crear, renombrar, restablecer y eliminar.
-  - Los 13 sliders ópticos y de material (refracción, ancho del canto, forma, grosor, hilo de luz, IOR, escarcha, canto nítido, arcoíris, brillo, sombra interior, saturación y tinte) con actualización en vivo en la barra y el lanzador.
-  - Asignación de tipo por superficie (`Barra de tareas`, `Menú de aplicaciones`, `Botones`, o `Clásico`).
+- **Vistas y orden del cajón:** iconos muy grandes, grandes, medianos o pequeños, lista y detalles (con categoría, fecha y tamaño; un clic en la columna ordena, otro la voltea). `Ctrl` + rueda cambia de vista. Se ordena por nombre, fecha de modificación, tamaño en disco, las más usadas o categoría. El tamaño es el de verdad: el del paquete de pacman, la carpeta del Flatpak o del juego de Steam, o el del AppImage. Abre con la tecla `Win` sin perder ningún toque, por rápido que sea.
+- **Ajustes de miau-shell:** una ventana con secciones y buscador (`Ctrl+F`), donde todo se aplica al momento.
+  - *Apariencia:* temas con una vista de cada uno sobre tu fondo, modo claro u oscuro, colores (también tomados del fondo), opacidad y redondeo.
+  - *Cristal:* una barra, un panel y una lupa que se arrastra, a la vista mientras cambias la forma y el material. Estilos propios, y cuál usa cada parte de la shell. Dos motores.
+  - *Barra de tareas:* sus partes se arrastran entre la barra, la pestañita ▴ y ocultas; cada una con su tamaño y opciones.
+  - *Cajón, escritorio y fondo, pantallas, captura y grabación, y compatibilidad* con Plasma y Natsuki Pet.
 - **Lo que antes ponía Plasma:** aviso en pantalla de volumen, brillo, panel táctil y perfil de energía; notificaciones con botones, respuesta escrita e imágenes; panel de memorias USB, tarjetas y discos externos (abrir y expulsar, también cifrados); calendario al pulsar el reloj.
 - **Iconos en el escritorio** con los archivos de tu carpeta Escritorio, cada uno exactamente donde lo sueltes. Selecciona varios con un rectángulo y se mueven juntos, con la misma física que las ventanas de la shell: a otro lugar, a una carpeta o a Dolphin. Clic derecho en varios: meterlos en una carpeta nueva, mover, alinear, duplicar, comprimir… Usan la letra de Preferencias del sistema y el icono que le pongas a cada carpeta en Dolphin. En Ajustes se puede pedir que se acomoden en cuadrícula.
 - **Pestañita ▴** en la barra con la red, el sonido, Bluetooth, la batería, los avisos y las apps en segundo plano; muestra cuántos avisos hay sin leer. En Ajustes → secciones se puede volver a poner cada cosa en la barra.

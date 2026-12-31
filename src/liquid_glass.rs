@@ -318,26 +318,50 @@ impl Default for YoshukeGlassConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What the drawer is ordered by. The other names are the ones of 0.40 and before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LauncherSort {
-    NameAsc,
-    NameDesc,
+    #[default]
+    #[serde(alias = "NameAsc", alias = "NameDesc")]
+    Name,
+    /// The last one installed or updated first.
     Recent,
+    /// The biggest first.
+    Size,
+    /// The ones opened the most first.
+    Used,
     Category,
 }
 
-impl Default for LauncherSort {
-    fn default() -> Self {
-        LauncherSort::NameAsc
-    }
+impl LauncherSort {
+    pub const ALL: [(LauncherSort, &str); 5] = [
+        (LauncherSort::Name, "Nombre"),
+        (LauncherSort::Recent, "Fecha de modificación"),
+        (LauncherSort::Size, "Tamaño"),
+        (LauncherSort::Used, "Las más usadas"),
+        (LauncherSort::Category, "Categoría"),
+    ];
 }
 
-impl LauncherSort {
-    pub const ALL: [LauncherSort; 4] = [
-        LauncherSort::NameAsc,
-        LauncherSort::NameDesc,
-        LauncherSort::Recent,
-        LauncherSort::Category,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LauncherView {
+    Huge,
+    Large,
+    #[default]
+    Medium,
+    Small,
+    List,
+    Details,
+}
+
+impl LauncherView {
+    pub const ALL: [(LauncherView, &str); 6] = [
+        (LauncherView::Huge, "Iconos muy grandes"),
+        (LauncherView::Large, "Iconos grandes"),
+        (LauncherView::Medium, "Iconos medianos"),
+        (LauncherView::Small, "Iconos pequeños"),
+        (LauncherView::List, "Lista"),
+        (LauncherView::Details, "Detalles"),
     ];
 }
 
@@ -572,6 +596,11 @@ pub struct ShellConfig {
     pub desktop_snap: bool,
     #[serde(default)]
     pub launcher_sort: LauncherSort,
+    /// From the last to the first.
+    #[serde(default)]
+    pub launcher_reversed: bool,
+    #[serde(default)]
+    pub launcher_view: LauncherView,
     /// The pages of the system settings are in the drawer too.
     #[serde(default = "default_true")]
     pub launcher_settings: bool,
@@ -627,7 +656,9 @@ impl Default for ShellConfig {
             desktop_icon_spots: HashMap::new(),
             desktop_snap: false,
             launcher_size: None,
-            launcher_sort: LauncherSort::NameAsc,
+            launcher_sort: LauncherSort::default(),
+            launcher_reversed: false,
+            launcher_view: LauncherView::default(),
             launcher_settings: true,
             monitor_connector: None,
             secondary_dock: SecondaryDockConfig::default(),
