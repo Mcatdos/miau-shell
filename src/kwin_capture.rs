@@ -34,6 +34,8 @@ pub fn capture_window_thumbnail(uuid: &str, max_w: u32, max_h: u32) -> Option<Rg
     let mut opts: HashMap<&str, glib::Variant> = HashMap::new();
     opts.insert("include-cursor", false.to_variant());
     opts.insert("include-decoration", true.to_variant());
+    // Its shadow would come out as a black frame: the thumbnail has no transparency
+    opts.insert("include-shadow", false.to_variant());
     opts.insert("native-resolution", false.to_variant());
 
     let params = (uuid, opts, glib::variant::Handle(fd_idx)).to_variant();

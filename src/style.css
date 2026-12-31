@@ -600,7 +600,8 @@ scrollbar slider {
 .wprev-shell {
     padding: 12px;
     border-radius: calc(18px * var(--round));
-    background: transparent;
+    /* Keeps the names readable over a window of any color */
+    background: alpha(var(--panel), 0.56);
 }
 
 .wprev-group-title {
@@ -629,37 +630,23 @@ scrollbar slider {
     color: var(--accent-text);
 }
 
+/* Nothing is drawn around each window: the bubble is the only frame. With several, the one under
+   the pointer gets a soft background, so it is clear which will open */
 .wprev-card {
-    background: alpha(var(--panel), 0.56);
-    border: 1px solid alpha(var(--edge), 0.18);
-    border-radius: calc(14px * var(--round));
-    padding: 7px;
-    transition: background 120ms ease, border-color 120ms ease, transform 140ms ease;
+    border-radius: calc(12px * var(--round));
+    transition: background 120ms ease;
 }
 
-.wprev-card:hover {
-    background: alpha(var(--panel), 0.72);
-    border-color: alpha(var(--accent-hi), 0.72);
-    transform: translateY(-2px);
+.wprev-card:not(:only-child) {
+    padding: 6px;
 }
 
-.wprev-card-active {
-    border-color: alpha(var(--accent), 0.85);
-    box-shadow: 0 0 0 1px alpha(var(--accent), 0.35);
+.wprev-card:not(:only-child):hover {
+    background: alpha(var(--fg), 0.1);
 }
 
 .wprev-card-min {
     opacity: 0.78;
-}
-
-.light-glass-text .wprev-card {
-    background: alpha(var(--panel), 0.72);
-    border-color: alpha(var(--edge), 0.14);
-}
-
-.light-glass-text .wprev-card:hover {
-    background: alpha(var(--panel), 0.9);
-    border-color: alpha(var(--accent-hi), 0.65);
 }
 
 .wprev-card-title {
@@ -668,8 +655,8 @@ scrollbar slider {
     color: var(--fg);
 }
 
-.light-glass-text .wprev-card-title {
-    color: var(--fg);
+.wprev-card-active:not(:only-child) .wprev-card-title {
+    color: var(--accent-text);
 }
 
 .wprev-close-btn {
@@ -693,23 +680,14 @@ scrollbar slider {
     color: var(--fg);
 }
 
-.wprev-thumb-btn {
-    background: transparent;
+.wprev-thumb-btn,
+.wprev-thumb-btn:hover,
+.wprev-thumb-btn:active {
+    background: none;
     border: none;
+    box-shadow: none;
+    outline: none;
     padding: 0;
-    border-radius: calc(10px * var(--round));
-}
-
-.wprev-thumb-frame {
-    background: alpha(var(--panel), 0.48);
-    border: 1px solid alpha(var(--edge), 0.1);
-    border-radius: calc(10px * var(--round));
-    padding: 2px;
-}
-
-.light-glass-text .wprev-thumb-frame {
-    background: alpha(var(--fg), 0.08);
-    border-color: alpha(var(--edge), 0.12);
 }
 
 .wprev-thumb-img {

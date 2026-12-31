@@ -400,7 +400,6 @@ impl WindowPreviewPopup {
             if w.minimized {
                 card.add_css_class("wprev-card-min");
             }
-            card.set_size_request(THUMB_W + 14, -1);
 
             // Card header: icon + window title + close `✕` button
             let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -453,7 +452,6 @@ impl WindowPreviewPopup {
 
             // Live thumbnail area (starts with crisp app icon placeholder, swaps to live KWin capture!)
             let thumb_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            thumb_box.add_css_class("wprev-thumb-frame");
             thumb_box.set_size_request(THUMB_W, THUMB_H);
             thumb_box.set_halign(gtk4::Align::Center);
             thumb_box.set_valign(gtk4::Align::Center);
@@ -605,7 +603,13 @@ impl WindowPreviewPopup {
                                 let pic = gtk4::Picture::for_paintable(&tex);
                                 pic.set_content_fit(gtk4::ContentFit::Contain);
                                 pic.set_can_shrink(true);
-                                pic.set_hexpand(true);
+                                // As big as the picture itself, so the corners it rounds are its own
+                                let (w, h) = (tex.width().max(1) as f64, tex.height().max(1) as f64);
+                                let scale = (THUMB_W as f64 / w).min(THUMB_H as f64 / h);
+                                pic.set_size_request((w * scale) as i32, (h * scale) as i32);
+                                pic.set_overflow(gtk4::Overflow::Hidden);
+                                pic.set_halign(gtk4::Align::Center);
+                                pic.set_valign(gtk4::Align::Center);
                                 pic.set_vexpand(true);
                                 pic.add_css_class("wprev-thumb-img");
                                 tbox.append(&pic);
