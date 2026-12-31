@@ -130,6 +130,16 @@ pub fn install() {
     let _ = std::fs::set_permissions(menu, std::os::unix::fs::PermissionsExt::from_mode(0o755));
 }
 
+/// Takes away what `install` and the ones of the TV mode and the clock put among the applications.
+pub fn uninstall() {
+    let Some(data) = dirs::data_dir() else { return };
+    for id in [APP_ID, crate::tv::APP_ID, "dev.obed.MiauReloj"] {
+        let _ = std::fs::remove_file(data.join("applications").join(format!("{id}.desktop")));
+        let _ = std::fs::remove_file(data.join("icons/hicolor/scalable/apps").join(format!("{id}.svg")));
+    }
+    let _ = std::fs::remove_file(data.join("kio/servicemenus").join(format!("{APP_ID}.desktop")));
+}
+
 /// Writes a file, if it does not say that already.
 pub fn put(file: PathBuf, text: &str) {
     if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
@@ -161,8 +171,10 @@ pub fn set_usual(on: bool) {
         let own = format!("{APP_ID}.desktop");
         if gio::AppInfo::default_for_type(kind, false).and_then(|a| a.id()).is_some_and(|id| id == own) {
             let other = gio::AppInfo::recommended_for_type(kind).into_iter().find(|a| a.id().is_some_and(|id| id != own));
-            if let Some(o) = other {
-                let _ = o.set_as_default_for_type(kind);
+            match other {
+                Some(o) => drop(o.set_as_default_for_type(kind)),
+                // Nobody else: whatever the system says when there is one
+                None => gio::AppInfo::reset_type_associations(kind),
             }
         }
     }

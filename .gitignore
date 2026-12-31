@@ -1,3 +1,4 @@
 /target
 /dist-cloud
 *.tar.gz
+instalador/target/

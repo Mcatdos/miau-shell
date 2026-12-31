@@ -4,6 +4,8 @@
 #
 #   build-and-install.sh                      build, then install through pkexec
 #   build-and-install.sh --build-only [DIR]   only build; copies the .so to DIR if given
+#   build-and-install.sh --activate NAME      starts one that is already installed, now and in every session
+#   build-and-install.sh --remove             takes it away from KWin and from the system, through pkexec
 #
 # Every build has its own name, miau_liquid_glass_<hash of its sources>. KWin never lets go of a
 # library it has loaded, so a new one with the same name would not run until the next login; with
@@ -49,8 +51,67 @@ if [[ "${1:-}" == "--install-built" ]]; then
     exit 0
 fi
 
+# Internal step of --remove, as root.
+if [[ "${1:-}" == "--remove-files" ]]; then
+    [[ "$EUID" -eq 0 ]] || { echo "--remove-files needs root" >&2; exit 1; }
+    find "$INSTALL_DIR" -maxdepth 1 -type f -name 'miau_liquid_glass*.so' -delete
+    rm -f "$HOOK_DIR/miau-kwin-glass.hook"
+    rm -rf /usr/share/miau-shell
+    exit 0
+fi
+
 KWIN_VER="$(kwin_wayland --version 2>/dev/null | awk '{print $2}' || true)"
 [[ "$KWIN_VER" =~ ^[0-9]+(\.[0-9]+)*$ ]] || KWIN_VER="unknown"
+# The compositor that is running right now. After a KWin package update it is still the OLD one,
+# and loading a plugin built for the new version into it is not safe.
+running_kwin_version() {
+    qdbus6 org.kde.KWin /KWin supportInformation 2>/dev/null | awk '/^KWin version:/ {print $3; exit}'
+}
+
+kwin_effects() {
+    qdbus6 org.kde.KWin /Effects "org.kde.kwin.Effects.$1" "${@:2}" 2>/dev/null
+}
+
+# Puts the new version in the place of whichever is running, and says how it went.
+activate_for_session() {
+    local old
+    if [[ "$(running_kwin_version)" == "$KWIN_VER" ]]; then
+        for old in $(kwin_effects loadedEffects | grep '^miau_liquid_glass'); do
+            [[ "$old" == "$NAME" ]] || kwin_effects unloadEffect "$old" || true
+        done
+        kwin_effects loadEffect "$NAME" >/dev/null || true
+        if [[ "$(kwin_effects isEffectLoaded "$NAME")" == true ]]; then
+            echo "Plugin nativo de KWin recompilado y activado para KWin $KWIN_VER."
+            return
+        fi
+    fi
+    echo "Plugin instalado para KWin $KWIN_VER. Cierra sesión y vuelve a entrar para usar la versión nueva."
+}
+
+# In every session from now on, and in this one
+start_using() {
+    kwriteconfig6 --file kwinrc --group Plugins --key "${NAME}Enabled" --type bool true 2>/dev/null || true
+    echo "[miau-kwin-glass] $(activate_for_session)"
+}
+
+if [[ "${1:-}" == "--activate" ]]; then
+    NAME="${2:-}"
+    [[ "$NAME" =~ ^miau_liquid_glass_[0-9a-f]{8}$ && -f "$INSTALL_DIR/$NAME.so" ]] || { echo "No está instalado: $NAME" >&2; exit 1; }
+    start_using
+    exit 0
+fi
+
+if [[ "${1:-}" == "--remove" ]]; then
+    for so in "$INSTALL_DIR"/miau_liquid_glass*.so; do
+        [[ -e "$so" ]] || continue
+        old="$(basename "$so" .so)"
+        kwin_effects unloadEffect "$old" || true
+        kwriteconfig6 --file kwinrc --group Plugins --key "${old}Enabled" --delete 2>/dev/null || true
+    done
+    pkexec bash "$SRC_DIR/build-and-install.sh" --remove-files
+    exit 0
+fi
+
 echo "[miau-kwin-glass] Building for KWin $KWIN_VER ..."
 
 # Private, unpredictable directory (0700): nobody can pre-create it or swap files inside it.
@@ -128,32 +189,6 @@ if [[ "${1:-}" == "--build-only" ]]; then
     exit 0
 fi
 
-# The compositor that is running right now. After a KWin package update it is still the OLD one,
-# and loading a plugin built for the new version into it is not safe.
-running_kwin_version() {
-    qdbus6 org.kde.KWin /KWin supportInformation 2>/dev/null | awk '/^KWin version:/ {print $3; exit}'
-}
-
-kwin_effects() {
-    qdbus6 org.kde.KWin /Effects "org.kde.kwin.Effects.$1" "${@:2}" 2>/dev/null
-}
-
-# Puts the new version in the place of whichever is running, and says how it went.
-activate_for_session() {
-    local old
-    if [[ "$(running_kwin_version)" == "$KWIN_VER" ]]; then
-        for old in $(kwin_effects loadedEffects | grep '^miau_liquid_glass'); do
-            [[ "$old" == "$NAME" ]] || kwin_effects unloadEffect "$old" || true
-        done
-        kwin_effects loadEffect "$NAME" >/dev/null || true
-        if [[ "$(kwin_effects isEffectLoaded "$NAME")" == true ]]; then
-            echo "Plugin nativo de KWin recompilado y activado para KWin $KWIN_VER."
-            return
-        fi
-    fi
-    echo "Plugin instalado para KWin $KWIN_VER. Cierra sesión y vuelve a entrar para usar la versión nueva."
-}
-
 # 4. Install (works directly when invoked by pacman hook as root, or via pkexec from user session)
 if [[ "$EUID" -eq 0 ]]; then
     install_system_files "$OUT_SO" "$KWIN_VER" "$NAME"
@@ -172,7 +207,5 @@ if [[ "$EUID" -eq 0 ]]; then
 else
     echo "[miau-kwin-glass] Built $OUT_SO — installing with elevated privileges..."
     pkexec bash "$SRC_DIR/build-and-install.sh" --install-built "$OUT_SO" "$KWIN_VER" "$NAME"
-    # Persist enabled state in kwinrc so KWin loads it automatically on every login!
-    kwriteconfig6 --file kwinrc --group Plugins --key "${NAME}Enabled" --type bool true 2>/dev/null || true
-    echo "[miau-kwin-glass] $(activate_for_session)"
+    start_using
 fi

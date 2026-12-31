@@ -52,15 +52,24 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 - **Compilación en la nube (GitHub Actions)** usando `container: archlinux:latest` para generar binarios compatibles con CachyOS/Arch Linux sin gastar RAM ni disco local.
 
 ## Instalar
+1. Baja **[miau-instalador](https://github.com/Mcatdos/miau-shell/releases/latest/download/miau-instalador)** (menos de 1 MB, no necesita nada instalado).
+2. Ábrelo con doble clic. Dolphin pregunta si lo haces ejecutable: dile que sí. (O en la terminal: `chmod +x miau-instalador && ./miau-instalador`.)
+3. Elige qué reemplaza de KDE y dale a **Instalar**. Pide tu contraseña una vez.
+
+Es para KDE Plasma con Wayland en Arch, CachyOS y los que se basan en ellos. Él solo:
+- baja la última versión y comprueba que llegó completa;
+- instala con pacman lo que falte;
+- compila el efecto de cristal para tu KWin;
+- pone miau-shell como tu escritorio, en ese momento y en cada sesión, y apaga el de Plasma **sin desinstalarlo**;
+- pone Fotos en lugar de Gwenview, el `Alt + Tab` con tu tema, y las capturas y grabaciones en lugar de Spectacle. Los menús de las apps en la barra también se pueden elegir.
+
+Al abrirlo otra vez, actualiza, repara o **quita miau-shell y devuelve todo lo de KDE**: el escritorio, los atajos, `Alt + Tab` y las imágenes. Tu configuración se queda en `~/.config/miau-shell`.
+
+Lo mismo en una línea, y sin ventana con `bash -s -- --sustituir`, `--probar` (solo instala) o `--quitar`:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Mcatdos/miau-shell/main/install.sh | bash
 ```
-Pregunta si la quieres **en lugar del escritorio de Plasma** (abre con tu sesión y Plasma se queda apagado, sin desinstalar nada) o solo instalada. Se queda en `~/.local/share/miau-shell`. Lo mismo se decide después en Ajustes → miau-shell, o con:
-```bash
-miau-shell --sustituir-plasma
-miau-shell --devolver-plasma
-```
-Para quitarla: el mismo instalador con `bash -s -- --quitar`.
+El escritorio de Plasma también se quita y se devuelve en Ajustes → miau-shell. El código del instalador está en [`instalador/`](instalador).
 
 ## Compilar en GitHub Actions y descargar
 1. Sube este repositorio a GitHub (`git push -u origin main`).

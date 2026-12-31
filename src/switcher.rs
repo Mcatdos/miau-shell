@@ -1,6 +1,7 @@
 //! Alt + Tab with the look of the shell. KWin is who changes the window: this only writes how it is drawn,
 //! as one more of its styles, in the colors of the theme.
 
+use crate::liquid_glass::ShellConfig;
 use crate::state::SharedState;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -28,11 +29,8 @@ fn painted(theme: &crate::theme::Theme, dark: bool) -> String {
 }
 
 /// Writes it again if the theme has changed. Says whether it did.
-fn write(state: &SharedState) -> bool {
-    let text = {
-        let c = &state.borrow().config;
-        painted(&c.theme, c.dark)
-    };
+fn write(c: &ShellConfig) -> bool {
+    let text = painted(&c.theme, c.dark);
     let Some(folder) = folder() else { return false };
     let file = folder.join("contents/ui/main.qml");
     if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
@@ -43,7 +41,7 @@ fn write(state: &SharedState) -> bool {
     std::fs::write(file, text).is_ok()
 }
 
-fn set_layout(name: &str) {
+fn set_layout(name: &str) -> std::thread::JoinHandle<()> {
     let name = name.to_string();
     std::thread::spawn(move || {
         let quiet = |program: &str, args: &[&str]| {
@@ -51,7 +49,7 @@ fn set_layout(name: &str) {
         };
         quiet("kwriteconfig6", &["--file", "kwinrc", "--group", "TabBox", "--key", "LayoutName", &name]);
         quiet("busctl", &["--user", "call", "org.kde.KWin", "/KWin", "org.kde.KWin", "reconfigure"]);
-    });
+    })
 }
 
 /// The style that KWin uses now, if it is another one, to give it back.
@@ -61,20 +59,31 @@ fn layout_now() -> String {
 }
 
 pub fn turn(state: &SharedState, on: bool) {
-    if on {
-        write(state);
+    turn_in(&mut state.borrow_mut().config, on);
+}
+
+/// It goes on in another thread.
+pub fn turn_in(c: &mut ShellConfig, on: bool) -> std::thread::JoinHandle<()> {
+    let telling = if on {
+        write(c);
         let before = layout_now();
         if before != NAME {
-            state.borrow_mut().config.switcher_before = before;
+            c.switcher_before = before;
         }
-        set_layout(NAME);
+        set_layout(NAME)
     } else {
-        let before = state.borrow().config.switcher_before.clone();
-        set_layout(if before.is_empty() { "org.kde.breeze.desktop" } else { &before });
+        set_layout(if c.switcher_before.is_empty() { "org.kde.breeze.desktop" } else { &c.switcher_before })
+    };
+    c.switcher_ours = on;
+    c.save();
+    telling
+}
+
+/// Nothing of it stays among the styles of KWin.
+pub fn uninstall() {
+    if let Some(folder) = folder() {
+        let _ = std::fs::remove_dir_all(folder);
     }
-    let mut s = state.borrow_mut();
-    s.config.switcher_ours = on;
-    s.config.save();
 }
 
 /// Follows the theme.
@@ -83,7 +92,7 @@ pub fn follow(state: &SharedState) {
         let state = state.clone();
         move || {
             if state.borrow().config.switcher_ours {
-                write(&state);
+                write(&state.borrow().config);
             }
         }
     };

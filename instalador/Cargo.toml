@@ -1,0 +1,22 @@
+[package]
+name = "miau-instalador"
+version = "1.0.0"
+edition = "2021"
+description = "Instala miau-shell en lugar del escritorio de Plasma, y lo deshace"
+
+# Aparte del programa grande: se compila solo, sin GTK ni ninguna biblioteca del sistema
+[workspace]
+
+[dependencies]
+ab_glyph = "0.2"
+ab_glyph_rasterizer = "0.1"
+rustix = { version = "1", features = ["event", "fs", "process"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -137,7 +137,10 @@ fn main() {
         Some(a) if a == photos::WORD => return photos::run(args.collect()),
         Some(a) if a == tv::WORD => return tv::run(args.collect()),
         Some(a) if a == "--version" => return println!("miau-shell {}", update::VERSION),
-        Some(a) if a == setup::REPLACE || a == setup::GIVE_BACK => std::process::exit(setup::from_terminal(&a.to_string_lossy())),
+        Some(a) if [setup::REPLACE, setup::GIVE_BACK, setup::PREPARE, setup::UNDO].iter().any(|w| a == *w) => {
+            let more = args.next().unwrap_or_default();
+            std::process::exit(setup::from_terminal(&a.to_string_lossy(), &more.to_string_lossy()))
+        }
         _ => {}
     }
     state::choose_renderer();

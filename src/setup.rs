@@ -1,6 +1,8 @@
 //! Being the desktop: the service that starts the shell with the session, and Plasma's own out of the way.
 //! And the window of the first time, where the user decides it.
 
+use crate::liquid_glass::ShellConfig;
+use crate::shortcuts::{give_keys, Keys};
 use crate::state::SharedState;
 use crate::ui;
 use gtk4::prelude::*;
@@ -13,6 +15,10 @@ const PLASMA: &str = "plasma-plasmashell.service";
 /// Arguments of the program that do the same without a window.
 pub const REPLACE: &str = "--sustituir-plasma";
 pub const GIVE_BACK: &str = "--devolver-plasma";
+/// Followed by what else it takes the place of, with commas: "fotos,alt-tab,menus". For the installer.
+pub const PREPARE: &str = "--preparar";
+/// Everything of KDE as it was, before uninstalling.
+pub const UNDO: &str = "--deshacer";
 
 fn unit(program: &str) -> String {
     format!(
@@ -87,9 +93,55 @@ pub fn give_back() -> Result<(), String> {
     Ok(())
 }
 
+/// The first configuration, with what the user has chosen in the installer. What is not chosen stays as it is.
+fn prepare(what: &str) -> Result<(), String> {
+    let mut c = ShellConfig::load();
+    for one in what.split(',').filter(|w| !w.is_empty()) {
+        match one {
+            "fotos" => {
+                crate::photos::install();
+                crate::photos::set_usual(true);
+            }
+            "alt-tab" if !c.switcher_ours => {
+                let _ = crate::switcher::turn_in(&mut c, true).join();
+            }
+            "alt-tab" => {}
+            "menus" => c.global_menu = true,
+            _ => return Err(format!("No sé qué es «{one}»")),
+        }
+    }
+    // With a configuration there is no welcome: it has been answered already
+    c.save();
+    Ok(())
+}
+
+fn undo() -> Result<(), String> {
+    let mut c = ShellConfig::load();
+    if c.switcher_ours {
+        let _ = crate::switcher::turn_in(&mut c, false).join();
+    }
+    crate::switcher::uninstall();
+    crate::photos::set_usual(false);
+    crate::photos::uninstall();
+    let context = gtk4::glib::MainContext::default();
+    if c.capture_key_ours == Some(true) {
+        context.block_on(give_keys(Keys::Capture, false));
+    }
+    if c.recording.keys_ours == Some(true) {
+        context.block_on(give_keys(Keys::Record, false));
+    }
+    // If it comes back, it asks for them again
+    (c.capture_key_ours, c.recording.keys_ours, c.global_menu) = (None, None, false);
+    c.save();
+    let _ = Command::new("wpctl").args(["settings", "linking.pause-playback", "true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    give_back()
+}
+
 /// Without a window, for the installer. Returns the code to exit with.
-pub fn from_terminal(word: &str) -> i32 {
+pub fn from_terminal(word: &str, more: &str) -> i32 {
     let done = match word {
+        PREPARE => prepare(more).map(|()| "Preparada."),
+        UNDO => undo().map(|()| "Listo: todo lo de KDE quedó como estaba."),
         REPLACE => replace().map(|()| "Listo: miau-shell abrirá con tu sesión en lugar del escritorio de Plasma."),
         _ => give_back().map(|()| "Listo: en tu próxima sesión vuelve el escritorio de Plasma."),
     };
