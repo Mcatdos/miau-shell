@@ -950,10 +950,88 @@ scrollbar slider {
     font-weight: 700;
 }
 
-.set-version {
-    margin: 6px 8px 0;
+.set-nav-title {
+    margin: 8px 10px 2px;
     font-size: 11px;
-    color: alpha(var(--fg), 0.45);
+    font-weight: 600;
+    color: alpha(var(--fg), 0.50);
+}
+
+.set-nav .p-row {
+    padding: 2px 8px;
+}
+
+.set-said {
+    margin: 0 0 12px;
+    padding: 9px 14px;
+    border-radius: calc(12px * var(--round));
+    background: alpha(var(--accent), 0.22);
+    font-size: 13px;
+    color: var(--fg);
+}
+
+.p-slider-row.set-fader {
+    margin: 0;
+}
+
+/* The panels of the taskbar, with the look of the rows of here */
+.set-inside .p-header {
+    margin: 0 0 14px;
+}
+
+.set-inside .p-title {
+    font-size: 22px;
+}
+
+.set-inside .p-section {
+    margin: 20px 4px 7px;
+    font-size: 13px;
+    color: alpha(var(--fg), 0.72);
+}
+
+.set-inside .p-row,
+.set-inside .p-block,
+.set-inside .p-plain {
+    margin: 0 0 4px;
+    padding: 10px 14px;
+    border-top: none;
+    border-radius: calc(12px * var(--round));
+    background: alpha(var(--fg), 0.055);
+}
+
+/* With buttons beside them: the line is the row */
+.set-inside .p-line {
+    margin: 0 0 4px;
+    padding-right: 8px;
+    border-radius: calc(12px * var(--round));
+    background: alpha(var(--fg), 0.055);
+}
+
+.set-inside .p-line .p-row {
+    margin: 0;
+    background: none;
+}
+
+.set-inside .p-row:hover {
+    background: alpha(var(--fg), 0.12);
+}
+
+.set-inside .p-choices,
+.set-inside .p-slider-row,
+.set-inside .p-battery {
+    margin: 0 0 4px;
+}
+
+.welcome {
+    padding: 24px 28px 24px;
+}
+
+.welcome-card {
+    padding: 14px 16px;
+}
+
+.welcome-card:not(.ctl-chosen) {
+    background: alpha(var(--fg), 0.055);
 }
 
 .set-section {

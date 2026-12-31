@@ -479,6 +479,32 @@ impl AppState {
         apps().find(|a| a.name.to_lowercase() == short || a.name.to_lowercase() == needle)
     }
 
+    /// The window that follows the one in use, or the one before, as they are in the taskbar.
+    pub fn next_window(&self, forward: bool) -> Option<String> {
+        let place = |w: &OpenWindow| {
+            let app = self.find_app_for_window(&w.app_id).map(|a| a.id.clone());
+            app.and_then(|id| self.config.pinned_apps.iter().position(|p| *p == id)).unwrap_or(usize::MAX)
+        };
+        let mut all: Vec<&OpenWindow> = self.open_windows.iter().collect();
+        all.sort_by_cached_key(|w| place(w));
+        let n = all.len();
+        let now = all.iter().position(|w| w.active);
+        let next = match (now, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, _) => 0,
+        };
+        all.get(next).map(|w| w.id.clone())
+    }
+
+    /// Moves the application in use along the taskbar, if it has a place of its own there.
+    pub fn move_active(&mut self, by: isize) -> bool {
+        let app = self.open_windows.iter().find(|w| w.active).and_then(|w| self.find_app_for_window(&w.app_id)).map(|a| a.id.clone());
+        let Some(id) = app.filter(|id| self.is_pinned(id)) else { return false };
+        self.move_pinned(&id, by);
+        true
+    }
+
     pub fn is_pinned(&self, id: &str) -> bool {
         self.config.pinned_apps.iter().any(|p| p == id)
     }

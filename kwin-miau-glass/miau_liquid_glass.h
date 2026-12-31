@@ -60,7 +60,7 @@ private:
     void claimAnimations(KWin::EffectWindow *w);
     bool ensureShaders();
     bool ensureBuffers(int w, int h);
-    void renderPassQuad(KWin::GLFramebuffer *dstFbo, KWin::GLShader *shader, KWin::GLTexture *srcTex, float offset);
+    void renderPassQuad(KWin::GLFramebuffer *dstFbo, const QSize &dst, KWin::GLShader *shader, KWin::GLTexture *srcTex, const QSize &src, float offset);
     void renderGlassRect(const KWin::RenderTarget &renderTarget,
                          const KWin::RenderViewport &viewport,
                          KWin::EffectWindow *w,

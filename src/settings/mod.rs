@@ -2,15 +2,21 @@
 //! search that brings together the matching rows of all of them. Each section is a file with a function
 //! that fills a `Sheet`; what they share, like rows and groups, is in `rows`.
 
+mod about;
 mod bar;
 mod desk;
 mod glass;
 mod look;
+mod printers;
 mod rest;
 mod rows;
+mod sound;
+mod system;
 
 use crate::liquid_glass::ShellConfig;
+use crate::quick_panel::QuickPanel;
 use crate::state::{self, SharedState};
+use crate::sys_control::AudioSnapshot;
 use crate::ui;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -20,38 +26,72 @@ use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Network,
+    Bluetooth,
+    Sound,
+    Screens,
+    Power,
+    Notices,
+    Printers,
     Look,
     Glass,
     Bar,
     Drawer,
     Desk,
-    Screens,
     Capture,
     More,
+    Shell,
+    Kde,
 }
 
 impl Page {
-    const ALL: [(Page, &str, &str); 8] = [
+    /// In the order of the list, that is the one of the type.
+    const ALL: [(Page, &str, &str); 16] = [
+        (Page::Network, "Red", "network-wireless-symbolic"),
+        (Page::Bluetooth, "Bluetooth", "network-bluetooth-symbolic"),
+        (Page::Sound, "Sonido", "audio-volume-high-symbolic"),
+        (Page::Screens, "Pantallas", "monitor-symbolic"),
+        (Page::Power, "Energía", "battery-good-symbolic"),
+        (Page::Notices, "Avisos", "preferences-desktop-notification-symbolic"),
+        (Page::Printers, "Impresoras", "printer-symbolic"),
         (Page::Look, "Apariencia", "preferences-desktop-theme-global-symbolic"),
         (Page::Glass, "Cristal", "blur-symbolic"),
         (Page::Bar, "Barra de tareas", "view-more-horizontal-symbolic"),
         (Page::Drawer, "Cajón de apps", "view-app-grid-symbolic"),
         (Page::Desk, "Escritorio y fondo", "user-desktop-symbolic"),
-        (Page::Screens, "Pantallas", "monitor-symbolic"),
         (Page::Capture, "Captura y grabación", "camera-photo-symbolic"),
-        (Page::More, "Compatibilidad", "plugins-symbolic"),
+        (Page::More, "Plasma y atajos", "plugins-symbolic"),
+        (Page::Shell, "miau-shell", "system-software-update-symbolic"),
+        (Page::Kde, "Todo lo de KDE", "configure-symbolic"),
     ];
+
+    /// The name to open it from outside: `panel 'settings:sound'`.
+    fn called(name: &str) -> Option<Page> {
+        const NAMES: [&str; 16] = [
+            "network", "bluetooth", "sound", "screens", "power", "notices", "printers", "look", "glass", "bar", "drawer", "desktop", "capture",
+            "plasma", "shell", "kde",
+        ];
+        NAMES.iter().position(|n| *n == name).map(|i| Page::ALL[i].0)
+    }
 
     fn fill(self, sheet: &Sheet) {
         match self {
+            Page::Network => system::network(sheet),
+            Page::Bluetooth => system::bluetooth(sheet),
+            Page::Sound => sound::fill(sheet),
+            Page::Screens => rest::screens(sheet),
+            Page::Power => system::power(sheet),
+            Page::Notices => system::notices(sheet),
+            Page::Printers => printers::fill(sheet),
             Page::Look => look::fill(sheet),
             Page::Glass => glass::fill(sheet),
             Page::Bar => bar::fill(sheet),
             Page::Drawer => rest::drawer(sheet),
             Page::Desk => desk::fill(sheet),
-            Page::Screens => rest::screens(sheet),
             Page::Capture => rest::capture(sheet),
             Page::More => rest::more(sheet),
+            Page::Shell => about::fill(sheet),
+            Page::Kde => system::everything(sheet),
         }
     }
 }
@@ -80,14 +120,20 @@ pub struct Settings {
     query: RefCell<String>,
     scene: glass::Scene,
     part: Cell<bar::Part>,
+    panels: QuickPanel,
+    /// The last answer.
+    sound: RefCell<Option<Rc<AudioSnapshot>>>,
+    printers: RefCell<Option<Rc<printers::Printers>>>,
+    said: RefCell<String>,
+    activities: RefCell<Vec<crate::activities::Activity>>,
 }
 
 impl Settings {
-    pub fn build(app: &gtk4::Application, state: &SharedState) -> Rc<Self> {
+    pub fn build(app: &gtk4::Application, state: &SharedState, panels: &QuickPanel) -> Rc<Self> {
         let win = gtk4::Window::builder()
             .application(app)
-            .title("Ajustes de miau-shell")
-            .default_width(980)
+            .title("Ajustes")
+            .default_width(1000)
             .default_height(660)
             .build();
         win.add_css_class("settings");
@@ -101,14 +147,11 @@ impl Settings {
         search.add_css_class("p-search");
         search.set_placeholder_text(Some("Buscar un ajuste"));
         left.append(&search);
-        let nav = ui::vbox(2);
+        let nav = ui::vbox(0);
         nav.add_css_class("set-nav");
-        nav.set_vexpand(true);
-        left.append(&nav);
-        let system = ui::row_button(&ui::row(Some(&ui::icon("configure-symbolic", 18)), "Preferencias del sistema", "Las de KDE"));
-        system.connect_clicked(|_| crate::apps::run_command("systemsettings", &[]));
-        left.append(&system);
-        left.append(&ui::label(concat!("miau-shell ", env!("CARGO_PKG_VERSION")), "set-version"));
+        let sections = ui::scroll(&nav, 4000);
+        sections.set_vexpand(true);
+        left.append(&sections);
         root.append(&left);
 
         let body = ui::vbox(0);
@@ -140,6 +183,11 @@ impl Settings {
             query: RefCell::default(),
             scene: glass::Scene::new(state),
             part: Cell::new(bar::Part::Tasks),
+            panels: panels.clone(),
+            sound: RefCell::default(),
+            printers: RefCell::default(),
+            said: RefCell::default(),
+            activities: RefCell::default(),
         });
         {
             let me = Rc::downgrade(&me);
@@ -164,12 +212,44 @@ impl Settings {
         {
             let state = state.clone();
             win.connect_unrealize(move |_| {
+                QuickPanel::leave_inside();
                 state.borrow().config.save();
                 state::trim_heap();
             });
         }
         me.fill();
         me
+    }
+
+    /// Something short, at the top of the section, until the next change.
+    fn say(self: &Rc<Self>, text: &str) {
+        self.said.replace(text.into());
+        self.refill();
+    }
+
+    /// Shows the section with this name.
+    pub fn show_page(self: &Rc<Self>, name: &str) {
+        if let Some(page) = Page::called(name) {
+            self.go(page);
+        }
+    }
+
+    fn go(self: &Rc<Self>, page: Page) {
+        self.page.set(page);
+        self.query.replace(String::new());
+        self.scroll.vadjustment().set_value(0.0);
+        self.refill();
+    }
+
+    /// Something has been asked to PipeWire, and it takes a moment.
+    fn read_sound_soon(self: &Rc<Self>) {
+        self.refill();
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+            if let Some(me) = me.upgrade() {
+                me.read_sound();
+            }
+        });
     }
 
     /// Writes everything that is on the right again, and which section is chosen.
@@ -182,16 +262,17 @@ impl Settings {
         let query = self.query.borrow().clone();
         ui::clear(&self.nav);
         for (page, name, icon) in Page::ALL {
+            match page {
+                Page::Network => self.nav.append(&ui::label("Sistema", "set-nav-title")),
+                Page::Look => self.nav.append(&ui::label("miau-shell", "set-nav-title")),
+                Page::Kde => self.nav.append(&ui::label("KDE", "set-nav-title")),
+                _ => {}
+            }
             let b = ui::row_button(&ui::row(Some(&ui::icon(icon, 18)), name, ""));
             if query.is_empty() && page == self.page.get() {
                 b.add_css_class("ctl-chosen");
             }
-            self.when_clicked(&b, move |me| {
-                me.page.set(page);
-                me.query.replace(String::new());
-                me.scroll.vadjustment().set_value(0.0);
-                me.refill();
-            });
+            self.when_clicked(&b, move |me| me.go(page));
             self.nav.append(&b);
         }
 
@@ -200,11 +281,20 @@ impl Settings {
         self.pinned.set_visible(query.is_empty());
         if query.is_empty() {
             let (page, name, _) = Page::ALL[self.page.get() as usize];
-            self.pinned.append(&ui::label(name, "set-title"));
+            // The panels bring their own title
+            if !matches!(page, Page::Network | Page::Bluetooth | Page::Power | Page::Screens) {
+                self.pinned.append(&ui::label(name, "set-title"));
+            }
+            let said = self.said.take();
+            if !said.is_empty() {
+                self.pinned.append(&ui::paragraph(&said, "set-said"));
+            }
             page.fill(&Sheet::new(self, &self.body, name, ""));
             return;
         }
-        let mut found = 0;
+        let sheet = Sheet::new(self, &self.body, "", &query);
+        system::sections(&sheet);
+        let mut found = sheet.rows();
         for (page, name, _) in Page::ALL {
             let sheet = Sheet::new(self, &self.body, name, &query);
             page.fill(&sheet);

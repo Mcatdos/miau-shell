@@ -86,6 +86,11 @@ fn spawn_detached_cmd(prog: &str, args: &[String]) {
     });
 }
 
+/// Volume of a stream of `pactl -f json`.
+pub fn volume_of(item: &Value) -> u32 {
+    parse_volume_pct(item.get("volume"))
+}
+
 fn parse_volume_pct(vol_obj: Option<&Value>) -> u32 {
     let Some(map) = vol_obj.and_then(|v| v.as_object()) else {
         return 100;
@@ -237,6 +242,9 @@ pub fn fetch_audio_snapshot() -> AudioSnapshot {
     if let Some(raw) = run_cmd_stdout("pactl", &["-f", "json", "list", "sink-inputs"]) {
         if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
             for item in arr {
+                if crate::mixer::is_copy(&item["properties"]) {
+                    continue;
+                }
                 let index = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let sink_index = item.get("sink").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let volume_pct = parse_volume_pct(item.get("volume"));
@@ -942,10 +950,33 @@ pub fn set_brightness_pct(pct: u32) {
     spawn_detached_cmd("brightnessctl", &["set".into(), format!("{p}%")]);
 }
 
+/// Whether the system says that it can keep the memory in the disk and turn off.
+pub fn can_hibernate() -> bool {
+    let args = ["--system", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"];
+    run_cmd_stdout("busctl", &args).is_some_and(|a| a.contains("\"yes\""))
+}
+
+/// Whether somebody else has an account here.
+pub fn has_other_users() -> bool {
+    let all = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let people = all.lines().filter(|l| l.split(':').nth(2).and_then(|id| id.parse::<u32>().ok()).is_some_and(|id| (1000..60000).contains(&id)));
+    people.count() > 1
+}
+
 pub fn run_session_action(action: &str) {
     match action {
         "lock" => spawn_detached_cmd("loginctl", &["lock-session".into()]),
-        "suspend" => spawn_detached_cmd("systemctl", &["suspend".into()]),
+        "suspend" | "hibernate" => spawn_detached_cmd("systemctl", &[action.to_string()]),
+        // The other one finds the screen of the start; this session stays, locked
+        "switch" => spawn_detached_cmd(
+            "sh",
+            &[
+                "-c".into(),
+                "loginctl lock-session; busctl --system call org.freedesktop.DisplayManager \"${XDG_SEAT_PATH:-/org/freedesktop/DisplayManager/Seat0}\" \
+                 org.freedesktop.DisplayManager.Seat SwitchToGreeter"
+                    .into(),
+            ],
+        ),
         "logout" => log_out(),
         // logind stops everything, with a time limit for each program
         "reboot" | "poweroff" => spawn_detached_cmd("systemctl", &[action.to_string()]),

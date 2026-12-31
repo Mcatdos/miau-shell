@@ -33,6 +33,8 @@ pub struct OpenWindow {
     pub urgent: bool,
     pub skip_taskbar: bool,
     pub fullscreen: bool,
+    /// Service and path of its menus, if it gives them away.
+    pub menu: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -324,6 +326,7 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for PlasmaWaylandState {
                             urgent: false,
                             skip_taskbar: false,
                             fullscreen: false,
+                            menu: None,
                         },
                     },
                 );
@@ -354,6 +357,7 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for PlasmaWaylandState {
                             urgent: false,
                             skip_taskbar: false,
                             fullscreen: false,
+                            menu: None,
                         },
                     },
                 );
@@ -418,6 +422,12 @@ impl Dispatch<OrgKdePlasmaWindow, String> for PlasmaWaylandState {
                         e.info.fullscreen = fullscreen;
                         state.dirty = true;
                     }
+                }
+            }
+            org_kde_plasma_window::Event::ApplicationMenu { service_name, object_path } => {
+                if let Some(e) = state.entries.get_mut(key) {
+                    e.info.menu = Some((service_name, object_path)).filter(|(s, p)| !s.is_empty() && !p.is_empty());
+                    state.dirty = true;
                 }
             }
             org_kde_plasma_window::Event::Unmapped => {
@@ -648,6 +658,7 @@ fn poll_hyprland_clients() -> Option<Vec<OpenWindow>> {
             urgent: false,
             skip_taskbar: false,
             fullscreen: false,
+            menu: None,
         });
     }
     Some(out)

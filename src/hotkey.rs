@@ -92,13 +92,15 @@ pub enum Tap {
 pub enum Source {
     Keyboard,
     Desktop,
+    /// As one of the shortcuts of System Settings.
+    Shortcut,
 }
 
 /// Tells presses from echoes. A second press is never too fast: each source counts its own, and only
 /// going beyond what was already done is something new.
 #[derive(Default)]
 struct Presses {
-    from: [u32; 2],
+    from: [u32; 3],
     done: u32,
     last: Option<Instant>,
 }

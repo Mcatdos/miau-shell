@@ -45,7 +45,9 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/miau-shell dist/miau-shell
-          tar -czf miau-shell-linux-x86_64.tar.gz -C dist miau-shell
+          # El efecto de KWin se compila en cada equipo: va su código
+          cp -r kwin-miau-glass dist/kwin-miau-glass
+          tar -czf miau-shell-linux-x86_64.tar.gz -C dist miau-shell kwin-miau-glass
           ls -lh miau-shell-linux-x86_64.tar.gz
 
       - name: Upload artifact
@@ -54,3 +56,26 @@ jobs:
           name: miau-shell-linux-x86_64
           path: miau-shell-linux-x86_64.tar.gz
           retention-days: 30
+
+  # Con cada etiqueta vX.Y.Z: lo que descargan el instalador y las actualizaciones de la shell
+  release:
+    needs: build-arch-x86_64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: miau-shell-linux-x86_64
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum miau-shell-linux-x86_64.tar.gz > miau-shell-linux-x86_64.tar.gz.sha256
+          git log -1 --format=%b "$GITHUB_REF_NAME" | grep -v '^Co-Authored-By' > notas.md
+          gh release create "$GITHUB_REF_NAME" --title "miau-shell ${GITHUB_REF_NAME#v}" --notes-file notas.md \
+            miau-shell-linux-x86_64.tar.gz miau-shell-linux-x86_64.tar.gz.sha256 install.sh

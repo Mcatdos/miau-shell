@@ -72,6 +72,9 @@ pub fn fill(sheet: &Sheet) {
     let g = sheet.group("Iconos");
     g.switch("Archivos de la carpeta Escritorio", "", c.desktop_icons, Then::Layout, |c, on| c.desktop_icons = on);
     g.switch("Acomodarlos en cuadrícula", "Al soltar uno, va al lugar más cercano", c.desktop_snap, Then::Nothing, |c, on| c.desktop_snap = on);
+    g.toggle("Papelera", "Para tirar archivos arrastrándolos. Clic derecho: vaciarla", crate::desktop_icons::has_bin(), |_, on| {
+        crate::desktop_icons::put_bin(on);
+    });
     const SIZES: [(i32, &str); 4] = [(32, "Chicos"), (48, "Medianos"), (64, "Grandes"), (80, "Enormes")];
     let now = SIZES.iter().position(|(px, _)| *px == c.desktop_icon_size);
     g.pick("Tamaño", "", &SIZES.map(|(_, name)| name), now, |me, i| me.change(Then::Layout, |c| c.desktop_icon_size = SIZES[i].0));

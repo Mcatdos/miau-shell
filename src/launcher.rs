@@ -2,7 +2,7 @@
 
 use crate::app_search::search;
 use crate::apps::{AppCategory, DesktopApp};
-use crate::context_menu::{app_actions, ContextMenuEntry, GlassContextMenu, NO_ICON};
+use crate::context_menu::{app_actions, recent_files, ContextMenuEntry, GlassContextMenu, NO_ICON};
 use crate::glass_panel::GlassPanelOptions;
 use crate::kwin_glass_bridge as kwin;
 use crate::liquid_glass::{DesktopWidgetKind, LauncherSort, LauncherView, ShellConfig};
@@ -16,7 +16,10 @@ use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Duration;
 
 const WIDTH: i32 = 680;
@@ -42,6 +45,13 @@ fn look(view: LauncherView) -> (TileLook, i32) {
     (TileLook { icon, shape }, width)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Shown {
+    /// Its position in the list of applications.
+    App(usize),
+    File(PathBuf),
+}
+
 #[derive(Clone)]
 pub struct Launcher {
     popup: Popup,
@@ -50,8 +60,12 @@ pub struct Launcher {
     menu: GlassContextMenu,
     search: gtk4::SearchEntry,
     detail: gtk4::Label,
-    /// What the grid shows, in order, as positions in the list of applications.
-    shown: Rc<RefCell<Vec<usize>>>,
+    /// What the grid shows, in order.
+    shown: Rc<RefCell<Vec<Shown>>>,
+    /// Files that the last search found.
+    files: Rc<RefCell<Vec<PathBuf>>>,
+    /// The search in progress: with another one, it stops.
+    turn: Arc<AtomicU32>,
     category: Rc<Cell<AppCategory>>,
     tabs: gtk4::Box,
     /// Names of the columns of `Shape::Details`, to order by them.
@@ -88,7 +102,7 @@ impl Launcher {
 
         let search = gtk4::SearchEntry::new();
         search.add_css_class("p-search");
-        search.set_placeholder_text(Some("Buscar aplicaciones y ajustes"));
+        search.set_placeholder_text(Some("Buscar apps, ajustes y archivos"));
         search.set_search_delay(60);
         root.append(&search);
         let sum = gtk4::Button::with_label("");
@@ -123,6 +137,8 @@ impl Launcher {
             search: search.clone(),
             detail,
             shown: Rc::new(RefCell::new(Vec::new())),
+            files: Rc::default(),
+            turn: Arc::default(),
             category: Rc::new(Cell::new(AppCategory::All)),
             tabs: ui::hbox(0),
             columns: ui::hbox(10),
@@ -288,6 +304,8 @@ impl Launcher {
                     me.menu.hide();
                     me.grid.clear();
                     me.shown.borrow_mut().clear();
+                    me.files.borrow_mut().clear();
+                    me.turn.fetch_add(1, Relaxed);
                 }
             });
         }
@@ -516,8 +534,16 @@ impl Launcher {
                 }
             })
         });
-        let list: Vec<usize> = list.into_iter().map(|(_, i)| i).collect();
+        let mut list: Vec<Shown> = list.into_iter().map(|(_, i)| Shown::App(i)).collect();
+        let look_for_files = searching && category == AppCategory::All && s.config.launcher_files;
         drop(s);
+        let apps_found = list.len();
+        if !rebuild {
+            // The ones of the last search that still fit stay until the new ones come
+            self.files.borrow_mut().retain(|f| look_for_files && crate::recents::fits(&query, f));
+            self.look_for_files(look_for_files.then(|| query.clone()));
+        }
+        list.extend(self.files.borrow().iter().cloned().map(Shown::File));
         let details = self.grid.look().shape == Shape::Details;
         if details {
             self.fill_columns(sort, reversed);
@@ -530,6 +556,10 @@ impl Launcher {
             0 => "Nada coincide".to_string(),
             n if elsewhere => format!("Nada en {} · {n} en otras categorías", category.short_label()),
             n if !searching && category == AppCategory::All => format!("{n} instaladas"),
+            n if n > apps_found => {
+                let of = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+                format!("{} y {}", of(apps_found, "app", "apps"), of(n - apps_found, "archivo", "archivos"))
+            }
             1 => "1 resultado".into(),
             n => format!("{n} resultados"),
         });
@@ -543,6 +573,30 @@ impl Launcher {
         }
         // What Enter would open
         self.grid.select(searching.then_some(0));
+    }
+
+    /// Asks the disk, a moment after the last letter.
+    fn look_for_files(&self, query: Option<String>) {
+        let turn = self.turn.fetch_add(1, Relaxed) + 1;
+        let Some(query) = query else { return };
+        let me = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(140), move || {
+            if me.turn.load(Relaxed) != turn {
+                return;
+            }
+            let now = me.turn.clone();
+            let home = dirs::home_dir().unwrap_or_default();
+            let work = move || crate::recents::search(&query, &home, || now.load(Relaxed) == turn);
+            ui::background(work, move |found| {
+                if me.turn.load(Relaxed) == turn && me.popup.is_visible() && *me.files.borrow() != found {
+                    me.files.replace(found);
+                    let chosen = me.grid.selected();
+                    me.refresh(true);
+                    // What the arrows had chosen is still in its place
+                    me.grid.select(chosen.or(Some(0)));
+                }
+            });
+        });
     }
 
     fn copy_sum(&self) {
@@ -578,9 +632,12 @@ impl Launcher {
             fill: Box::new(move |tile, index| {
                 let shown = fill.shown.borrow();
                 let state = fill.state.borrow();
-                let Some(app) = shown.get(index).and_then(|i| state.apps.get(*i)) else {
-                    return;
+                let app = match shown.get(index) {
+                    Some(Shown::App(i)) => state.apps.get(*i),
+                    Some(Shown::File(path)) => return fill.fill_file(tile, path),
+                    None => None,
                 };
+                let Some(app) = app else { return };
                 crate::icons::set_icon(&tile.icon, &app.icon, fill.grid.look().icon);
                 tile.name.set_text(&app.name);
                 let pinned = state.is_pinned(&app.id);
@@ -604,23 +661,84 @@ impl Launcher {
             open: Box::new(move |index| open.launch(index)),
             options: Box::new(move |index, tile, x, y| {
                 let at = tile.compute_point(&options.popup.win, &gtk4::graphene::Point::new(x as f32, y as f32));
-                if let (Some(p), Some(app)) = (at, options.app_at(index)) {
+                let Some(p) = at else { return };
+                if let Some(app) = options.app_at(index) {
                     options.app_menu(app, p.x() as i32, p.y() as i32);
+                } else if let Some(file) = options.file_at(index) {
+                    options.file_menu(file, p.x() as i32, p.y() as i32);
                 }
             }),
         }
     }
 
     fn app_at(&self, position: usize) -> Option<DesktopApp> {
-        let index = *self.shown.borrow().get(position)?;
+        let Shown::App(index) = *self.shown.borrow().get(position)? else { return None };
         self.state.borrow().apps.get(index).cloned()
     }
 
+    fn file_at(&self, position: usize) -> Option<PathBuf> {
+        match self.shown.borrow().get(position)? {
+            Shown::File(path) => Some(path.clone()),
+            Shown::App(_) => None,
+        }
+    }
+
+    fn fill_file(&self, tile: &crate::tile_grid::Tile, path: &Path) {
+        crate::icons::set_icon(&tile.icon, &crate::recents::icon_of(path), self.grid.look().icon);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        tile.name.set_text(&name);
+        tile.root.remove_css_class("p-tile-pinned");
+        let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        tile.root.set_tooltip_text(Some(&format!("{name}\n{folder}")));
+        if tile.facts.is_empty() {
+            return;
+        }
+        let about = std::fs::metadata(path).ok();
+        let changed = about.as_ref().and_then(|m| m.modified().ok()).map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%d/%m/%Y").to_string());
+        let size = about.filter(|m| m.is_file()).map(|m| glib::format_size(m.len()).to_string());
+        let place = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        for (label, fact) in tile.facts.iter().zip([place, changed, size]) {
+            label.set_text(fact.as_deref().unwrap_or("—"));
+        }
+    }
+
+    fn file_menu(&self, path: PathBuf, x: i32, y: i32) {
+        let uri = gtk4::gio::File::for_path(&path).uri().to_string();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let action = |icon: &str, label: &str, run: Box<dyn Fn()>| {
+            let me = self.clone();
+            ContextMenuEntry::Action {
+                icon: icon.into(),
+                label: label.into(),
+                destructive: false,
+                on_click: Box::new(move || {
+                    me.hide();
+                    run();
+                }),
+            }
+        };
+        let (open, show, copy) = (uri.clone(), uri, path.to_string_lossy().into_owned());
+        let entries = vec![
+            header(&crate::recents::icon_of(&path), &name, Some(&folder)),
+            ContextMenuEntry::Separator,
+            action("document-open-symbolic", "Abrir", Box::new(move || crate::apps::open_uri(&open))),
+            action("folder-open-symbolic", "Mostrar en su carpeta", Box::new(move || crate::apps::show_in_folder(show.clone()))),
+            action("edit-copy-path-symbolic", "Copiar la ruta", Box::new(move || crate::tools::copy(&copy))),
+        ];
+        self.menu.show_at(x, y, false, entries);
+    }
+
     fn launch(&self, position: usize) {
-        if let Some(app) = self.app_at(position) {
+        let (app, file) = (self.app_at(position), self.file_at(position));
+        if app.is_some() || file.is_some() {
             self.menu.hide();
             self.hide();
+        }
+        if let Some(app) = app {
             app.launch();
+        } else if let Some(file) = file {
+            crate::apps::open_uri(&gtk4::gio::File::for_path(file).uri());
         }
     }
 
@@ -721,6 +839,10 @@ impl Launcher {
             entries.push(ContextMenuEntry::Separator);
             entries.extend(extra);
         }
+        entries.extend(recent_files(&app));
+        if matches!(entries.last(), Some(ContextMenuEntry::Separator)) {
+            entries.pop();
+        }
         self.menu.show_at(x, y, false, entries);
     }
 
@@ -732,6 +854,27 @@ impl Launcher {
             ("logout", "system-log-out-symbolic", "Cerrar sesión", "¿Cerrar la sesión?"),
         ];
         let mut entries = vec![header("system-shutdown-symbolic", "Sesión", None), ContextMenuEntry::Separator];
+        let at_once = [
+            (true, "lock", "system-lock-screen-symbolic", "Bloquear"),
+            (true, "suspend", "system-suspend-symbolic", "Suspender"),
+            (crate::sys_control::can_hibernate(), "hibernate", "system-suspend-hibernate-symbolic", "Hibernar"),
+            (crate::sys_control::has_other_users(), "switch", "system-switch-user-symbolic", "Cambiar de usuario"),
+        ];
+        // Nothing is lost with these: they do not ask
+        for (_, action, icon, label) in at_once.into_iter().filter(|o| o.0) {
+            let me = self.clone();
+            entries.push(ContextMenuEntry::Action {
+                icon: icon.into(),
+                label: label.into(),
+                destructive: false,
+                on_click: Box::new(move || {
+                    me.hide();
+                    crate::sys_control::run_session_action(action);
+                }),
+            });
+        }
+        let first = entries.len() as i32 - 2;
+        entries.push(ContextMenuEntry::Separator);
         for (row, (action, icon, label, question)) in OPTIONS.into_iter().enumerate() {
             let me = self.clone();
             entries.push(ContextMenuEntry::Submenu {
@@ -760,7 +903,7 @@ impl Launcher {
                     ];
                     // One row lower per option: "Cancelar" ends up under the pointer, so a double
                     // click never confirms
-                    me.menu.show_at(x, y + row as i32 * 41, false, confirm);
+                    me.menu.show_at(x, y + (first + row as i32) * 41, false, confirm);
                 }),
             });
         }

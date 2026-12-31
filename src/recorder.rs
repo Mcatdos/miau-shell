@@ -51,13 +51,37 @@ impl Quality {
     }
 }
 
+/// What of all that sounds goes in a recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Hear {
+    #[default]
+    Everything,
+    /// The programs of `apps`.
+    Only,
+    /// All but the programs of `apps`.
+    Except,
+    /// What comes out of the device `output`.
+    Output,
+}
+
+impl Hear {
+    pub const ALL: [(Self, &'static str); 4] =
+        [(Self::Everything, "Todo"), (Self::Only, "Solo algunas apps"), (Self::Except, "Todo menos algunas"), (Self::Output, "Una salida")];
+}
+
 /// What the user prefers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordConfig {
     pub sound: bool,
+    pub hear: Hear,
+    /// By the name that they give themselves.
+    pub apps: Vec<String>,
+    pub output: String,
     pub microphone: bool,
-    /// The microphone apart from the rest, to edit them. Most players only play the first one.
+    /// None: the one in use.
+    pub microphones: Vec<String>,
+    /// Each microphone apart from the rest, to edit them. Most players only play the first one.
     pub two_tracks: bool,
     pub pointer: bool,
     pub fps: u32,
@@ -69,11 +93,35 @@ pub struct RecordConfig {
     pub keys_ours: Option<bool>,
 }
 
+impl RecordConfig {
+    /// "Todo, con el micrófono".
+    pub fn heard(&self) -> String {
+        let sound = match self.hear {
+            _ if !self.sound => None,
+            Hear::Only if !self.apps.is_empty() => Some(format!("Solo {}", self.apps.join(", "))),
+            Hear::Except if !self.apps.is_empty() => Some(format!("Todo menos {}", self.apps.join(", "))),
+            Hear::Output if !self.output.is_empty() => Some("Lo de una salida".into()),
+            _ => Some("Todo".into()),
+        };
+        match (sound, self.microphone, self.microphones.len()) {
+            (None, false, _) => "Nada: sin sonido ni micrófono".into(),
+            (None, true, _) => "Solo el micrófono".into(),
+            (Some(s), false, _) => s,
+            (Some(s), true, 0 | 1) => format!("{s}, con el micrófono"),
+            (Some(s), true, n) => format!("{s}, con {n} micrófonos"),
+        }
+    }
+}
+
 impl Default for RecordConfig {
     fn default() -> Self {
         Self {
             sound: true,
+            hear: Hear::default(),
+            apps: Vec::new(),
+            output: String::new(),
             microphone: false,
+            microphones: Vec::new(),
             two_tracks: false,
             pointer: true,
             fps: 60,
@@ -93,6 +141,8 @@ pub enum What {
     Region(i32, i32, i32, i32),
     /// The system asks which one.
     Window,
+    /// Only what is heard.
+    Sound,
 }
 
 /// Where a recording is.
@@ -109,6 +159,8 @@ pub enum Stage {
 struct Film {
     engine: gio::Subprocess,
     file: PathBuf,
+    /// The picture is taken out when it ends.
+    sound: bool,
     stage: Cell<Stage>,
     /// Since it last began to count, and what it had before.
     since: Cell<Instant>,
@@ -237,15 +289,25 @@ impl Recorder {
         if let Err(why) = ready(&folder) {
             return self.say("dialog-warning", "No se puede grabar", why);
         }
-        let name = format!("Grabación_{}", Local::now().format("%Y%m%d_%H%M%S"));
+        let sound = what == What::Sound;
+        let mut config = self.config();
+        if sound && !config.sound && !config.microphone {
+            return self.say("dialog-warning", "No hay nada que grabar", "Enciende el sonido o el micrófono en Herramientas");
+        }
+        if sound && !crate::tools::has("ffmpeg") {
+            return self.say("dialog-warning", "No se puede grabar solo el audio", "Hace falta el programa ffmpeg");
+        }
+        config.pointer &= !sound;
+        let name = format!("{}_{}", if sound { "Audio" } else { "Grabación" }, Local::now().format("%Y%m%d_%H%M%S"));
         let file = crate::tools::free_name(&folder, &name, "mp4");
-        let args = arguments(&self.config(), &what, &file, false);
+        let args = arguments(&config, &what, &file, false);
         let Some(engine) = launch(&args) else {
             return self.say("dialog-warning", "No se pudo empezar a grabar", "GPU Screen Recorder no quiso abrir");
         };
         let film = Rc::new(Film {
             engine,
             file,
+            sound,
             stage: Cell::new(Stage::Preparing),
             since: Cell::new(Instant::now()),
             before: Cell::new(Duration::ZERO),
@@ -333,8 +395,16 @@ impl Recorder {
         } else {
             "La grabación se cortó, pero quedó guardada"
         };
+        let mut file = film.file.clone();
+        if film.sound {
+            let video = file.clone();
+            if let Ok(Some(sound)) = gio::spawn_blocking(move || only_sound(&video)).await {
+                file = sound;
+            }
+        }
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(size);
         let body = format!("{} · {}", clock(length), glib::format_size(size));
-        self.tell_file(film.file.clone(), summary, &body).await;
+        self.tell_file(file, summary, &body).await;
     }
 
     async fn tell_file(&self, file: PathBuf, summary: &str, body: &str) {
@@ -342,7 +412,7 @@ impl Recorder {
         let preview = gio::spawn_blocking(move || first_picture(&video)).await.ok().flatten();
         let notice = Notice {
             app_name: "Grabación".into(),
-            icon: "video-x-generic".into(),
+            icon: if file.extension().is_some_and(|e| e == "m4a") { "audio-x-generic" } else { "video-x-generic" }.into(),
             preview: preview.map(|small| crate::tools::to_texture(small).upcast()),
             summary: summary.into(),
             body: body.into(),
@@ -475,24 +545,28 @@ fn arguments(c: &RecordConfig, what: &What, file: &Path, replay: bool) -> Vec<St
             add("-region", &format!("{w}x{h}+{x}+{y}"));
         }
         What::Window => add("-w", "portal"),
+        // The engine needs a picture: a corner of the screen, once per second, that is thrown away at the end
+        What::Sound => {
+            add("-w", "region");
+            add("-region", "128x128+0+0");
+        }
     }
     add("-c", "mp4");
-    add("-f", &c.fps.clamp(1, 240).to_string());
-    add("-q", c.quality.name());
+    let sound = *what == What::Sound;
+    add("-f", &if sound { 5 } else { c.fps.clamp(1, 240) }.to_string());
+    add("-q", if sound { "medium" } else { c.quality.name() });
     // Phones and video editors do not always understand what it uses otherwise
     add("-ac", "aac");
     add("-cursor", if c.pointer { "yes" } else { "no" });
     add("-fallback-cpu-encoding", "yes");
     add("-v", "no");
-    match (c.sound, c.microphone) {
-        (true, true) if c.two_tracks => {
-            add("-a", "default_output");
-            add("-a", "default_input");
+    let tracks = tracks(c, crate::mixer::any());
+    if c.two_tracks {
+        for t in &tracks {
+            add("-a", t);
         }
-        (true, true) => add("-a", "default_output|default_input"),
-        (true, false) => add("-a", "default_output"),
-        (false, true) => add("-a", "default_input"),
-        (false, false) => {}
+    } else if !tracks.is_empty() {
+        add("-a", &tracks.join("|"));
     }
     if replay {
         let seconds = c.replay_seconds.clamp(5, 1800);
@@ -503,6 +577,32 @@ fn arguments(c: &RecordConfig, what: &What, file: &Path, replay: bool) -> Vec<St
     args
 }
 
+/// The sound and each microphone, as the engine calls them. The copies that the mixer makes for each output
+/// are the same sound again: with it, they are left out.
+fn tracks(c: &RecordConfig, mixer: bool) -> Vec<String> {
+    let mut all = Vec::new();
+    if c.sound {
+        // The bar separates one source from the next one
+        let apps = c.apps.iter().filter(|a| !a.contains('|'));
+        let except = |apps: Vec<&str>| apps.iter().map(|a| format!("app-inverse:{a}")).collect::<Vec<_>>().join("|");
+        let copies = mixer.then_some(crate::mixer::COPIES);
+        match c.hear {
+            Hear::Only if !c.apps.is_empty() => all.push(apps.map(|a| format!("app:{a}")).collect::<Vec<_>>().join("|")),
+            Hear::Except if !c.apps.is_empty() => all.push(except(apps.map(String::as_str).chain(copies).collect())),
+            Hear::Output if !c.output.is_empty() => all.push(format!("device:{}.monitor", c.output)),
+            _ if mixer => all.push(except(copies.into_iter().collect())),
+            _ => all.push("default_output".into()),
+        }
+    }
+    if c.microphone {
+        if c.microphones.is_empty() {
+            all.push("default_input".into());
+        }
+        all.extend(c.microphones.iter().map(|m| format!("device:{m}")));
+    }
+    all
+}
+
 /// Where the pointer is.
 async fn active_screen() -> Option<String> {
     let bus = gio::bus_get_future(gio::BusType::Session).await.ok()?;
@@ -510,6 +610,25 @@ async fn active_screen() -> Option<String> {
         .call_future(Some("org.kde.KWin"), "/KWin", "org.kde.KWin", "activeOutputName", None, None, gio::DBusCallFlags::NONE, 1000)
         .await;
     reply.ok()?.child_value(0).get::<String>().filter(|n| !n.is_empty())
+}
+
+/// Takes the picture out of a recording, and says where it is now.
+fn only_sound(video: &Path) -> Option<PathBuf> {
+    let file = video.with_extension("m4a");
+    let done = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-n", "-i"])
+        .arg(video)
+        .args(["-map", "0:a", "-c", "copy"])
+        .arg(&file)
+        .stdin(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !done || std::fs::metadata(&file).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(&file);
+        return None;
+    }
+    let _ = std::fs::remove_file(video);
+    Some(file)
 }
 
 /// A program that lives an instant opens the video, so that nothing of that stays in the shell.
@@ -583,6 +702,26 @@ mod tests {
         assert_eq!(line(&c, What::Window, false).matches("-a ").count(), 1);
         c.microphone = false;
         assert!(!line(&c, What::Window, false).contains("-a "));
+    }
+
+    #[test]
+    fn what_is_heard() {
+        let mut c = RecordConfig { apps: vec!["Brave".into(), "Mi juego".into()], microphone: true, ..Default::default() };
+        let of = |c: &RecordConfig, mixer| tracks(c, mixer).join(" + ");
+        assert_eq!(of(&c, false), "default_output + default_input");
+        // With the mixer each copy would be heard again
+        assert_eq!(of(&c, true), format!("app-inverse:{} + default_input", crate::mixer::COPIES));
+        c.hear = Hear::Only;
+        assert_eq!(of(&c, true), "app:Brave|app:Mi juego + default_input");
+        c.hear = Hear::Except;
+        assert_eq!(of(&c, false), "app-inverse:Brave|app-inverse:Mi juego + default_input");
+        assert!(of(&c, true).contains(crate::mixer::COPIES));
+        (c.hear, c.output) = (Hear::Output, "alsa_x".into());
+        c.microphones = vec!["mic1".into(), "mic2".into()];
+        assert_eq!(of(&c, false), "device:alsa_x.monitor + device:mic1 + device:mic2");
+        // Nothing chosen yet
+        (c.hear, c.apps, c.sound, c.microphone) = (Hear::Only, Vec::new(), true, false);
+        assert_eq!(of(&c, false), "default_output");
     }
 
     #[test]

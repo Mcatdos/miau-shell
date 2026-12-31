@@ -58,6 +58,13 @@ pub struct QuickPanel {
     bluetooth: Bluetooth,
     /// Where to open as soon as the content is ready.
     opening_at: Rc<Cell<Option<i32>>>,
+    /// Inside of the window of settings, instead of a panel of its own.
+    inside: bool,
+}
+
+thread_local! {
+    /// The one of the window of settings.
+    static INSIDE: RefCell<Option<QuickPanel>> = const { RefCell::new(None) };
 }
 
 impl QuickPanel {
@@ -108,6 +115,7 @@ impl QuickPanel {
             clock: clock.clone(),
             bluetooth: Bluetooth::default(),
             opening_at: Rc::new(Cell::new(None)),
+            inside: false,
         };
         let bluetooth = panel.bluetooth.clone();
         popup.connect_visibility(move |open| {
@@ -117,9 +125,53 @@ impl QuickPanel {
                 ui::clear(&body);
             }
         });
+        panel.listen();
+        panel
+    }
+
+    /// The same panels as a part of another window.
+    pub fn inside(&self, tab: QuickTab) -> gtk4::Box {
+        let me = INSIDE.with_borrow_mut(|i| {
+            i.get_or_insert_with(|| {
+                let body = ui::vbox(0);
+                body.add_css_class("set-inside");
+                let me = Self {
+                    body,
+                    showing: Rc::new(Cell::new(tab)),
+                    bluetooth: Bluetooth::default(),
+                    opening_at: Rc::default(),
+                    inside: true,
+                    ..self.clone()
+                };
+                me.listen();
+                me
+            })
+            .clone()
+        });
+        me.showing.set(tab);
+        me.bluetooth.rest();
+        ui::clear(&me.body);
+        me.body.append(&ui::empty("Un momento…"));
+        // Once it is in its place
+        let later = me.clone();
+        glib::idle_add_local_once(move || later.load());
+        me.body.clone()
+    }
+
+    /// The window of settings shows something else, or is gone.
+    pub fn leave_inside() {
+        if let Some(me) = INSIDE.with_borrow(|i| i.clone()) {
+            me.bluetooth.rest();
+            ui::clear(&me.body);
+        }
+    }
+
+    /// Keeps up with what changes while it is seen.
+    fn listen(&self) {
+        let panel = self;
         {
             let p = panel.clone();
-            notifs.connect_changed(move || {
+            self.notifs.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Notifications {
                     p.load();
                 }
@@ -127,43 +179,53 @@ impl QuickPanel {
         }
         {
             let p = panel.clone();
-            disks.connect_changed(move || {
+            self.disks.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Disks {
                     p.load();
                 }
             });
             let p = panel.clone();
-            phones.connect_changed(move || {
+            self.phones.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Phone {
                     p.load();
                 }
             });
             let p = panel.clone();
             // Something has sounded, or it was changed from outside
-            clock.connect_rang(move || {
+            self.clock.connect_rang(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Clock {
                     p.load();
                 }
             });
             let p = panel.clone();
-            tools.connect_changed(move || {
+            self.tools.connect_changed(move || {
                 if p.is_visible() && p.showing.get() == QuickTab::Tools {
                     p.load();
                 }
             });
         }
-        panel
     }
 
     pub fn connect_visibility_changed(&self, cb: impl Fn(bool) + 'static) {
         self.popup.connect_visibility(cb);
     }
 
+    pub fn recorder(&self) -> &recorder::Recorder {
+        self.tools.recorder()
+    }
+
+    pub fn notifications(&self) -> &NotificationCenter {
+        &self.notifs
+    }
+
     pub fn is_visible(&self) -> bool {
-        self.popup.is_visible()
+        if self.inside { self.body.root().is_some() } else { self.popup.is_visible() }
     }
 
     pub fn hide(&self) {
+        if self.inside {
+            return;
+        }
         self.opening_at.set(None);
         self.popup.hide();
     }
@@ -203,6 +265,7 @@ impl QuickPanel {
     /// The content is in place: open with its real size, or adapt if it was open.
     fn content_ready(&self) {
         match self.opening_at.take() {
+            _ if self.inside => {}
             Some(x) => self.popup.open_above_dock(x),
             None => self.popup.refit(),
         }
@@ -266,6 +329,10 @@ impl QuickPanel {
         });
     }
 
+    fn scroll(&self, list: &gtk4::Box, most: i32) -> gtk4::Widget {
+        if self.inside { list.clone().upcast() } else { ui::scroll(list, most).upcast() }
+    }
+
     /// Refreshes a panel some time after an action, if it is still open.
     fn reload_in(&self, tab: QuickTab, ms: u64) {
         let me = self.clone();
@@ -279,6 +346,7 @@ impl QuickPanel {
     // ---------------------------------------------------------------- sound
 
     fn build_audio(&self, snap: AudioSnapshot) {
+        let snap = AudioSnapshot { sinks: named(snap.sinks), sources: named(snap.sources), ..snap };
         let output = snap.sinks.iter().find(|s| s.is_default);
         let detail = output.map_or("Sin salida de audio".into(), |s| {
             if s.muted {
@@ -287,7 +355,7 @@ impl QuickPanel {
                 s.description.clone()
             }
         });
-        self.body.append(&ui::header("Sonido", &detail).0);
+        self.head("Sonido", &detail, "sound");
         if let Some(s) = output {
             let row = sink_volume(s);
             row.add_css_class("p-main-slider");
@@ -360,7 +428,23 @@ impl QuickPanel {
                 self.missing_and_spare(&list, Side::In, &home, &snap.sources);
             }
         }
-        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+        self.body.append(&self.scroll(&list, LIST_HEIGHT));
+    }
+
+    /// The title, with the way to the section of the settings with everything about it.
+    fn head(&self, title: &str, detail: &str, page: &'static str) -> gtk4::Label {
+        let (head, status) = ui::header(title, detail);
+        if !self.inside {
+            let more = ui::icon_button("configure-symbolic", "Todos los ajustes");
+            let me = self.clone();
+            more.connect_clicked(move |_| {
+                me.hide();
+                open_settings(page);
+            });
+            head.append(&more);
+        }
+        self.body.append(&head);
+        status
     }
 
     fn device_picker(&self, labels: &[String], chosen: usize, tip: &str, run: impl Fn(usize) + 'static) -> gtk4::DropDown {
@@ -566,7 +650,7 @@ impl QuickPanel {
             let device = connected("wifi").next().filter(|_| net.in_use);
             self.wifi_row(&list, net, device.map(|d| d.device.as_str()), &status, &password);
         }
-        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+        self.body.append(&self.scroll(&list, LIST_HEIGHT));
     }
 
     fn disconnect_button(&self, device: &str) -> gtk4::Button {
@@ -711,6 +795,9 @@ impl QuickPanel {
             b.set_margin_top(8);
             let me = self.clone();
             b.connect_clicked(move |_| {
+                if me.inside {
+                    return open_settings("screens");
+                }
                 me.showing.set(QuickTab::Screens);
                 me.load();
             });
@@ -894,7 +981,7 @@ impl QuickPanel {
             self.notifs.add_actions(&block, &item);
             list.append(&block);
         }
-        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+        self.body.append(&self.scroll(&list, LIST_HEIGHT));
     }
 
     fn media_card(&self, m: &MediaInfo) -> gtk4::Box {
@@ -1006,7 +1093,7 @@ impl QuickPanel {
             let status = status.clone();
             open.connect_clicked(move |_| me.open_volume(&v, None, &status));
         }
-        self.body.append(&ui::scroll(&list, LIST_HEIGHT));
+        self.body.append(&self.scroll(&list, LIST_HEIGHT));
     }
 
     // ---------------------------------------------------------------- tools
@@ -1078,6 +1165,7 @@ impl QuickPanel {
                     ("select-rectangular-symbolic", "Región", film(Film::Region)),
                     ("window-symbolic", "Ventana", film(Film::Window)),
                     ("media-record-symbolic", "Pantalla", film(Film::Screen)),
+                    ("audio-input-microphone-symbolic", "Audio", film(Film::Sound)),
                 ]));
             }
         }
@@ -1183,7 +1271,7 @@ impl QuickPanel {
             me.tools.open_folder();
         });
         list.append(&b);
-        self.body.append(&ui::scroll(&list, 520));
+        self.body.append(&self.scroll(&list, 520));
     }
 
     /// How long it is, and what can be done with it.
@@ -1267,6 +1355,16 @@ impl QuickPanel {
             toggles.append(&b);
         }
         list.append(&toggles);
+
+        let heard = ui::row(Some(&ui::icon("audio-volume-high-symbolic", 18)), "Qué se escucha", &config.heard());
+        heard.append(&ui::icon("go-next-symbolic", 14));
+        let heard = ui::row_button(&heard);
+        let me = self.clone();
+        heard.connect_clicked(move |_| {
+            me.hide();
+            open_settings("capture");
+        });
+        list.append(&heard);
 
         let detail = format!("Últimos {}", recorder::seconds_text(config.replay_seconds));
         let row = ui::row(Some(&ui::icon("media-seek-backward-symbolic", 18)), "Repetición", &detail);
@@ -1438,6 +1536,23 @@ impl QuickPanel {
             }
         });
     }
+}
+
+/// Opens the window of settings in one of its sections.
+pub fn open_settings(page: &str) {
+    if let Some(app) = gtk4::gio::Application::default() {
+        app.activate_action("panel", Some(&format!("settings:{page}").to_variant()));
+    }
+}
+
+/// The devices of the mixer, as the user calls them.
+fn named(mut devices: Vec<AudioDevice>) -> Vec<AudioDevice> {
+    for d in &mut devices {
+        if let Some(name) = crate::mixer::name_of(&d.name) {
+            (d.description, d.icon_name) = (name, "audio-card".into());
+        }
+    }
+    devices
 }
 
 fn sink_volume(s: &AudioDevice) -> gtk4::Box {

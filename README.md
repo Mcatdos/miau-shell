@@ -6,11 +6,16 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 - **Barra de tareas flotante (`gtk4-layer-shell`)** con refracción real de Cristal Líquido sobre tu fondo de pantalla actual (detecta el wallpaper de KDE Plasma o Hyprland automáticamente).
 - **Lanzador de aplicaciones** que lee tus `.desktop` instalados (`/usr/share/applications`, `~/.local/share/applications`, Flatpak) con búsqueda instantánea que ordena por parecido (nombre en español o inglés, siglas, tipo de app y palabras clave; perdona acentos y erratas), lanzamiento independiente (`setsid`) y fijado/desfijado en la barra con clic derecho. Cambia de tamaño arrastrando cualquier borde o esquina, y las flechas eligen una app sin salir del buscador.
 - **Vistas y orden del cajón:** iconos muy grandes, grandes, medianos o pequeños, lista y detalles (con categoría, fecha y tamaño; un clic en la columna ordena, otro la voltea). `Ctrl` + rueda cambia de vista. Se ordena por nombre, fecha de modificación, tamaño en disco, las más usadas o categoría. El tamaño es el de verdad: el del paquete de pacman, la carpeta del Flatpak o del juego de Steam, o el del AppImage. Abre con la tecla `Win` sin perder ningún toque, por rápido que sea.
-- **Ajustes de miau-shell:** una ventana con secciones y buscador (`Ctrl+F`), donde todo se aplica al momento.
+- **Mezclador** (Ajustes → Sonido), como el MixLine de Logitech, sin programas aparte: un *canal* manda lo que suena en él a varias salidas a la vez, cada una con su volumen, y le pones las apps que quieras (o todo). Un *micrófono combinado* junta varios micrófonos, y si quieres lo que suena, en uno solo que ven Discord y las demás. Se hace con módulos de PipeWire: sigue funcionando aunque cierres la shell, y sin nada sonando no gasta. Se guarda en `~/.config/miau-shell/mezclador.json`.
+- **Qué se escucha al grabar** (Ajustes → Captura y grabación): todo, solo algunas apps, todo menos algunas, o lo de una salida; con uno o varios micrófonos, juntos o cada uno en su pista. También se puede grabar solo el audio (Herramientas → Grabar → Audio).
+- **Ajustes:** una ventana con lo del equipo (red, Bluetooth, sonido, pantallas, energía, avisos, impresoras) y lo de la shell, con secciones y buscador (`Ctrl+F`), donde todo se aplica al momento.
   - *Apariencia:* temas con una vista de cada uno sobre tu fondo, modo claro u oscuro, colores (también tomados del fondo), opacidad y redondeo.
   - *Cristal:* una barra, un panel y una lupa que se arrastra, a la vista mientras cambias la forma y el material. Estilos propios, y cuál usa cada parte de la shell. Dos motores.
   - *Barra de tareas:* sus partes se arrastran entre la barra, la pestañita ▴ y ocultas; cada una con su tamaño y opciones.
-  - *Cajón, escritorio y fondo, pantallas, captura y grabación, y compatibilidad* con Plasma y Natsuki Pet.
+  - *Avisos:* no molestar, silencio a ciertas horas y qué apps pueden interrumpir.
+  - *Todo lo de KDE:* sus páginas, también en el buscador.
+- **Lo que faltaba de Plasma:** buscar archivos en el cajón, los últimos archivos de cada app en su clic derecho, `Alt+Tab` con tu tema, menús de las apps en la barra, papelera en el escritorio, actividades (`Win+Q`), moverse por las ventanas con `Win+Ctrl+Re Pág/Av Pág`, y bloquear, suspender, hibernar o cambiar de usuario desde el cajón.
+- **Actualizaciones** (Ajustes → miau-shell): avisa de las versiones nuevas y las instala desde su repositorio con un clic, comprobando la descarga; la anterior queda al lado como `miau-shell.anterior`. También dice cuántos programas del sistema hay por actualizar.
 - **Lo que antes ponía Plasma:** aviso en pantalla de volumen, brillo, panel táctil y perfil de energía; notificaciones con botones, respuesta escrita e imágenes; panel de memorias USB, tarjetas y discos externos (abrir y expulsar, también cifrados); calendario al pulsar el reloj.
 - **Iconos en el escritorio** con los archivos de tu carpeta Escritorio, cada uno exactamente donde lo sueltes. Selecciona varios con un rectángulo y se mueven juntos, con la misma física que las ventanas de la shell: a otro lugar, a una carpeta o a Dolphin. Clic derecho en varios: meterlos en una carpeta nueva, mover, alinear, duplicar, comprimir… Usan la letra de Preferencias del sistema y el icono que le pongas a cada carpeta en Dolphin. En Ajustes se puede pedir que se acomoden en cuadrícula.
 - **Pestañita ▴** en la barra con la red, el sonido, Bluetooth, la batería, los avisos y las apps en segundo plano; muestra cuántos avisos hay sin leer. En Ajustes → secciones se puede volver a poner cada cosa en la barra.
@@ -39,6 +44,17 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
 - **Grabación de pantalla** con `Win+R` (región), `Win+Alt+R` (pantalla) y `Win+Ctrl+R` (ventana); el mismo atajo termina. Tiempo en la barra (clic: terminar, clic derecho: pausar), sonido, micrófono y puntero a elegir, y **repetición** que guarda los últimos segundos con `Win+Alt+G`. Graba [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) (`gpu-screen-recorder`), con la tarjeta gráfica y sin pasar los cuadros por la RAM; sin él, los botones abren Spectacle. Los videos van a Vídeos → Grabaciones de pantalla.
 - **Herramientas:** capturas con espera de 5 s, copiar un color, copiar texto de la pantalla (`tesseract` con `tesseract-data-spa`), leer códigos QR (`zbar`), emojis, "No dormirse" y tus propios plugins.
 - **Compilación en la nube (GitHub Actions)** usando `container: archlinux:latest` para generar binarios compatibles con CachyOS/Arch Linux sin gastar RAM ni disco local.
+
+## Instalar
+```bash
+curl -fsSL https://raw.githubusercontent.com/Mcatdos/miau-shell/main/install.sh | bash
+```
+Pregunta si la quieres **en lugar del escritorio de Plasma** (abre con tu sesión y Plasma se queda apagado, sin desinstalar nada) o solo instalada. Se queda en `~/.local/share/miau-shell`. Lo mismo se decide después en Ajustes → miau-shell, o con:
+```bash
+miau-shell --sustituir-plasma
+miau-shell --devolver-plasma
+```
+Para quitarla: el mismo instalador con `bash -s -- --quitar`.
 
 ## Compilar en GitHub Actions y descargar
 1. Sube este repositorio a GitHub (`git push -u origin main`).
@@ -78,6 +94,6 @@ Cada panel se puede abrir desde fuera, por ejemplo con un atajo personalizado en
 ```bash
 gapplication action dev.obed.MiauShell panel "'audio'"
 ```
-Valores: `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `clock`, `screens`, `tools`, `capture`, `record`, `record-screen`, `record-window`, `record-pause`, `replay`, `clipboard`, `tv`, `controls` y `settings`.
+Valores: `settings:sound` (o `network`, `bluetooth`, `screens`, `power`, `notices`, `printers`, `look`, `glass`, `bar`, `drawer`, `desktop`, `capture`, `plasma`, `shell`, `kde`), `record-sound`, `launcher`, `audio`, `network`, `power`, `bluetooth`, `notifications`, `disks`, `phone`, `calendar`, `clock`, `screens`, `tools`, `capture`, `record`, `record-screen`, `record-window`, `record-pause`, `replay`, `clipboard`, `tv`, `controls` y `settings`.
 
 Los atajos que eran de Plasma (`Meta+1`…`Meta+9` para las apps de la barra, `Meta+V`, `Ctrl+F12` para ver el escritorio) funcionan igual y se cambian en Preferencias del sistema → Atajos de teclado → plasmashell.

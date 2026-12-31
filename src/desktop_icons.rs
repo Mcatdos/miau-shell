@@ -34,6 +34,8 @@ struct Entry {
     name: String,
     icons: Vec<String>,
     is_dir: bool,
+    /// The trash, from a file that points to it as the ones of KDE.
+    is_bin: bool,
     is_link: bool,
     kind: String,
     changed: u64,
@@ -205,7 +207,16 @@ impl DesktopIcons {
             m.connect_changed(move |_, _, _, _| me.read_soon());
             Some(m)
         });
-        *self.0.faces.borrow_mut() = watched.collect();
+        let mut watched: Vec<gio::FileMonitor> = watched.collect();
+        if entries.iter().any(|e| e.is_bin) {
+            let _ = std::fs::create_dir_all(bin_folder());
+            if let Ok(m) = gio::File::for_path(bin_folder()).monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+                let me = self.clone();
+                m.connect_changed(move |_, _, _, _| me.read_soon());
+                watched.push(m);
+            }
+        }
+        *self.0.faces.borrow_mut() = watched;
     }
 
     fn show(&self, entries: Vec<Entry>) {
@@ -463,7 +474,7 @@ impl DesktopIcons {
                 if let Some(flock) = me.0.flock.borrow().as_ref() {
                     flock.follow(x, y);
                 }
-                me.light_up(me.target_at(x, y).filter(|e| e.is_dir));
+                me.light_up(me.target_at(x, y).filter(|e| e.is_dir || e.is_bin));
                 if me.0.dragging.get().is_some() {
                     gdk::DragAction::MOVE
                 } else {
@@ -490,6 +501,11 @@ impl DesktopIcons {
             let onto = me.target_at(x, y);
             me.light_up(None);
             match (onto, me.0.dragging.get()) {
+                (Some(e), _) if e.is_bin => {
+                    me.nudge(&e.key);
+                    // Not the trash into itself
+                    me.throw_away(files.into_iter().filter(|f| *f != e.path).collect());
+                }
                 (Some(e), inside) if e.is_dir => {
                     me.nudge(&e.key);
                     if inside.is_some() {
@@ -736,7 +752,9 @@ impl DesktopIcons {
         let Some(e) = self.entry(key) else {
             return;
         };
-        if e.is_dir {
+        if e.is_bin {
+            apps::open_uri("trash:/");
+        } else if e.is_dir {
             apps::show_folder(&e.path.to_string_lossy());
         } else if let Some(app) = program_of(&e).filter(|_| is_trusted(&e.path)) {
             app.launch();
@@ -749,15 +767,25 @@ impl DesktopIcons {
     }
 
     fn trash(&self) {
-        for e in self.chosen() {
+        // The trash itself only stops being here
+        let (bin, others): (Vec<Entry>, Vec<Entry>) = self.chosen().into_iter().partition(|e| e.is_bin);
+        for e in bin {
+            let _ = std::fs::remove_file(e.path);
+        }
+        self.throw_away(others.into_iter().map(|e| e.path).collect());
+    }
+
+    fn throw_away(&self, files: Vec<PathBuf>) {
+        for path in files {
             let notifs = self.0.notifs.clone();
             glib::spawn_future_local(async move {
-                let file = gio::File::for_path(&e.path);
+                let file = gio::File::for_path(&path);
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if let Err(error) = file.trash_future(glib::Priority::DEFAULT).await {
                     let notice = Notice {
                         app_name: "Escritorio".into(),
                         icon: "user-trash".into(),
-                        summary: format!("No se pudo mover {} a la papelera", e.name),
+                        summary: format!("No se pudo mover {name} a la papelera"),
                         body: error.message().to_string(),
                         ..Default::default()
                     };
@@ -1053,6 +1081,9 @@ impl DesktopIcons {
             return;
         };
         let several = chosen.len() > 1;
+        if e.is_bin && !several {
+            return self.bin_menu(&e, x, y);
+        }
         let title = if several { format!("{} elementos", chosen.len()) } else { e.name.clone() };
         let subtitle = if several { count(&chosen) } else { gio::content_type_get_description(&e.kind).to_string() };
         let mut entries = vec![
@@ -1128,6 +1159,48 @@ impl DesktopIcons {
             destructive: true,
             on_click: Box::new(move || me.trash()),
         });
+        self.0.menu.show_at(x, y, false, entries);
+    }
+
+    fn bin_menu(&self, e: &Entry, x: i32, y: i32) {
+        let count = std::fs::read_dir(bin_folder()).map_or(0, |d| d.count());
+        let detail = match count {
+            0 => "Vacía".to_string(),
+            1 => "1 elemento".to_string(),
+            n => format!("{n} elementos"),
+        };
+        let head = |title: &str, detail: &str| ContextMenuEntry::Header { icon: known_icon(&e.icons), title: title.into(), subtitle: Some(detail.into()) };
+        let mut entries = vec![head(&e.name, &detail), ContextMenuEntry::Separator, item("document-open", "Abrir", || apps::open_uri("trash:/"))];
+        if count > 0 {
+            let (me, question) = (self.clone(), head("¿Vaciar la papelera?", &format!("{detail}, para siempre")));
+            let question = RefCell::new(Some(question));
+            entries.push(ContextMenuEntry::Submenu {
+                icon: "trash-empty".into(),
+                label: "Vaciar…".into(),
+                on_click: Box::new(move || {
+                    let Some(question) = question.take() else { return };
+                    let confirm = vec![
+                        question,
+                        ContextMenuEntry::Separator,
+                        item("dialog-cancel-symbolic", "Cancelar", || {}),
+                        ContextMenuEntry::Action {
+                            icon: "trash-empty".into(),
+                            label: "Vaciar".into(),
+                            destructive: true,
+                            on_click: Box::new(|| match ["ktrash6", "gio"].into_iter().find(|p| crate::tools::has(p)) {
+                                Some("gio") => apps::run_command("gio", &["trash", "--empty"]),
+                                Some(program) => apps::run_command(program, &["--empty"]),
+                                None => {}
+                            }),
+                        },
+                    ];
+                    me.show_menu(confirm);
+                }),
+            });
+        }
+        entries.push(ContextMenuEntry::Separator);
+        let me = self.clone();
+        entries.push(item("list-remove", "Quitar del escritorio", move || me.trash()));
         self.0.menu.show_at(x, y, false, entries);
     }
 
@@ -1369,6 +1442,30 @@ fn preview(e: &Entry, img: &gtk4::Image, size: i32) {
     });
 }
 
+/// Where the files of the trash are.
+fn bin_folder() -> PathBuf {
+    dirs::data_dir().unwrap_or_default().join("Trash/files")
+}
+
+fn bin_is_empty() -> bool {
+    std::fs::read_dir(bin_folder()).map_or(true, |mut d| d.next().is_none())
+}
+
+/// The file with which the trash is on the desktop.
+fn bin_file() -> PathBuf {
+    let folder = glib::user_special_dir(glib::UserDirectory::Desktop).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Desktop"));
+    folder.join("papelera.desktop")
+}
+
+pub fn has_bin() -> bool {
+    bin_file().exists()
+}
+
+pub fn put_bin(on: bool) {
+    let text = "[Desktop Entry]\nType=Link\nName=Papelera\nIcon=user-trash-full\nEmptyIcon=user-trash\nURL=trash:/\n";
+    let _ = if on { std::fs::write(bin_file(), text) } else { std::fs::remove_file(bin_file()) };
+}
+
 fn read_folder(folder: &Path) -> Vec<Entry> {
     let wanted = "standard::name,standard::display-name,standard::is-hidden,standard::is-symlink,standard::icon,standard::content-type,standard::type,time::modified";
     let Ok(files) = gio::File::for_path(folder).enumerate_children(wanted, gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) else {
@@ -1388,12 +1485,17 @@ fn read_folder(folder: &Path) -> Vec<Entry> {
                 name = own_name.unwrap_or(name);
                 icons.splice(0..0, icon);
             }
+            let is_bin = is_launcher(&path) && std::fs::read_to_string(&path).is_ok_and(|t| t.lines().any(|l| l.trim() == "URL=trash:/" || l.trim() == "URL[$e]=trash:/"));
+            if is_bin {
+                icons = vec![if bin_is_empty() { "user-trash" } else { "user-trash-full" }.into()];
+            }
             let is_dir = info.file_type() == gio::FileType::Directory;
             if is_dir {
                 icons.splice(0..0, folder_face(&path));
             }
             Entry {
                 is_dir,
+                is_bin,
                 is_link: info.is_symlink(),
                 kind: info.content_type().map(|c| c.to_string()).unwrap_or_default(),
                 // Only matters for the preview: a file being written changes all the time

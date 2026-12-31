@@ -5,7 +5,7 @@ use super::rows::{buttons, Sheet};
 use super::{Settings, Then};
 use crate::liquid_glass::{LauncherSort, LauncherView, SecondaryDockConfig};
 use crate::plasma_import::{is_natsuki_pet_running, read_plasma_pinned_apps, trigger_natsuki_pirouette};
-use crate::recorder::{Quality, RecordConfig};
+use crate::recorder::{Hear, Quality, RecordConfig};
 use crate::shortcuts::{give_keys, Keys};
 use crate::state::{notify_monitor_change, notify_pins_change};
 use gtk4::prelude::*;
@@ -29,6 +29,9 @@ pub fn drawer(sheet: &Sheet) {
     let g = sheet.group("Qué incluye");
     g.switch("Ajustes del sistema", "Las páginas de KDE, en su categoría y al buscar", c.launcher_settings, Then::Layout, |c, on| {
         c.launcher_settings = on;
+    });
+    g.switch("Archivos y carpetas", "Al buscar, los de tu carpeta personal, sin los ocultos", c.launcher_files, Then::Nothing, |c, on| {
+        c.launcher_files = on;
     });
     let g = sheet.group("Ventana");
     g.button("Tamaño y lugar", "Se cambian arrastrando el cajón y sus orillas", "Como de fábrica", |me| {
@@ -59,6 +62,8 @@ pub fn screens(sheet: &Sheet) {
         let st = ui.state.borrow();
         (st.config.clone(), st.primary_connector.clone())
     };
+    super::system::panel(sheet, crate::quick_panel::QuickTab::Screens);
+    super::system::in_kde(sheet, "Resolución y escala", "También el orden, la rotación y los cuadros por segundo", "kcm_kscreen");
     let all = monitors();
     let g = sheet.group("La barra");
     let names: Vec<String> = all.iter().map(|(m, name)| format!("{name} · {}×{}", m.geometry().width(), m.geometry().height())).collect();
@@ -174,6 +179,7 @@ pub fn capture(sheet: &Sheet) {
         return;
     }
     let r = &c.recording;
+    heard(sheet, r);
     let g = sheet.group("Grabación");
     g.toggle("Win + R y sus variantes", "Con miau-shell; apagado, con Spectacle", r.keys_ours.unwrap_or(true), |me, on| {
         hand_keys(me, Keys::Record, on, |c, on| c.recording.keys_ours = Some(on));
@@ -186,12 +192,163 @@ pub fn capture(sheet: &Sheet) {
     g.pick("Cuadros por segundo", "", &["30", "60", "120"], FPS.iter().position(|f| *f == r.fps), set(|c, i| c.fps = FPS[i]));
     let now = SECONDS.iter().position(|s| *s == r.replay_seconds);
     g.pick("Repetición", "Cuánto guarda Win + Alt + G", &["15 s", "30 s", "1 min", "5 min"], now, set(|c, i| c.replay_seconds = SECONDS[i]));
-    g.switch("Micrófono en una pista aparte", "Para editar el video después", r.two_tracks, Then::Nothing, |c, on| c.recording.two_tracks = on);
+    g.switch("Cada cosa en su pista", "El sonido y cada micrófono por separado, para editar el video después", r.two_tracks, Then::Nothing, |c, on| c.recording.two_tracks = on);
+}
+
+/// Changes what is recorded, also in the last seconds that are kept.
+fn hear(me: &Rc<Settings>, how: impl FnOnce(&mut RecordConfig)) {
+    me.change(Then::Nothing, |c| how(&mut c.recording));
+    me.panels.recorder().restart_replay();
+    me.refill();
+}
+
+/// What goes in the recordings of all that sounds.
+fn heard(sheet: &Sheet, r: &RecordConfig) {
+    let ui = &sheet.ui;
+    if !sheet.searching() {
+        ui.read_sound();
+    }
+    let g = sheet.group("Qué se escucha en las grabaciones");
+    g.toggle("Sonido", "Lo que suena en el equipo", r.sound, |me, on| hear(me, |c| c.sound = on));
+    if r.sound {
+        let now = Hear::ALL.iter().position(|(h, _)| *h == r.hear);
+        g.pick("De qué", "", &Hear::ALL.map(|(_, name)| name), now, |me, i| hear(me, |c| c.hear = Hear::ALL[i].0));
+        match r.hear {
+            Hear::Only | Hear::Except => apps_heard(sheet, &g, r),
+            Hear::Output => {
+                if let Some(now) = ui.sound.borrow().clone() {
+                    let devices: Vec<String> = now.sinks.iter().map(|d| d.name.clone()).collect();
+                    let chosen = devices.iter().position(|d| *d == r.output);
+                    let names: Vec<&str> = std::iter::once("Elige una").chain(now.sinks.iter().map(|d| d.description.as_str())).collect();
+                    g.list("Salida", "Se graba todo lo que sale por ella", &names, chosen.map_or(0, |i| i + 1), move |me, i| {
+                        let device = i.checked_sub(1).and_then(|i| devices.get(i)).cloned().unwrap_or_default();
+                        hear(me, |c| c.output = device);
+                    });
+                }
+            }
+            Hear::Everything => {}
+        }
+    }
+    g.toggle("Micrófono", "", r.microphone, |me, on| hear(me, |c| c.microphone = on));
+    let Some(now) = ui.sound.borrow().clone().filter(|_| r.microphone) else { return };
+    let first: Vec<String> = now.sources.iter().filter(|d| d.is_default).map(|d| d.name.clone()).collect();
+    g.toggle("El que esté en uso", "Aunque cambies de micrófono", r.microphones.is_empty(), move |me, on| {
+        let first = first.clone();
+        hear(me, |c| c.microphones = if on { Vec::new() } else { first });
+    });
+    for d in now.sources.iter().filter(|_| !r.microphones.is_empty()) {
+        let device = d.name.clone();
+        g.toggle(&d.description, "", r.microphones.contains(&d.name), move |me, on| {
+            hear(me, |c| {
+                c.microphones.retain(|m| *m != device);
+                if on {
+                    c.microphones.push(device.clone());
+                }
+            });
+        });
+    }
+}
+
+/// The programs that are sounding, and the ones chosen another time.
+fn apps_heard(sheet: &Sheet, g: &super::rows::Group, r: &RecordConfig) {
+    let playing = sheet.ui.sound.borrow().clone().map(|s| s.app_streams.iter().map(|a| a.app_name.clone()).collect::<Vec<_>>());
+    let mut apps = playing.unwrap_or_default();
+    let before = crate::audio_home::programs(crate::audio_home::Side::Out);
+    apps.extend(before.iter().filter(|p| p.key.starts_with("application.name:")).map(|p| p.name().to_string()));
+    apps.extend(r.apps.iter().cloned());
+    apps.sort_by_key(|a| a.to_lowercase());
+    apps.dedup();
+    if apps.is_empty() {
+        sheet.note("Abre la app y haz que suene para que salga aquí.");
+    }
+    let detail = if r.hear == Hear::Only { "Se escucha" } else { "Se queda fuera" };
+    for app in apps {
+        let chosen = r.apps.contains(&app);
+        let name = app.clone();
+        g.toggle(&app, if chosen { detail } else { "" }, chosen, move |me, on| {
+            hear(me, |c| {
+                c.apps.retain(|a| *a != name);
+                if on {
+                    c.apps.push(name.clone());
+                }
+            });
+        });
+    }
+}
+
+/// The sets of windows of KDE.
+fn activities(sheet: &Sheet) {
+    let ui = &sheet.ui;
+    if sheet.searching() {
+        return;
+    }
+    let known = ui.activities.borrow().clone();
+    let me = Rc::downgrade(ui);
+    glib::spawn_future_local(async move {
+        let all = crate::activities::list().await;
+        if let Some(me) = me.upgrade().filter(|me| *me.activities.borrow() != all) {
+            me.activities.replace(all);
+            me.refill();
+        }
+    });
+    if known.is_empty() {
+        return;
+    }
+    let g = sheet.group("Actividades");
+    let again = |me: &Rc<Settings>| {
+        let me = Rc::downgrade(me);
+        move || {
+            if let Some(me) = me.upgrade() {
+                me.refill();
+            }
+        }
+    };
+    let alone = known.len() == 1;
+    for a in known {
+        let mut options: Vec<(&str, Box<dyn Fn(&Rc<Settings>)>)> = Vec::new();
+        if !a.current {
+            let id = a.id.clone();
+            options.push(("Ir", Box::new(move |me| {
+                crate::activities::go(&id);
+                me.refill();
+            })));
+            let id = a.id.clone();
+            options.push(("Quitar", Box::new(move |me| crate::activities::remove(&id, again(me)))));
+        }
+        let detail = if a.current && !alone { "En la que estás" } else { "" };
+        g.row(&a.name, detail, &buttons(ui, options));
+    }
+    let new = gtk4::Entry::new();
+    new.add_css_class("p-entry");
+    new.set_placeholder_text(Some("Nombre"));
+    new.set_max_length(28);
+    let me = Rc::downgrade(ui);
+    new.connect_activate(move |n| {
+        let name = n.text().trim().to_string();
+        if let Some(me) = me.upgrade().filter(|_| !name.is_empty()) {
+            crate::activities::add(&name, again(&me));
+        }
+    });
+    g.row("Nueva", "Cada una guarda sus propias ventanas. Enter la crea", &new);
 }
 
 // ---------------------------------------------------------------- others
 
 pub fn more(sheet: &Sheet) {
+    let c = sheet.ui.state.borrow().config.clone();
+    let g = sheet.group("Ventanas");
+    g.toggle("Alt + Tab de miau-shell", "Con los colores de tu tema. Apagado, el que tenías en KDE", c.switcher_ours, |me, on| {
+        crate::switcher::turn(&me.state, on);
+    });
+    g.toggle("Menús de las apps en la barra", "Archivo, Editar… en un botón de la barra, y ya no en cada ventana. Las apps abiertas lo notan al reabrirlas", c.global_menu, |me, on| {
+        me.change(Then::Nothing, |c| c.global_menu = on);
+        crate::menubar::turn(on);
+        crate::state::notify_windows_change(&me.state);
+    });
+    let g = sheet.group("Atajos de teclado");
+    let keys = "Win: cajón · Win + 1 a 9: apps de la barra · Win + V: portapapeles · Win + Ctrl + Re Pág o Av Pág: ventana anterior o siguiente · Win + Q: actividades";
+    g.button("Cambiarlos", keys, "Abrir en KDE", |_| crate::apps::run_command("systemsettings", &["kcm_keys"]));
+    activities(sheet);
     let count = {
         let st = sheet.ui.state.borrow();
         read_plasma_pinned_apps(&st.apps).len()

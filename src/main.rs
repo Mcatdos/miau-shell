@@ -1,4 +1,5 @@
 mod app_search;
+mod activities;
 mod app_facts;
 mod apps;
 mod audio_home;
@@ -25,6 +26,8 @@ mod kwin_capture;
 mod kwin_glass_bridge;
 mod launcher;
 mod liquid_glass;
+mod menubar;
+mod mixer;
 mod notifications;
 mod osd;
 mod overflow_drawer;
@@ -34,12 +37,15 @@ mod plasma_import;
 mod popup;
 mod plasmoids;
 mod quick_panel;
+mod recents;
 mod recorder;
 mod screens;
 mod settings;
+mod setup;
 mod shortcuts;
 mod slides;
 mod state;
+mod switcher;
 mod sys_control;
 mod taskbar;
 mod theme;
@@ -48,6 +54,7 @@ mod tools;
 mod tray;
 mod tv;
 mod ui;
+mod update;
 mod wallpaper;
 mod weather;
 mod window_preview;
@@ -128,6 +135,8 @@ fn main() {
     match args.next() {
         Some(a) if a == photos::WORD => return photos::run(args.collect()),
         Some(a) if a == tv::WORD => return tv::run(args.collect()),
+        Some(a) if a == "--version" => return println!("miau-shell {}", update::VERSION),
+        Some(a) if a == setup::REPLACE || a == setup::GIVE_BACK => std::process::exit(setup::from_terminal(&a.to_string_lossy())),
         _ => {}
     }
     state::choose_renderer();
@@ -150,6 +159,7 @@ fn main() {
             );
         }
 
+        let first_time = !liquid_glass::ShellConfig::config_path().exists();
         let pre_cfg = liquid_glass::ShellConfig::load();
         let (primary_mon, mx, my, sw, sh) =
             detect_primary_monitor(pre_cfg.monitor_connector.as_deref());
@@ -220,7 +230,12 @@ fn main() {
         );
         {
             let panel = quick_panel.clone();
-            audio_home::start(move || panel.devices_changed());
+            audio_home::connect_changed(move |devices| {
+                if devices {
+                    panel.devices_changed();
+                }
+            });
+            audio_home::start();
         }
         {
             let (notifs, all) = (notif_center.clone(), disks.clone());
@@ -295,14 +310,26 @@ fn main() {
 
         // Lazy-create & destroy Settings and Widgets Gallery on demand so idle RAM stays minimal!
         let settings_slot: Rc<RefCell<Option<Rc<settings::Settings>>>> = Rc::default();
-        let on_open_settings: Rc<dyn Fn()> = {
-            let (app, state, slot) = (app.clone(), shared.clone(), settings_slot);
-            Rc::new(move || {
+        {
+            let slot = settings_slot.clone();
+            audio_home::connect_changed(move |_| {
                 let open = slot.borrow().clone();
                 if let Some(settings) = open {
+                    settings.sound_changed();
+                }
+            });
+        }
+        // In the section with this name, or in the one where it was
+        let open_settings_at: Rc<dyn Fn(Option<&str>)> = {
+            let (app, state, slot, panels) = (app.clone(), shared.clone(), settings_slot, quick_panel.clone());
+            Rc::new(move |page| {
+                let open = slot.borrow().clone();
+                if let Some(settings) = open {
+                    page.inspect(|p| settings.show_page(p));
                     return settings.win.present();
                 }
-                let settings = settings::Settings::build(&app, &state);
+                let settings = settings::Settings::build(&app, &state, &panels);
+                page.inspect(|p| settings.show_page(p));
                 let win = settings.win.clone();
                 let kept = slot.clone();
                 win.connect_unrealize(move |_| {
@@ -312,6 +339,14 @@ fn main() {
                 win.present();
             })
         };
+        let on_open_settings: Rc<dyn Fn()> = {
+            let open = open_settings_at.clone();
+            Rc::new(move || open(None))
+        };
+        update::start(&shared, notif_center.clone());
+        if first_time {
+            setup::welcome(app, &shared);
+        }
 
         let widgets_slot: Rc<RefCell<Option<gtk4::Window>>> = Rc::new(RefCell::new(None));
         let on_open_widgets: Rc<dyn Fn()> = {
@@ -374,7 +409,6 @@ fn main() {
             let qp = quick_panel.clone();
             let cb = clipboard_popup.clone();
             let tl = on_toggle_launcher.clone();
-            let settings = on_open_settings.clone();
             let hands = controls.clone();
             let shoot = capture.clone();
             let films = tools.clone();
@@ -384,11 +418,12 @@ fn main() {
                 let tab = match param.and_then(|p| p.str()) {
                     Some("launcher") => return tl(),
                     Some("clipboard") => return cb.toggle_centered(),
-                    Some("settings") => return settings(),
+                    Some(p) if p == "settings" || p.starts_with("settings:") => return open_settings_at(p.strip_prefix("settings:")),
                     Some("capture") => return shoot.choose(capture::Purpose::Picture),
                     Some("record") => return films.film(tools::Film::Region),
                     Some("record-screen") => return films.film(tools::Film::Screen),
                     Some("record-window") => return films.film(tools::Film::Window),
+                    Some("record-sound") => return films.film(tools::Film::Sound),
                     Some("record-pause") => return films.recorder().toggle_pause(),
                     Some("replay") => return films.recorder().save_replay(),
                     Some("tv") => return tv::open(),
@@ -730,6 +765,9 @@ fn main() {
         }
 
         // Global Windows / Meta key tap + `Win + V` clipboard history listener
+        let menu_for_activities = ctx_menu.clone();
+        menubar::turn(shared.borrow().config.global_menu);
+        switcher::follow(&shared);
         {
             let toggle = on_toggle_launcher;
             let (menu, panel, preview) = (ctx_menu, quick_panel, win_preview);
@@ -754,6 +792,25 @@ fn main() {
                         press(i);
                     }
                 }
+                // Also when it is Meta: whoever says it first wins
+                shortcuts::Shortcut::Launcher => hotkey::heard(hotkey::Tap::Launcher, hotkey::Source::Shortcut),
+                shortcuts::Shortcut::NextTask(forward) => {
+                    let s = st.borrow();
+                    if let Some(id) = s.next_window(forward) {
+                        s.window_tracker.activate(&id);
+                    }
+                }
+                shortcuts::Shortcut::MoveTask(forward) => {
+                    let moved = st.borrow_mut().move_active(if forward { 1 } else { -1 });
+                    if moved {
+                        state::notify_pins_change(&st);
+                    }
+                }
+                shortcuts::Shortcut::Activities => {
+                    let (w, h) = (st.borrow().screen_w as i32, st.borrow().screen_h as i32);
+                    activities::show_menu(&menu_for_activities, (w / 2 - 134, h / 3));
+                }
+                shortcuts::Shortcut::NextActivity(forward) => activities::step(forward),
                 shortcuts::Shortcut::ShowDesktop => st.borrow().window_tracker.toggle_show_desktop(),
                 shortcuts::Shortcut::DoNotDisturb => {
                     let on = !notifs.is_dnd();

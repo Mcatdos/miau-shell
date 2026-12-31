@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ const ECHO: Duration = Duration::from_millis(1500);
 /// Some programs refuse to be moved.
 const TRIES: u8 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Out,
     In,
@@ -105,6 +106,8 @@ struct Keeper {
     calm_at: Option<Instant>,
     usual_tries: u8,
     pending: Vec<Order>,
+    /// Which program is each stream.
+    keys: BTreeMap<u32, String>,
 }
 
 impl Keeper {
@@ -163,6 +166,7 @@ impl Keeper {
         }
 
         // Each program
+        self.keys = seen.streams.iter().map(|s| (s.id, s.key.clone())).collect();
         self.live.retain(|id, _| seen.streams.iter().any(|s| s.id == *id));
         for s in &seen.streams {
             let learns = s.asked.is_none() && !s.key.is_empty() && is_real(&s.device);
@@ -257,7 +261,7 @@ static HOME: OnceLock<Mutex<Home>> = OnceLock::new();
 static WAKE: OnceLock<Sender<Wake>> = OnceLock::new();
 
 thread_local! {
-    static HEARS: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static HEARS: RefCell<Vec<Rc<dyn Fn(bool)>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn home() -> MutexGuard<'static, Home> {
@@ -266,6 +270,10 @@ fn home() -> MutexGuard<'static, Home> {
 
 fn change(side: Side, how: impl FnOnce(&mut Keeper)) {
     how(home().side(side));
+    look_again();
+}
+
+pub fn look_again() {
     if let Some(w) = WAKE.get() {
         let _ = w.send(Wake::Now);
     }
@@ -307,6 +315,70 @@ pub fn choose_main(side: Side, device: &str) {
     change(side, |k| k.choose_main(device));
 }
 
+/// A program that sounds or listens now, or that did and has a device of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub key: String,
+    /// The one it has been given, if it does not follow the main one.
+    pub want: Option<String>,
+    pub running: bool,
+}
+
+impl Program {
+    pub fn name(&self) -> &str {
+        self.key.split_once(':').map_or(&self.key, |(_, name)| name)
+    }
+}
+
+pub fn programs(side: Side) -> Vec<Program> {
+    let mut h = home();
+    let k = h.side(side);
+    let mut all: Vec<Program> = Vec::new();
+    for (id, key) in &k.keys {
+        if !key.is_empty() && !all.iter().any(|p| p.key == *key) {
+            let want = k.live.get(id).and_then(|l| l.want.clone());
+            all.push(Program { key: key.clone(), want, running: true });
+        }
+    }
+    for (key, device) in &k.memory.apps {
+        if !all.iter().any(|p| p.key == *key) {
+            all.push(Program { key: key.clone(), want: Some(device.clone()), running: false });
+        }
+    }
+    all
+}
+
+/// All that a program sounds, now and later, goes to this device. `None`: whatever the main one is.
+pub fn choose_program(side: Side, key: &str, device: Option<String>) {
+    change(side, |k| {
+        let ids: Vec<u32> = k.keys.iter().filter(|(_, of)| *of == key).map(|(id, _)| *id).collect();
+        for id in ids {
+            k.choose_app(id, key, device.clone());
+        }
+        match device {
+            Some(d) => k.memory.apps.insert(key.into(), d),
+            None => k.memory.apps.remove(key),
+        };
+    });
+}
+
+/// It is not going to come back: its programs follow the main one.
+pub fn forget_device(side: Side, device: &str) {
+    for p in programs(side).into_iter().filter(|p| p.want.as_deref() == Some(device)) {
+        choose_program(side, &p.key, None);
+    }
+    change(side, |k| {
+        if k.memory.main == device {
+            // The next one that PipeWire says
+            k.memory.main.clear();
+            k.memory.standing_in.clear();
+        }
+        if k.memory.spare == device {
+            k.memory.spare.clear();
+        }
+    });
+}
+
 /// Empty: PipeWire decides.
 pub fn choose_spare(side: Side, device: &str) {
     change(side, |k| {
@@ -335,9 +407,12 @@ enum Wake {
     Soon,
 }
 
-/// `hears` runs when a device appears or goes.
-pub fn start(hears: impl Fn() + 'static) {
-    HEARS.with(|h| *h.borrow_mut() = Some(Box::new(hears)));
+/// `hears` runs when a device (`true`) or a program appears or goes.
+pub fn connect_changed(hears: impl Fn(bool) + 'static) {
+    HEARS.with(|h| h.borrow_mut().push(Rc::new(hears)));
+}
+
+pub fn start() {
     let saved = load();
     {
         let mut h = home();
@@ -475,15 +550,18 @@ fn work(rx: &Receiver<Wake>, mut saved: Saved) {
 
 /// Says whether it had to change something, to look again at how it ended.
 fn look(saved: &mut Saved) -> bool {
-    let Some((output, input)) = read() else { return false };
+    let Some((output, input, all)) = read() else { return false };
+    let mixed = crate::mixer::settle(&all);
+    drop(all);
     let now = Instant::now();
-    let (orders, moved_devices) = {
+    let (orders, moved_devices, programs_changed) = {
         let mut h = home();
         for d in output.devices.iter().chain(&input.devices).filter(|d| d.real) {
             if h.names.get(&d.name) != Some(&d.label) {
                 h.names.insert(d.name.clone(), d.label.clone());
             }
         }
+        let running = (h.output.keys.clone(), h.input.keys.clone());
         let before = (h.output.ready.clone(), h.input.ready.clone(), h.output.usual.clone(), h.input.usual.clone());
         let orders = [(Side::Out, h.output.step(now, &output)), (Side::In, h.input.step(now, &input))];
         let after = (&h.output.ready, &h.input.ready, &h.output.usual, &h.input.usual);
@@ -493,9 +571,10 @@ fn look(saved: &mut Saved) -> bool {
             save(&new);
             *saved = new;
         }
-        (orders, moved)
+        let new_ones = running != (h.output.keys.clone(), h.input.keys.clone());
+        (orders, moved, new_ones)
     };
-    let mut did = false;
+    let mut did = mixed;
     for (side, list) in orders {
         for order in list {
             did = true;
@@ -509,13 +588,12 @@ fn look(saved: &mut Saved) -> bool {
             }
         }
     }
-    if moved_devices {
-        gtk4::glib::MainContext::default().invoke(|| {
-            HEARS.with(|h| {
-                if let Some(run) = &*h.borrow() {
-                    run();
-                }
-            })
+    if moved_devices || programs_changed {
+        gtk4::glib::MainContext::default().invoke(move || {
+            let all = HEARS.with(|h| h.borrow().clone());
+            for run in all {
+                run(moved_devices);
+            }
         });
     }
     did
@@ -525,7 +603,7 @@ fn run(args: &[&str]) {
     let _ = Command::new("pactl").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-fn read() -> Option<(Seen, Seen)> {
+fn read() -> Option<(Seen, Seen, Value)> {
     let ask = |what: &str| -> Option<Value> {
         let out = Command::new("pactl").args(["-f", "json", what]).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         serde_json::from_slice(&out.stdout).ok()
@@ -535,6 +613,7 @@ fn read() -> Option<(Seen, Seen)> {
     Some((
         seen(&all["sinks"], &all["sink_inputs"], "sink", text("default_sink_name")),
         seen(&all["sources"], &all["source_outputs"], "source", text("default_source_name")),
+        all,
     ))
 }
 
@@ -558,7 +637,7 @@ fn seen(devices: &Value, streams: &Value, place: &str, usual: String) -> Seen {
         let device = s[place].as_u64().and_then(|n| by_number.get(&n)).cloned().unwrap_or_default();
         let text = |k: &str| p[k].as_str().unwrap_or_default();
         // What records what sounds, and the needles of the volume meters
-        let not_a_program = device.ends_with(".monitor") || text("stream.monitor") == "true" || text("media.name").contains("Peak detect");
+        let not_a_program = crate::mixer::is_copy(p) || device.ends_with(".monitor") || text("stream.monitor") == "true" || text("media.name").contains("Peak detect");
         if not_a_program || text("node.dont-move") == "true" {
             continue;
         }

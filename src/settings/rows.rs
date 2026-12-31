@@ -56,7 +56,7 @@ impl Sheet {
         !self.words.is_empty()
     }
 
-    fn wants(&self, texts: &[&str]) -> bool {
+    pub fn wants(&self, texts: &[&str]) -> bool {
         matches(&self.words, texts)
     }
 }
@@ -112,14 +112,18 @@ pub struct Group<'a> {
 
 impl Group<'_> {
     fn add(&self, name: &str, detail: &str, row: &impl IsA<gtk4::Widget>) {
-        let sheet = self.sheet;
-        if !sheet.wants(&[sheet.name, &self.title, name, detail]) {
-            return;
+        if self.sheet.wants(&[self.sheet.name, &self.title, name, detail]) {
+            self.append(row);
         }
+    }
+
+    fn append(&self, row: &impl IsA<gtk4::Widget>) {
+        let sheet = self.sheet;
         let mut list = self.list.borrow_mut();
         let list = list.get_or_insert_with(|| {
             let title = match (sheet.words.is_empty(), self.title.is_empty()) {
                 (true, _) => self.title.clone(),
+                _ if sheet.name.is_empty() => self.title.clone(),
                 (false, true) => sheet.name.into(),
                 (false, false) => format!("{} · {}", sheet.name, self.title),
             };
@@ -137,6 +141,17 @@ impl Group<'_> {
     }
 
     pub fn row(&self, name: &str, detail: &str, control: &impl IsA<gtk4::Widget>) {
+        self.add(name, detail, &Self::face(name, detail, control));
+    }
+
+    /// The answer to a search that somebody else did.
+    pub fn found(&self, name: &str, detail: &str, label: &str, run: impl Fn(&Rc<Settings>) + 'static) {
+        let b = ui::text_button(label);
+        self.sheet.ui.when_clicked(&b, run);
+        self.append(&Self::face(name, detail, &b));
+    }
+
+    fn face(name: &str, detail: &str, control: &impl IsA<gtk4::Widget>) -> gtk4::Box {
         let row = ui::hbox(16);
         let text = ui::vbox(1);
         text.set_hexpand(true);
@@ -151,7 +166,7 @@ impl Group<'_> {
         row.append(&text);
         control.set_valign(gtk4::Align::Center);
         row.append(control);
-        self.add(name, detail, &row);
+        row
     }
 
     pub fn switch(&self, name: &str, detail: &str, on: bool, then: Then, set: impl Fn(&mut ShellConfig, bool) + 'static) {
@@ -228,8 +243,7 @@ impl Group<'_> {
 
     /// One of many, in a list that drops down.
     pub fn list(&self, name: &str, detail: &str, options: &[&str], active: usize, run: impl Fn(&Rc<Settings>, usize) + 'static) {
-        let list = gtk4::DropDown::from_strings(options);
-        list.add_css_class("p-dropdown");
+        let list = short_list(options);
         list.set_selected(active as u32);
         let me = Rc::downgrade(&self.sheet.ui);
         list.connect_selected_notify(move |list| {
@@ -245,6 +259,29 @@ impl Group<'_> {
         self.sheet.ui.when_clicked(&b, run);
         self.row(name, detail, &b);
     }
+}
+
+/// Long names, whole in the list and cut in the button.
+pub fn short_list(options: &[&str]) -> gtk4::DropDown {
+    let list = gtk4::DropDown::from_strings(options);
+    list.add_css_class("p-dropdown");
+    list.set_valign(gtk4::Align::Center);
+    list.set_list_factory(list.factory().as_ref());
+    let short = gtk4::SignalListItemFactory::new();
+    short.connect_setup(|_, item| {
+        let l = gtk4::Label::builder().ellipsize(gtk4::pango::EllipsizeMode::Middle).max_width_chars(22).xalign(0.0).build();
+        if let Some(item) = item.downcast_ref::<gtk4::ListItem>() {
+            item.set_child(Some(&l));
+        }
+    });
+    short.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk4::ListItem>() else { return };
+        if let Some((l, s)) = item.child().and_downcast::<gtk4::Label>().zip(item.item().and_downcast::<gtk4::StringObject>()) {
+            l.set_text(&s.string());
+        }
+    });
+    list.set_factory(Some(&short));
+    list
 }
 
 /// Buttons one next to the other.

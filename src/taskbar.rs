@@ -1,5 +1,5 @@
 use crate::clipboard::ClipboardPopup;
-use crate::context_menu::{app_actions, ContextMenuEntry, GlassContextMenu};
+use crate::context_menu::{app_actions, recent_files, ContextMenuEntry, GlassContextMenu};
 use crate::desktop_icons::item;
 use crate::disks::Disks;
 use crate::glass_panel::{GlassPanel, GlassPanelOptions};
@@ -481,6 +481,39 @@ pub fn build_taskbar(
 
     let tray_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
     tray_sep.add_css_class("dock-sep");
+    // The menus of the program in use
+    let menus_btn = gtk4::Button::from_icon_name("application-menu-symbolic");
+    menus_btn.add_css_class("sys-btn");
+    menus_btn.set_valign(gtk4::Align::Center);
+    menus_btn.set_visible(false);
+    {
+        let (st, win, menu) = (state.clone(), win.clone(), ctx_menu.clone());
+        menus_btn.connect_clicked(move |b| {
+            let found = {
+                let s = st.borrow();
+                s.open_windows.iter().find(|w| w.active).and_then(|w| {
+                    let app = s.find_app_for_window(&w.app_id);
+                    let face = app.map_or((w.app_id.clone(), "application-menu-symbolic".to_string()), |a| (a.name.clone(), a.icon.clone()));
+                    Some((w.menu.clone()?, face))
+                })
+            };
+            if let Some((at, face)) = found {
+                let (sx, sy) = compute_dock_anchor(&st, &win, b);
+                crate::menubar::show(&menu, at, face, (sx, sy), Vec::new());
+            }
+        });
+        let (weak, st) = (menus_btn.downgrade(), state.clone());
+        state.borrow_mut().on_windows_change.push(Rc::new(move || {
+            let Some(b) = weak.upgrade() else { return };
+            let s = st.borrow();
+            let on = s.config.global_menu && s.open_windows.iter().any(|w| w.active && w.menu.is_some());
+            // Our own menus take the focus: the button has to be there while they are used
+            if on || s.open_windows.iter().any(|w| w.active) || !s.config.global_menu {
+                b.set_visible(on);
+            }
+        }));
+    }
+    bar.append(&menus_btn);
     bar.append(&tray_box);
     bar.append(&overflow_btn);
     bar.append(&tray_sep);
@@ -2166,6 +2199,7 @@ pub fn build_taskbar(
                             });
                         }
                         entries.extend(app_actions(&app_r));
+                        entries.extend(recent_files(&app_r));
 
                         if pin_idx > 0 {
                             let st_mv = st_r.clone();
@@ -2560,6 +2594,7 @@ pub fn build_taskbar(
                                     on_click: Box::new(move || a_open.launch()),
                                 });
                             }
+                            entries.extend(recent_files(&app_entry));
                             {
                                 let st_pin = st_r.clone();
                                 let id_pin = app_entry.id.clone();

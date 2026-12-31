@@ -4,6 +4,8 @@
 
 uniform sampler2D u_sharp;
 uniform sampler2D u_blur;
+uniform vec2 u_sharp_max;     // part of each texture that is in use
+uniform vec2 u_blur_max;
 
 // Geometry in capture-local logical pixels (top-left origin)
 uniform vec2  u_cap_size;      // logical size of capture texture
@@ -95,9 +97,9 @@ vec2 clampUV(vec2 uv) {
 
 vec3 sampleBG(vec2 uv, float blurMix) {
     vec2 c = clampUV(uv);
-    if (blurMix <= 0.01) return texture(u_sharp, c).rgb;
-    if (blurMix >= 0.99) return texture(u_blur, c).rgb;
-    return mix(texture(u_sharp, c).rgb, texture(u_blur, c).rgb, blurMix);
+    if (blurMix <= 0.01) return texture(u_sharp, c * u_sharp_max).rgb;
+    if (blurMix >= 0.99) return texture(u_blur, c * u_blur_max).rgb;
+    return mix(texture(u_sharp, c * u_sharp_max).rgb, texture(u_blur, c * u_blur_max).rgb, blurMix);
 }
 
 // Oklab backdrop-colored highlights from ryohsuke1231/liquid-glass

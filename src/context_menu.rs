@@ -49,12 +49,42 @@ pub fn app_actions(app: &crate::apps::DesktopApp) -> Vec<ContextMenuEntry> {
         .collect()
 }
 
+/// The last files that the application has opened, after a line.
+pub fn recent_files(app: &crate::apps::DesktopApp) -> Vec<ContextMenuEntry> {
+    let files = crate::recents::of(app, 5);
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut entries = vec![ContextMenuEntry::Separator];
+    for file in files {
+        let app = app.clone();
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // The end of a name says as much as its beginning
+        let count = name.chars().count();
+        let short = if count > 34 {
+            format!("{}…{}", name.chars().take(20).collect::<String>(), name.chars().skip(count - 13).collect::<String>())
+        } else {
+            name
+        };
+        entries.push(ContextMenuEntry::Action {
+            icon: crate::recents::icon_of(&file),
+            label: short,
+            destructive: false,
+            on_click: Box::new(move || app.launch_with(std::slice::from_ref(&file))),
+        });
+    }
+    entries.push(ContextMenuEntry::Separator);
+    entries
+}
+
 /// Singleton Liquid Glass context menu window (`Layer::Overlay`) styled like PlasmaShell
 /// with real-time 60 FPS KWin GPU blur, soap-bubble pop-in & drag physics, and instant click-outside dismiss.
 #[derive(Clone)]
 pub struct GlassContextMenu {
     popup: Popup,
     content_box: gtk4::Box,
+    /// For the menus that are taller than the screen.
+    scroll: gtk4::ScrolledWindow,
 }
 
 impl GlassContextMenu {
@@ -66,6 +96,8 @@ impl GlassContextMenu {
         let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
         content_box.add_css_class("glass-ctx-box");
         content_box.set_size_request(268, -1);
+        let scroll = crate::ui::scroll(&content_box, 600);
+        scroll.set_propagate_natural_width(true);
 
         let popup = Popup::new(
             app,
@@ -82,7 +114,7 @@ impl GlassContextMenu {
                 grab_keyboard: false,
                 quick: false,
             },
-            &content_box,
+            &scroll,
         );
         {
             let content = content_box.clone();
@@ -95,7 +127,7 @@ impl GlassContextMenu {
             });
         }
 
-        Self { popup, content_box }
+        Self { popup, content_box, scroll }
     }
 
     pub fn hide(&self) {
@@ -190,6 +222,8 @@ impl GlassContextMenu {
             }
         }
 
+        self.scroll.set_max_content_height(self.popup.largest().1);
+        self.scroll.vadjustment().set_value(0.0);
         self.popup.open_at(screen_x, screen_y, anchor_above);
     }
 

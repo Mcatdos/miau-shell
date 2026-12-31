@@ -575,6 +575,21 @@ pub struct ShellConfig {
     pub capture_key_ours: Option<bool>,
     #[serde(default)]
     pub recording: crate::recorder::RecordConfig,
+    /// The menus of the programs in the taskbar.
+    #[serde(default)]
+    pub global_menu: bool,
+    /// Alt + Tab with our look, and the one that there was.
+    #[serde(default)]
+    pub switcher_ours: bool,
+    #[serde(default)]
+    pub switcher_before: String,
+    /// Files and folders in the search of the drawer.
+    #[serde(default = "default_true")]
+    pub launcher_files: bool,
+    #[serde(default = "default_true")]
+    pub look_for_updates: bool,
+    #[serde(default)]
+    pub quiet: crate::notifications::Quiet,
     #[serde(default)]
     pub weather_city: Option<crate::weather::City>,
     #[serde(default)]
@@ -647,6 +662,12 @@ impl Default for ShellConfig {
             launcher_y: None,
             capture_key_ours: None,
             recording: Default::default(),
+            global_menu: false,
+            switcher_ours: false,
+            switcher_before: String::new(),
+            launcher_files: true,
+            look_for_updates: true,
+            quiet: Default::default(),
             weather_city: None,
             wallpaper_slides: None,
             dock_visibility: DockVisibility::Always,

@@ -30,6 +30,8 @@ pub enum Film {
     Region,
     Screen,
     Window,
+    /// Only what is heard.
+    Sound,
 }
 
 /// A button of the user, from a file in the plugins folder.
@@ -152,6 +154,8 @@ impl Tools {
                 Film::Region if ours => me.0.capture.choose(Purpose::Film),
                 Film::Screen if ours => me.0.recorder.start_screen(),
                 Film::Window if ours => me.0.recorder.start(What::Window),
+                Film::Sound if ours => me.0.recorder.start(What::Sound),
+                Film::Sound => {}
                 Film::Region => run_command("spectacle", &["--record", "r"]),
                 Film::Screen => run_command("spectacle", &["--record", "s"]),
                 Film::Window => run_command("spectacle", &["--record", "w"]),

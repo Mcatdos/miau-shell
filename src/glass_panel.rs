@@ -208,6 +208,8 @@ pub struct GlassPanel {
     pub surface_widget: GlassSurface,
     css_provider: gtk4::CssProvider,
     css_class: String,
+    /// What the provider has.
+    css: Rc<RefCell<String>>,
     state: SharedState,
     opts: Rc<Cell<GlassPanelOptions>>,
     dragging: Rc<Cell<bool>>,
@@ -451,6 +453,7 @@ impl GlassPanel {
             surface_widget,
             css_provider,
             css_class,
+            css: Rc::default(),
             state,
             opts,
             dragging,
@@ -472,7 +475,8 @@ impl GlassPanel {
     ///   full `.rotate` soap-bubble tilt runs at locked 60/120 FPS with 100% continuous frost!
     /// - When `false`: immediately restores KWin's live 60 FPS GPU `backdrop-filter: blur(Npx)`!
     pub fn set_dragging(&self, active: bool) {
-        if self.dragging.get() == active {
+        // KWin draws the glass the same way in motion: nothing changes here
+        if self.dragging.get() == active || (active && crate::kwin_glass_bridge::is_kwin_gpu_active()) {
             return;
         }
         self.dragging.set(active);
@@ -584,7 +588,10 @@ impl GlassPanel {
         } else {
             css
         };
-        self.css_provider.load_from_string(&css);
+        // Every load makes GTK work out the look of all the windows again
+        if self.css.replace(css.clone()) != css {
+            self.css_provider.load_from_string(&css);
+        }
         self.surface_widget.queue_draw();
     }
 

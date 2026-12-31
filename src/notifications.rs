@@ -114,6 +114,23 @@ impl Progress {
     }
 }
 
+/// When and who does not come up on the screen. It is kept in the panel anyway.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Quiet {
+    /// Names of applications.
+    pub apps: Vec<String>,
+    /// Every day from the first minute to the second one, counted from midnight.
+    pub hours: Option<(u32, u32)>,
+}
+
+impl Quiet {
+    fn covers(&self, app: &str, minute: u32) -> bool {
+        let at_this_hour = self.hours.is_some_and(|(from, to)| if from <= to { (from..to).contains(&minute) } else { minute >= from || minute < to });
+        at_this_hour || self.apps.iter().any(|a| a == app)
+    }
+}
+
 /// What an application (or the shell itself) wants to tell.
 #[derive(Clone, Debug, Default)]
 pub struct Notice {
@@ -444,7 +461,9 @@ impl NotificationCenter {
             _ if notice.has_actions() => 8000,
             _ => 5000,
         };
-        if !dnd || notice.critical {
+        let now = Local::now();
+        let quiet = self.state.borrow().config.quiet.covers(&notice.app_name, chrono::Timelike::hour(&now) * 60 + chrono::Timelike::minute(&now));
+        if !(dnd || quiet) || notice.critical {
             self.show_toast(&item, seq);
         }
         if !stays {
@@ -735,6 +754,14 @@ impl NotificationCenter {
         }
     }
 
+    /// The applications that have told something.
+    pub fn senders(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.inner.borrow().items.iter().map(|i| i.notice.app_name.clone()).filter(|n| !n.is_empty()).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     pub fn is_dnd(&self) -> bool {
         self.inner.borrow().dnd
     }
@@ -944,6 +971,16 @@ mod tests {
     use super::{notice_from, picture_from};
     use gtk4::prelude::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn when_not_to_interrupt() {
+        let mut q = super::Quiet { apps: vec!["Brave".into()], hours: None };
+        assert!(q.covers("Brave", 600) && !q.covers("Discord", 600));
+        q.hours = Some((22 * 60, 7 * 60));
+        assert!(q.covers("Discord", 23 * 60) && q.covers("Discord", 0) && !q.covers("Discord", 7 * 60) && !q.covers("Discord", 600));
+        q.hours = Some((60, 120));
+        assert!(q.covers("Discord", 60) && !q.covers("Discord", 120));
+    }
 
     #[test]
     fn what_applications_send() {

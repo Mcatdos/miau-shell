@@ -567,11 +567,13 @@ bool MiauLiquidGlassEffect::ensureBuffers(int w, int h)
 {
     w = std::clamp(w, 8, 4096);
     h = std::clamp(h, 8, 4096);
-    if (m_sharpTex && m_bufW >= w && m_bufH >= h && m_bufW <= w + 512 && m_bufH <= h + 512) {
+    if (m_sharpTex && m_bufW >= w && m_bufH >= h) {
         return true;
     }
-    const int allocW = (w + 63) & ~63;
-    const int allocH = (h + 63) & ~63;
+    // One size for every glass, as big as the biggest one: each uses the corner it needs. They used to be
+    // stretched over it, and the blur, which is measured in pixels of the buffer, changed with its size
+    const int allocW = std::max(m_bufW, (w + 63) & ~63);
+    const int allocH = std::max(m_bufH, (h + 63) & ~63);
     const int hw = std::max(4, allocW / 2);
     const int hh = std::max(4, allocH / 2);
     const int qw = std::max(2, allocW / 4);
@@ -601,32 +603,35 @@ bool MiauLiquidGlassEffect::ensureBuffers(int w, int h)
     return true;
 }
 
-void MiauLiquidGlassEffect::renderPassQuad(GLFramebuffer *dstFbo, GLShader *shader, GLTexture *srcTex, float offset)
+// The part in use of every buffer is its lower left corner, as OpenGL counts: `dst` and `src`.
+void MiauLiquidGlassEffect::renderPassQuad(GLFramebuffer *dstFbo, const QSize &dst, GLShader *shader, GLTexture *srcTex, const QSize &src, float offset)
 {
     GLFramebuffer::pushFramebuffer(dstFbo);
-    const QSize dstSz = dstFbo->size();
-    glViewport(0, 0, dstSz.width(), dstSz.height());
+    glViewport(0, 0, dst.width(), dst.height());
+    const float u = float(src.width()) / float(srcTex->width());
+    const float v = float(src.height()) / float(srcTex->height());
 
     QMatrix4x4 mvp;
-    mvp.ortho(0.0f, float(dstSz.width()), float(dstSz.height()), 0.0f, -1.0f, 1.0f);
+    mvp.ortho(0.0f, float(dst.width()), float(dst.height()), 0.0f, -1.0f, 1.0f);
 
     ShaderBinder binder(shader);
     shader->setUniform("modelViewProjectionMatrix", mvp);
     shader->setUniform("tex", 0);
     shader->setUniform("halfpixel", QVector2D(0.5f / float(srcTex->width()), 0.5f / float(srcTex->height())));
     shader->setUniform("offset", offset);
+    shader->setUniform("uvMax", QVector2D(u, v));
 
     glActiveTexture(GL_TEXTURE0);
     srcTex->bind();
 
-    const float w = float(dstSz.width());
-    const float h = float(dstSz.height());
+    const float w = float(dst.width());
+    const float h = float(dst.height());
     const std::array<GLVertex2D, 6> verts = {{
-        {{0.0f, 0.0f}, {0.0f, 1.0f}},
-        {{w,    0.0f}, {1.0f, 1.0f}},
+        {{0.0f, 0.0f}, {0.0f, v}},
+        {{w,    0.0f}, {u, v}},
         {{0.0f, h   }, {0.0f, 0.0f}},
-        {{w,    0.0f}, {1.0f, 1.0f}},
-        {{w,    h   }, {1.0f, 0.0f}},
+        {{w,    0.0f}, {u, v}},
+        {{w,    h   }, {u, 0.0f}},
         {{0.0f, h   }, {0.0f, 0.0f}},
     }};
 
@@ -727,10 +732,12 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
 
     const float pad = 34.0f;
     const Rect outLogical = viewport.renderRect().toAlignedRect();
-    const Rect rawCap(int(std::floor(cx - bw - pad)),
-                      int(std::floor(cy - bh - pad)),
-                      int(std::ceil(2.0f * (bw + pad))),
-                      int(std::ceil(2.0f * (bh + pad))));
+    // On a grid that belongs to the screen: the blur shrinks the picture by 4, and if its corners moved
+    // with the panel, what stays still behind would tremble
+    const auto down = [](float v) { return int(std::floor(v / 4.0f)) * 4; };
+    const auto up = [](float v) { return int(std::ceil(v / 4.0f)) * 4; };
+    const int capX = down(cx - bw - pad), capY = down(cy - bh - pad);
+    const Rect rawCap(capX, capY, up(cx + bw + pad) - capX, up(cy + bh + pad) - capY);
     const Rect capLogical = rawCap.intersected(outLogical);
     if (capLogical.width() < 4 || capLogical.height() < 4) {
         return;
@@ -771,10 +778,8 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
         return;
     }
 
-    // In motion half the resolution is enough: it is blurred and does not stay still to be looked at
-    const double quality = live ? 0.5 : 1.0;
-    const int capDevW = std::max(4, int(std::round(capLogical.width() * dpr * quality)));
-    const int capDevH = std::max(4, int(std::round(capLogical.height() * dpr * quality)));
+    const int capDevW = std::max(4, int(std::round(capLogical.width() * dpr)));
+    const int capDevH = std::max(4, int(std::round(capLogical.height() * dpr)));
     if (!ensureBuffers(capDevW, capDevH)) {
         return;
     }
@@ -788,9 +793,11 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
 
-    // 1. Capture live VRAM background behind this glass panel into the FULL m_sharpFbo
-    //    (0..m_bufW x 0..m_bufH -> UV spans exact [0..1, 0..1], ZERO uninitialized border bleed!)
-    if (!m_sharpFbo->blitFromRenderTarget(renderTarget, viewport, capLogical, Rect(0, 0, m_bufW, m_bufH))) {
+    // 1. Capture what is behind, pixel by pixel, into the lower left corner of the buffer. More than 4096
+    //    does not fit: that is made smaller
+    const QSize full(std::min(capDevW, m_bufW), std::min(capDevH, m_bufH));
+    if (!m_sharpFbo->blitFromRenderTarget(renderTarget, viewport, capLogical,
+                                          Rect(0, m_bufH - full.height(), full.width(), full.height()))) {
         if (auto *rtFbo = renderTarget.framebuffer()) {
             glBindFramebuffer(GL_FRAMEBUFFER, rtFbo->handle());
         }
@@ -812,14 +819,20 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
         blurPx = 14.0f;
     }
 
+    const auto shrunk = [&full](int by) {
+        return QSize(std::max(1, (full.width() + by - 1) / by), std::max(1, (full.height() + by - 1) / by));
+    };
     GLTexture *blurOutTex = m_sharpTex.get();
+    QSize blurOut = full;
     if (blurPx >= 1.0f) {
         const float off1 = std::clamp(blurPx * 0.14f, 0.5f, 3.2f);
         const float off2 = std::clamp(blurPx * 0.22f, 0.7f, 4.5f);
-        renderPassQuad(m_down1Fbo.get(), m_downShader.get(), m_sharpTex.get(), off1);
-        renderPassQuad(m_down2Fbo.get(), m_downShader.get(), m_down1Tex.get(), off2);
-        renderPassQuad(m_up1Fbo.get(), m_upShader.get(), m_down2Tex.get(), off2);
+        const QSize half = shrunk(2), quarter = shrunk(4);
+        renderPassQuad(m_down1Fbo.get(), half, m_downShader.get(), m_sharpTex.get(), full, off1);
+        renderPassQuad(m_down2Fbo.get(), quarter, m_downShader.get(), m_down1Tex.get(), half, off2);
+        renderPassQuad(m_up1Fbo.get(), half, m_upShader.get(), m_down2Tex.get(), quarter, off2);
         blurOutTex = m_up1Tex.get();
+        blurOut = half;
     }
 
     // 3. Make the glass: straight onto the screen if it is moving, or into its cache if it will stay
@@ -855,6 +868,11 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     sh->setUniform("u_scale_first", int(live));
     sh->setUniform("u_sharp", 0);
     sh->setUniform("u_blur", 1);
+    const auto used = [](const QSize &part, const GLTexture *tex) {
+        return QVector2D(float(part.width()) / float(tex->width()), float(part.height()) / float(tex->height()));
+    };
+    sh->setUniform("u_sharp_max", used(full, m_sharpTex.get()));
+    sh->setUniform("u_blur_max", used(blurOut, blurOutTex));
 
     sh->setUniform("u_cap_size", QVector2D(float(capLogical.width()), float(capLogical.height())));
     sh->setUniform("u_center", QVector2D(cx - float(capLogical.x()), cy - float(capLogical.y())));

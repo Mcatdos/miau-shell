@@ -11,7 +11,10 @@ const COMPONENT: &str = "plasmashell";
 /// Qt's codes for the keys.
 const META: i32 = 0x1000_0000;
 const CTRL: i32 = 0x0400_0000;
+const F1: i32 = 0x0100_0030;
 const F12: i32 = 0x0100_003b;
+const PAGE_UP: i32 = 0x0100_0016;
+const PAGE_DOWN: i32 = 0x0100_0017;
 
 /// `setShortcutKeys`: use these keys, unless there are others saved.
 const SET_PRESENT: u32 = 2;
@@ -32,12 +35,20 @@ pub enum Shortcut {
     RecordScreen,
     RecordWindow,
     SaveReplay,
+    Launcher,
+    /// Along the taskbar: `true` to the right.
+    NextTask(bool),
+    MoveTask(bool),
+    Activities,
+    NextActivity(bool),
 }
 
 impl Shortcut {
     fn all() -> Vec<Self> {
         let mut all: Vec<_> = (0..10).map(Self::Task).collect();
         all.extend([Self::ShowDesktop, Self::DoNotDisturb, Self::ClearNotifications, Self::Clipboard, Self::NextWallpaper, Self::Capture]);
+        all.extend([Self::Launcher, Self::Activities]);
+        all.extend([true, false].into_iter().flat_map(|on| [Self::NextTask(on), Self::MoveTask(on), Self::NextActivity(on)]));
         all.extend([Self::RecordRegion, Self::RecordScreen, Self::RecordWindow, Self::SaveReplay]);
         all
     }
@@ -60,6 +71,14 @@ impl Shortcut {
             Self::RecordScreen => fixed("miau record screen", "Grabar la pantalla, o terminar (miau-shell)", 0),
             Self::RecordWindow => fixed("miau record window", "Grabar una ventana, o terminar (miau-shell)", 0),
             Self::SaveReplay => fixed("miau save replay", "Guardar los últimos segundos (miau-shell)", META | ALT | b'G' as i32),
+            Self::Launcher => fixed("activate application launcher", "Activar el lanzador de aplicaciones", ALT | F1),
+            Self::NextTask(true) => fixed("activate next task manager entry", "Activar la entrada siguiente del gestor de tareas", META | CTRL | PAGE_DOWN),
+            Self::NextTask(false) => fixed("activate previous task manager entry", "Activar la entrada anterior del gestor de tareas", META | CTRL | PAGE_UP),
+            Self::MoveTask(true) => fixed("move active task to right", "Mover adelante la entrada activa del gestor de tareas", META | CTRL | SHIFT | PAGE_DOWN),
+            Self::MoveTask(false) => fixed("move active task to left", "Mover atrás la entrada activa del gestor de tareas", META | CTRL | SHIFT | PAGE_UP),
+            Self::Activities => fixed("manage activities", "Mostrar el selector de actividad", META | b'Q' as i32),
+            Self::NextActivity(true) => fixed("next activity", "Recorrer las actividades", 0),
+            Self::NextActivity(false) => fixed("previous activity", "Recorrer las actividades (en orden inverso)", 0),
             Self::NextWallpaper => fixed("Slideshow Wallpaper Next Image", "Siguiente imagen de fondo del escritorio", 0),
             Self::Clipboard => {
                 fixed("show-on-mouse-pos", "Mostrar elementos del portapapeles en la posición del ratón", META | b'V' as i32)
