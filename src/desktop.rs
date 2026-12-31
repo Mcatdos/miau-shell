@@ -494,11 +494,8 @@ pub fn build_desktop(
                             };
                             bs.last_frame_us = now_us;
 
-                            // Smooth bubble follow + frame-rate-independent velocity
-                            let base_follow: f64 = if bs.holding { 0.44 } else { 0.25 };
-                            let follow = 1.0 - (1.0 - base_follow).powf(dt_scale);
-                            let next_x = bs.cur_x + (bs.target_x - bs.cur_x) * follow;
-                            let next_y = bs.cur_y + (bs.target_y - bs.cur_y) * follow;
+                            // Always under the pointer, so it stays where it is let go
+                            let (next_x, next_y) = (bs.target_x, bs.target_y);
                             let dx = (next_x - bs.cur_x) / dt_scale;
                             let dy = (next_y - bs.cur_y) / dt_scale;
                             bs.vel_x = bs.vel_x * 0.45 + dx * 0.55;
@@ -614,10 +611,9 @@ pub fn build_desktop(
             });
         }
 
-        // End: release with subtle bubble momentum + jelly bounce-back!
+        // End: it stays right there, with a jelly bounce-back!
         {
             let bs_e = bubble_state.clone();
-            let st_e = state.clone();
             drag.connect_drag_end(move |_, _, _| {
                 let mut guard = bs_e.borrow_mut();
                 let Some(bs) = guard.as_mut() else {
@@ -628,19 +624,6 @@ pub fn build_desktop(
                     return;
                 }
                 bs.holding = false;
-                let (sw, sh, dock_res) = {
-                    let st = st_e.borrow();
-                    (
-                        st.screen_w as f64,
-                        st.screen_h as f64,
-                        st.dock_reserved_bottom as f64,
-                    )
-                };
-                let max_x = (sw - bs.w - 8.0).max(8.0);
-                let max_y = (sh - dock_res.min(84.0) - bs.h - 6.0).max(8.0);
-                // Gentle bubble glide inertia on release
-                bs.target_x = (bs.cur_x + bs.vel_x * 2.4).clamp(8.0, max_x);
-                bs.target_y = (bs.cur_y + bs.vel_y * 2.4).clamp(8.0, max_y);
                 // Subtle landing squash impulse for satisfying soap-bubble settle
                 bs.vsx -= 0.022;
                 bs.vsy += 0.022;

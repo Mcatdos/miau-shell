@@ -67,7 +67,15 @@ private:
                          const MiauGlassShm &snap,
                          const MiauGlassRect &rect,
                          const KWin::Region &deviceRegion,
-                         uint64_t key);
+                         uint64_t key,
+                         const QPointF &moved);
+    bool drawPanel(const KWin::RenderTarget &renderTarget,
+                   const KWin::RenderViewport &viewport,
+                   KWin::EffectWindow *w,
+                   uint32_t wid,
+                   int mask,
+                   const KWin::Region &deviceRegion,
+                   KWin::WindowPaintData &data);
     void drawCached(const KWin::RenderViewport &viewport, const GlassCache &cache, const KWin::Rect &area, const QList<KWin::RectF> &clips);
     void trackWindow(KWin::EffectWindow *w);
     void markDirty(const KWin::EffectWindow *w, const KWin::RectF &area);
@@ -79,6 +87,13 @@ private:
     MiauGlassShm m_frameSnap{};
     bool m_frameSnapValid = false;
     uint64_t m_drawnRectsCount = 0;
+
+    struct Ground
+    {
+        KWin::RectF window;
+        QPointF moved;
+        KWin::Region region;
+    };
 
     struct ViewState
     {
@@ -93,6 +108,8 @@ private:
         std::unordered_set<uint64_t> fresh;
         // Per view: a panel near the edge between two monitors is cut differently in each one
         std::unordered_map<uint64_t, GlassCache> cache;
+        // Each copy of the wallpaper drawn in this frame, one per desktop while KWin slides them
+        std::vector<Ground> grounds;
     };
     std::unordered_map<KWin::RenderView *, ViewState> m_views;
     ViewState *m_view = nullptr;

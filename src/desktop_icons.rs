@@ -58,7 +58,7 @@ struct Inner {
     tiles: RefCell<Vec<Tile>>,
     selected: RefCell<HashSet<String>>,
     /// Being dragged: the point where they were taken.
-    dragging: Cell<Option<(f64, f64)>>,
+    dragging: Cell<Option<Place>>,
     /// The icons under the pointer meanwhile.
     flock: RefCell<Option<Flock>>,
     /// Identifies the last landing.
@@ -448,7 +448,7 @@ impl DesktopIcons {
                 if !me.0.selected.borrow().contains(&key) {
                     me.select([key.clone()]);
                 }
-                me.0.dragging.set(Some((x, y)));
+                me.0.dragging.set(Some(pixel(x, y)));
                 source.set_icon(None::<&gdk::Paintable>, 0, 0);
                 let files: Vec<gio::File> = me.chosen().iter().map(|e| gio::File::for_path(&e.path)).collect();
                 Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()))
@@ -519,7 +519,7 @@ impl DesktopIcons {
                         app.launch_with(&files);
                     }
                 }
-                (_, Some(from)) => me.move_by((x - from.0, y - from.1), (x, y)),
+                (_, Some(from)) => me.move_by(from, pixel(x, y)),
                 _ => me.ask_what_to_do(files, me.0.folder.clone(), x as i32, y as i32),
             }
             true
@@ -558,8 +558,10 @@ impl DesktopIcons {
         let mut icons = Vec::new();
         for t in tiles.iter().filter(|t| selected.contains(&t.entry.key)) {
             let (x, y) = t.place.get();
-            icons.push((flock::photo(&t.root), gtk4::graphene::Rect::new(x as f32, y as f32, t.root.width() as f32, t.root.height() as f32)));
+            let (w, h) = flock::whole_size(&t.root);
+            icons.push((flock::photo(&t.root), gtk4::graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)));
         }
+        let from = (from.0 as f64, from.1 as f64);
         let (flock, (hx, hy)) = Flock::new(icons, from);
         flock.follow(from.0, from.1);
         let show = || {
@@ -594,8 +596,9 @@ impl DesktopIcons {
         }
     }
 
-    /// Moves the selected icons as much as the pointer moved, to the point where it is now.
-    fn move_by(&self, by: (f64, f64), pointer: (f64, f64)) {
+    /// Moves the selected icons as much as the pointer moved: they stay where it leaves them.
+    fn move_by(&self, from: Place, to: Place) {
+        let by = (to.0 - from.0, to.1 - from.1);
         let snap = self.0.state.borrow().config.desktop_snap;
         let wobble = self.0.flock.borrow().as_ref().map_or(Wobble::REST, |f| f.wobble());
         let mut landing: Vec<(gtk4::Widget, (f64, f64))> = Vec::new();
@@ -605,7 +608,8 @@ impl DesktopIcons {
             let area = self.area();
             let (moving, others): (Vec<&Tile>, Vec<&Tile>) = tiles.iter().partition(|t| selected.contains(&t.entry.key));
             let from: Vec<Place> = moving.iter().map(|t| t.place.get()).collect();
-            let mut places = area.shift(&from, (by.0.round() as i32, by.1.round() as i32));
+            let biggest = moving.iter().map(|t| flock::whole_size(&t.root)).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+            let mut places = area.shift(&from, by, biggest);
             let others: Vec<Place> = others.iter().map(|t| t.place.get()).collect();
             places = if snap { area.snap(&places, &others) } else { area.in_sight(places, &others) };
             let mut s = self.0.state.borrow_mut();
@@ -620,7 +624,7 @@ impl DesktopIcons {
         for (tile, _) in &landing {
             tile.set_opacity(1.0);
         }
-        flock::land(&self.0.layer, landing, pointer, wobble, &self.0.landing);
+        flock::land(&self.0.layer, landing, (to.0 as f64, to.1 as f64), wobble, &self.0.landing);
         self.remember();
     }
 
@@ -631,7 +635,8 @@ impl DesktopIcons {
             return;
         };
         let (x, y) = (x as f64, y as f64);
-        let middle = (x + root.width() as f64 / 2.0, y + root.height() as f64 / 2.0);
+        let (w, h) = flock::whole_size(&root);
+        let middle = (x + w as f64 / 2.0, y + h as f64 / 2.0);
         flock::land(&self.0.layer, vec![(root.upcast(), (x, y))], middle, Wobble::pushed(), &self.0.landing);
     }
 
@@ -1326,6 +1331,11 @@ fn cell(icon: i32) -> (i32, i32) {
     (icon + 70, icon + 54)
 }
 
+/// The pixel where the pointer is, the same way KWin places what hangs from it.
+fn pixel(x: f64, y: f64) -> Place {
+    (x.round() as i32, y.round() as i32)
+}
+
 /// What it takes of that space.
 fn tile_w(cell_w: i32) -> i32 {
     cell_w - 4
@@ -1554,6 +1564,12 @@ impl Area {
         (x.min(most.0).max(0), y.min(most.1).max(0))
     }
 
+    /// The same for one the user left there: the free space around the smallest icon may go out.
+    fn reachable(&self, (x, y): Place) -> Place {
+        let most = (self.size.0 - tile_w(self.cell.0), self.size.1 - (self.cell.1 - 23));
+        (x.min(most.0).max(0), y.min(most.1).max(0))
+    }
+
     /// A widget is over its drawing, and it could not be found.
     fn is_hidden(&self, (x, y): Place) -> bool {
         let (mx, my) = (x + self.cell.0 / 2, y + self.cell.1 / 3);
@@ -1588,7 +1604,7 @@ impl Area {
     /// Where each icon goes: exactly where it was left, or in the first free place from the top of the
     /// first column. If a widget hides it, in the closest one.
     fn place_all(&self, keys: &[&str], saved: &HashMap<String, Place>) -> Vec<Place> {
-        let wish: Vec<Option<Place>> = keys.iter().map(|k| saved.get(*k).map(|p| self.inside(*p))).collect();
+        let wish: Vec<Option<Place>> = keys.iter().map(|k| saved.get(*k).map(|p| self.reachable(*p))).collect();
         let mut places: Vec<Option<Place>> = wish.iter().map(|p| p.filter(|p| !self.is_hidden(*p))).collect();
         let mut taken: Vec<Place> = places.iter().flatten().copied().collect();
         for (place, wish) in places.iter_mut().zip(wish) {
@@ -1607,14 +1623,15 @@ impl Area {
         places.into_iter().flatten().collect()
     }
 
-    /// All of them the same distance, as far as the first one that would go out of the screen.
-    fn shift(&self, from: &[Place], by: Place) -> Vec<Place> {
+    /// All of them the same distance, as far as the first one that would go out of the screen. `tile` is the
+    /// size of the biggest one.
+    fn shift(&self, from: &[Place], by: Place, tile: (i32, i32)) -> Vec<Place> {
         let most = |of: fn(&Place) -> i32, by: i32, room: i32| {
             let (low, high) = (from.iter().map(of).min().unwrap_or(0), from.iter().map(of).max().unwrap_or(0));
             by.min(room - high).max(-low)
         };
-        let dx = most(|p| p.0, by.0, self.size.0 - self.cell.0);
-        let dy = most(|p| p.1, by.1, self.size.1 - self.cell.1);
+        let dx = most(|p| p.0, by.0, self.size.0 - tile.0);
+        let dy = most(|p| p.1, by.1, self.size.1 - tile.1);
         from.iter().map(|p| (p.0 + dx, p.1 + dy)).collect()
     }
 
@@ -1684,7 +1701,7 @@ mod tests {
         let saved = HashMap::from([("b".to_string(), (57, 33)), ("c".to_string(), (60, 35)), ("d".to_string(), (900, 900))]);
         let p = area(vec![]).place_all(&["a", "b", "c", "d"], &saved);
         // Even one over another; "d" comes back to the screen, and "a" finds a place of its own
-        assert_eq!(p[1..], [(57, 33), (60, 35), (230, 115)]);
+        assert_eq!(p[1..], [(57, 33), (60, 35), (234, 138)]);
         assert_eq!(p[0], (210, 10));
     }
 
@@ -1699,9 +1716,9 @@ mod tests {
     #[test]
     fn a_group_keeps_its_shape() {
         let a = area(vec![]);
-        assert_eq!(a.shift(&[(10, 10), (110, 60)], (13, 7)), [(23, 17), (123, 67)]);
+        assert_eq!(a.shift(&[(10, 10), (110, 60)], (13, 7), (100, 90)), [(23, 17), (123, 67)]);
         // The one on the right touches the edge, and stops all of them
-        assert_eq!(a.shift(&[(10, 10), (110, 60)], (500, -40)), [(130, 0), (230, 50)]);
+        assert_eq!(a.shift(&[(10, 10), (110, 60)], (500, -40), (100, 90)), [(130, 0), (230, 50)]);
     }
 
     #[test]

@@ -406,6 +406,7 @@ void MiauLiquidGlassEffect::prePaintScreen(ScreenPrePaintData &data)
     m_view = &view;
     view.fresh.clear();
     view.redrawn.clear();
+    view.grounds.clear();
     for (const auto &[who, where] : view.dirty) {
         view.redrawn.insert(who);
     }
@@ -705,7 +706,8 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
                                             const MiauGlassShm &snap,
                                             const MiauGlassRect &gr,
                                             const Region &deviceRegion,
-                                            uint64_t key)
+                                            uint64_t key,
+                                            const QPointF &moved)
 {
     if (!ensureShaders()) {
         return;
@@ -717,8 +719,8 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
     if (rw < 4.0f || rh < 4.0f) {
         return;
     }
-    const float rx = gr.w > 0.5f ? (float(fg.x()) + gr.x) : float(fg.x());
-    const float ry = gr.h > 0.5f ? (float(fg.y()) + gr.y) : float(fg.y());
+    const float rx = float(fg.x() + moved.x()) + (gr.w > 0.5f ? gr.x : 0.0f);
+    const float ry = float(fg.y() + moved.y()) + (gr.h > 0.5f ? gr.y : 0.0f);
     const float sx = std::clamp(gr.scale_x > 0.05f ? gr.scale_x : 1.0f, 0.5f, 1.5f);
     const float sy = std::clamp(gr.scale_y > 0.05f ? gr.scale_y : 1.0f, 0.5f, 1.5f);
     const float rotRad = gr.rot_deg * (kPi / 180.0f);
@@ -762,14 +764,14 @@ void MiauLiquidGlassEffect::renderGlassRect(const RenderTarget &renderTarget,
 
     const double dpr = viewport.scale();
     float unusedX, unusedY;
-    const bool live = liveRect(gr.win_id, unusedX, unusedY) != nullptr;
+    const bool live = !moved.isNull() || liveRect(gr.win_id, unusedX, unusedY) != nullptr;
 
     // Making the glass needs its whole background painted in this frame. When KWin repaints only a
     // piece (an icon of the taskbar), what is behind did not change and the finished glass is reused.
     const Rect panel = viewport.mapToDeviceCoordinatesAligned(RectF(rx, ry, rw, rh)) & viewport.deviceRect();
     // The same when the repaint covers it all just because the panel itself drew something: GTK marks
     // the whole window as changed when it draws on the CPU.
-    const bool complete = deviceRegion == Region::infinite() || (m_view && m_view->fresh.contains(key))
+    const bool complete = !moved.isNull() || deviceRegion == Region::infinite() || (m_view && m_view->fresh.contains(key))
         || (deviceRegion.contains(panel) && !(m_view && m_view->redrawn.contains(w)));
     GlassCache scratch;
     GlassCache &cache = m_view ? m_view->cache[key] : scratch;
@@ -967,30 +969,68 @@ bool MiauLiquidGlassEffect::drawWindow(const RenderTarget &renderTarget,
                                        const Region &deviceRegion,
                                        WindowPaintData &data)
 {
-    if (m_frameSnapValid) {
-        const uint32_t wid = identifyWindow(w, m_frameSnap);
-        if (wid != MIAU_WIN_NONE) {
-            const uint32_t count = std::min<uint32_t>(m_frameSnap.rect_count, MIAU_MAX_RECTS);
-            for (uint32_t i = 0; i < count; ++i) {
-                const auto &gr = m_frameSnap.rects[i];
-                if (gr.win_id == wid && gr.alpha > 0.01f) {
-                    renderGlassRect(renderTarget, viewport, w, m_frameSnap, gr, deviceRegion, glassKey(w, i));
+    if (!m_frameSnapValid) {
+        return effects->drawWindow(renderTarget, viewport, w, mask, deviceRegion, data);
+    }
+    const uint32_t wid = identifyWindow(w, m_frameSnap);
+    if (m_view && w->isDesktop() && w->pid() == m_frameSnap.owner_pid) {
+        m_view->grounds.push_back({w->frameGeometry(), QPointF(data.xTranslation(), data.yTranslation()), deviceRegion});
+    }
+    if (m_view && wid == MIAU_WIN_WIDGETS && data.xTranslation() == 0.0 && data.yTranslation() == 0.0) {
+        // The widgets are on every desktop, and KWin leaves them still while it slides the rest. They belong
+        // to the wallpaper: one copy goes with each of its own
+        const auto mine = [w](const Ground &ground) {
+            return ground.window == w->frameGeometry();
+        };
+        const bool sliding = std::ranges::any_of(m_view->grounds, [&mine](const Ground &ground) {
+            return mine(ground) && !ground.moved.isNull();
+        });
+        if (sliding) {
+            bool done = true;
+            for (const Ground &ground : m_view->grounds) {
+                if (mine(ground) && !ground.region.isEmpty()) {
+                    WindowPaintData copy(data);
+                    copy.translate(ground.moved.x(), ground.moved.y());
+                    done = drawPanel(renderTarget, viewport, w, wid, mask, ground.region, copy) && done;
                 }
             }
+            return done;
         }
-        // Moved here, over what the window drew the last time: the shell does not redraw anything.
-        // Panel center goes from `base` to its live place; the shader applies the same order.
-        float bx, by;
-        if (const MiauGlassRect *gr = liveRect(wid, bx, by)) {
-            const QPointF from(bx + gr->w * 0.5, by + gr->h * 0.5);
-            const QPointF to(gr->x + gr->w * 0.5, gr->y + gr->h * 0.5);
-            data.setXScale(data.xScale() * gr->scale_x);
-            data.setYScale(data.yScale() * gr->scale_y);
-            data.setRotationAxis(Qt::ZAxis);
-            data.setRotationAngle(gr->rot_deg);
-            data.setRotationOrigin(QVector3D(from.x(), from.y(), 0.0));
-            data.translate(to.x() - from.x() * gr->scale_x, to.y() - from.y() * gr->scale_y);
+    }
+    return drawPanel(renderTarget, viewport, w, wid, mask, deviceRegion, data);
+}
+
+// A window with the glass of its panels under it.
+bool MiauLiquidGlassEffect::drawPanel(const RenderTarget &renderTarget,
+                                      const RenderViewport &viewport,
+                                      EffectWindow *w,
+                                      uint32_t wid,
+                                      int mask,
+                                      const Region &deviceRegion,
+                                      WindowPaintData &data)
+{
+    if (wid != MIAU_WIN_NONE) {
+        const QPointF moved(data.xTranslation(), data.yTranslation());
+        const uint32_t count = std::min<uint32_t>(m_frameSnap.rect_count, MIAU_MAX_RECTS);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &gr = m_frameSnap.rects[i];
+            if (gr.win_id == wid && gr.alpha > 0.01f) {
+                renderGlassRect(renderTarget, viewport, w, m_frameSnap, gr, deviceRegion, glassKey(w, i), moved);
+            }
         }
+    }
+    // Moved here, over what the window drew the last time: the shell does not redraw anything.
+    // Panel center goes from `base` to its live place; the shader applies the same order.
+    float bx, by;
+    if (const MiauGlassRect *gr = liveRect(wid, bx, by)) {
+        const QPointF from(bx + gr->w * 0.5, by + gr->h * 0.5);
+        const QPointF to(gr->x + gr->w * 0.5, gr->y + gr->h * 0.5);
+        data.setXScale(data.xScale() * gr->scale_x);
+        data.setYScale(data.yScale() * gr->scale_y);
+        data.setRotationAxis(Qt::ZAxis);
+        data.setRotationAngle(gr->rot_deg);
+        data.setRotationOrigin(QVector3D(from.x(), from.y(), 0.0));
+        data.translate(to.x() - from.x() * gr->scale_x, to.y() - from.y() * gr->scale_y);
     }
     return effects->drawWindow(renderTarget, viewport, w, mask, deviceRegion, data);
 }

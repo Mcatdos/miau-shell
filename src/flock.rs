@@ -7,10 +7,8 @@ use gtk4::{gdk, glib, graphene, gsk};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// How far the icons may fall behind the pointer.
-const LAG: f64 = 16.0;
-
-/// How something held by a point is deformed. With all of it at rest nothing changes.
+/// How something held by a point is deformed. The point itself does not move, and at rest nothing changes:
+/// what is let go stays where it was seen.
 #[derive(Clone, Copy, Debug)]
 pub struct Wobble {
     sx: f64,
@@ -19,13 +17,11 @@ pub struct Wobble {
     vsx: f64,
     vsy: f64,
     vrot: f64,
-    /// What is still missing to reach the pointer.
-    lag: (f64, f64),
     speed: (f64, f64),
 }
 
 impl Wobble {
-    pub const REST: Self = Self { sx: 1.0, sy: 1.0, rot: 0.0, vsx: 0.0, vsy: 0.0, vrot: 0.0, lag: (0.0, 0.0), speed: (0.0, 0.0) };
+    pub const REST: Self = Self { sx: 1.0, sy: 1.0, rot: 0.0, vsx: 0.0, vsy: 0.0, vrot: 0.0, speed: (0.0, 0.0) };
 
     /// Just taken from where it was.
     fn lifted() -> Self {
@@ -37,29 +33,17 @@ impl Wobble {
         Self { sx: 1.12, sy: 1.12, ..Self::REST }
     }
 
-    /// Just let go.
-    fn dropped(self) -> Self {
-        Self { vsx: self.vsx - 0.022, vsy: self.vsy + 0.022, ..self }
-    }
-
     /// Next frame. `moved` is what the pointer has moved since the last one, `dt` the frames of a 60 Hz
     /// screen that have passed, and `gentle` goes from 0 to 1: big groups lean less.
     fn step(&mut self, moved: (f64, f64), dt: f64, held: bool, gentle: f64) {
         let t = BubblePhysicsTuning::popup();
-        let stays = (1.0 - if held { 0.44 } else { 0.25_f64 }).powf(dt);
-        let axis = |lag: &mut f64, speed: &mut f64, moved: f64| {
-            let behind = *lag - moved;
-            let left = behind * stays;
-            *speed = *speed * 0.45 + (left - behind) / dt * 0.55;
-            *lag = left.clamp(-LAG, LAG);
-        };
-        axis(&mut self.lag.0, &mut self.speed.0, moved.0);
-        axis(&mut self.lag.1, &mut self.speed.1, moved.1);
+        let now = |speed: f64, moved: f64| speed * 0.75 + moved / dt * 0.25;
+        self.speed = (now(self.speed.0, moved.0), now(self.speed.1, moved.1));
         let (goal_x, goal_y, goal_rot) = if held {
             let (vx, vy) = (self.speed.0.abs() * gentle, self.speed.1.abs() * gentle);
             let stretch = |a: f64, b: f64| ((a - b * 0.62) * t.stretch_gain).clamp(-t.max_stretch * 0.8, t.max_stretch);
             let lean = (self.speed.0 * t.tilt_gain).clamp(-t.max_tilt_deg, t.max_tilt_deg) * gentle;
-            (t.lift_scale + stretch(vx, vy), t.lift_scale + stretch(vy, vx), lean)
+            (1.0 + stretch(vx, vy), 1.0 + stretch(vy, vx), lean)
         } else {
             (1.0, 1.0, 0.0)
         };
@@ -78,13 +62,12 @@ impl Wobble {
     }
 
     /// Whether the next frame would look the same, if the pointer does not move.
-    fn is_still(&self, held: bool) -> bool {
-        let goal = if held { BubblePhysicsTuning::popup().lift_scale } else { 1.0 };
+    fn is_still(&self) -> bool {
         let near = |v: f64, most: f64| v.abs() < most;
-        near(self.lag.0, 0.3)
-            && near(self.lag.1, 0.3)
-            && near(self.sx - goal, 0.0025)
-            && near(self.sy - goal, 0.0025)
+        near(self.speed.0, 0.3)
+            && near(self.speed.1, 0.3)
+            && near(self.sx - 1.0, 0.0025)
+            && near(self.sy - 1.0, 0.0025)
             && near(self.rot, 0.08)
             && [self.vsx, self.vsy].iter().all(|v| near(*v, 0.002))
             && near(self.vrot, 0.08)
@@ -94,7 +77,7 @@ impl Wobble {
     fn around(&self, by: (f64, f64)) -> gsk::Transform {
         let point = |x: f64, y: f64| graphene::Point::new(x as f32, y as f32);
         gsk::Transform::new()
-            .translate(&point(by.0 + self.lag.0, by.1 + self.lag.1))
+            .translate(&point(by.0, by.1))
             .rotate(self.rot as f32)
             .scale(self.sx as f32, self.sy as f32)
             .translate(&point(-by.0, -by.1))
@@ -173,7 +156,7 @@ impl Flock {
         // Room to lean and stretch without being cut
         let size = (all.width() as f64, all.height() as f64);
         let lean = 0.12 * gentle(size);
-        let room = |along: f64, across: f64| (LAG + 6.0 + along * (0.05 + 0.13 * gentle(size)) + across * lean).ceil();
+        let room = |along: f64, across: f64| (6.0 + along * (0.05 + 0.13 * gentle(size)) + across * lean).ceil();
         let (mx, my) = (room(size.0, size.1), room(size.1, size.0));
         let (left, top) = (all.x() as f64 - mx, all.y() as f64 - my);
         let placed = icons.into_iter().map(|(p, r)| (p, r.offset_r(-left as f32, -top as f32))).collect();
@@ -231,15 +214,25 @@ impl Flock {
             let mut w = me.wobble();
             let size = (me.width() as f64, me.height() as f64);
             w.step(moved, dt, true, gentle(size));
+            let rests = moved == (0.0, 0.0) && w.is_still();
+            if rests {
+                w = Wobble::REST;
+            }
             imp.wobble.set(Some(w));
             me.queue_draw();
-            if moved == (0.0, 0.0) && w.is_still(true) {
+            if rests {
                 imp.moving.set(false);
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
         });
     }
+}
+
+/// Size of a widget with the margins of its style, which `width` and `height` leave out.
+pub fn whole_size(widget: &impl IsA<gtk4::Widget>) -> (i32, i32) {
+    let b = widget.compute_bounds(widget).unwrap_or_else(graphene::Rect::zero);
+    (b.width().ceil() as i32, b.height().ceil() as i32)
 }
 
 /// How `widget` looks now, as pixels: text that turns and grows would have to be drawn again in every frame.
@@ -263,7 +256,7 @@ pub fn land(layer: &gtk4::Fixed, tiles: Vec<(gtk4::Widget, (f64, f64))>, pointer
     let mine = turn.get().wrapping_add(1);
     turn.set(mine);
     let turn = turn.clone();
-    let wobble = Cell::new(from.dropped());
+    let wobble = Cell::new(from);
     let last = Cell::new(0);
     let place = move |layer: &gtk4::Fixed, w: &Wobble| {
         let around = w.around(pointer);
@@ -278,7 +271,7 @@ pub fn land(layer: &gtk4::Fixed, tiles: Vec<(gtk4::Widget, (f64, f64))>, pointer
         let over = turn.get() != mine;
         let mut w = wobble.get();
         w.step((0.0, 0.0), frames_since(&last, clock.frame_time()), false, 1.0);
-        if over || w.is_still(false) {
+        if over || w.is_still() {
             place(layer, &Wobble::REST);
             return glib::ControlFlow::Break;
         }
@@ -326,11 +319,9 @@ mod tests {
             w.step((25.0, 0.0), 1.0, true, 1.0);
         }
         assert!(w.rot > 3.0 && w.sx > w.sy, "{w:?}");
-        assert!(w.lag.0 < -10.0 && w.lag.0 >= -LAG, "{w:?}");
-        let mut w = w.dropped();
         let frames = (1..200).find(|_| {
             w.step((0.0, 0.0), 1.0, false, 1.0);
-            w.is_still(false)
+            w.is_still()
         });
         assert!(frames.is_some_and(|n| n < 45), "{frames:?} {w:?}");
     }
