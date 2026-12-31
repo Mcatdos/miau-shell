@@ -9,26 +9,38 @@ use crate::liquid_glass::{DesktopWidgetKind, LauncherSort, LauncherView, ShellCo
 use crate::popup::{Popup, PopupSpec, Resizing};
 use crate::state::{notify_pins_change, notify_widgets_change, sync_dock_overlay, SharedState};
 use crate::tile_grid::{Shape, TileActions, TileGrid, TileLook, FACTS};
+use crate::tile_rows::{group, Section};
 use crate::ui;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
-const WIDTH: i32 = 680;
-const HEIGHT: i32 = 500;
-/// Room for the header, two rows and three columns of applications.
-const SMALLEST_WIDTH: i32 = 384;
-const SMALLEST_HEIGHT: i32 = 330;
+const WIDTH: i32 = 800;
+const HEIGHT: i32 = 550;
+/// Room for two rows and three columns of applications.
+const SMALLEST_WIDTH: i32 = 420;
+/// Room for all the categories.
+const SMALLEST_HEIGHT: i32 = 470;
 /// Three columns of data and room for the name.
-const SMALLEST_WITH_DETAILS: i32 = 580;
+const SMALLEST_WITH_DETAILS: i32 = 640;
+/// Width of the categories: with their names, and with only the icons when the drawer is narrow.
+const SIDE: i32 = 168;
+const SIDE_NARROW: i32 = 44;
+const NARROW: i32 = 640;
+/// What is between the edges of the panel and the applications.
+const AROUND: i32 = 36;
+/// With fewer applications than these, letters above them are not needed.
+const LETTERS_FROM: usize = 20;
+/// Letters are together until they have these applications.
+const LETTERS_WITH: usize = 8;
 /// Width of the context menu, to align it with the button that opens it.
 const MENU_WIDTH: i32 = 268;
 
@@ -67,7 +79,11 @@ pub struct Launcher {
     /// The search in progress: with another one, it stops.
     turn: Arc<AtomicU32>,
     category: Rc<Cell<AppCategory>>,
-    tabs: gtk4::Box,
+    side: Rc<Side>,
+    title: gtk4::Label,
+    /// What it is ordered by, written on its button.
+    order: gtk4::Label,
+    order_button: gtk4::Button,
     /// Names of the columns of `Shape::Details`, to order by them.
     columns: gtk4::Box,
     /// What the grid is showing the results of.
@@ -76,6 +92,108 @@ pub struct Launcher {
     walking: Rc<Cell<bool>>,
     /// Result of the operation written in the search box.
     sum: gtk4::Button,
+}
+
+/// The categories, on the left.
+struct Side {
+    root: gtk4::Box,
+    rows: Vec<SideRow>,
+    /// Everything that is only seen when there is room.
+    words: Vec<gtk4::Widget>,
+}
+
+struct SideRow {
+    category: AppCategory,
+    button: gtk4::Button,
+    count: gtk4::Label,
+}
+
+impl Side {
+    fn new() -> Self {
+        let root = ui::vbox(1);
+        root.add_css_class("launcher-side");
+        // Its names would ask for all the width
+        root.set_hexpand(false);
+        let title = ui::label("Aplicaciones", "p-title");
+        root.append(&title);
+        let mut words: Vec<gtk4::Widget> = vec![title.upcast()];
+        let mut rows = Vec::new();
+        for category in AppCategory::FILTER_ALL {
+            let (button, line, name) = side_button(category.icon(), category.short_label());
+            let count = ui::label("", "p-detail");
+            line.append(&count);
+            words.extend([name.upcast(), count.clone().upcast()]);
+            root.append(&button);
+            rows.push(SideRow { category, button, count });
+        }
+        let room = ui::vbox(0);
+        room.set_vexpand(true);
+        root.append(&room);
+        Self { root, rows, words }
+    }
+
+    /// Something to do, below the categories.
+    fn action(&mut self, icon: &str, name: &str, tip: &str) -> gtk4::Button {
+        let (button, _, label) = side_button(icon, name);
+        button.set_tooltip_text(Some(tip));
+        self.words.push(label.upcast());
+        self.root.append(&button);
+        button
+    }
+
+    fn set_narrow(&self, narrow: bool) {
+        self.root.set_size_request(if narrow { SIDE_NARROW } else { SIDE }, -1);
+        self.words.iter().for_each(|w| w.set_visible(!narrow));
+        self.rows.iter().for_each(|r| r.button.set_has_tooltip(narrow));
+    }
+
+    fn mark(&self, category: AppCategory) {
+        for row in &self.rows {
+            if row.category == category {
+                row.button.add_css_class("launcher-side-on");
+            } else {
+                row.button.remove_css_class("launcher-side-on");
+            }
+        }
+    }
+
+    /// The empty ones are not shown.
+    fn count(&self, apps: &[DesktopApp], with_settings: bool) {
+        for row in &self.rows {
+            let all = row.category == AppCategory::All;
+            let n = apps.iter().filter(|a| if all { !a.is_setting() } else { a.category == row.category }).count();
+            row.button.set_visible(all || n > 0 && (with_settings || row.category != AppCategory::Settings));
+            row.count.set_text(&n.to_string());
+        }
+    }
+}
+
+fn side_button(icon: &str, name: &str) -> (gtk4::Button, gtk4::Box, gtk4::Label) {
+    let line = ui::hbox(10);
+    line.append(&ui::icon(icon, 16));
+    let label = ui::label(name, "p-text");
+    label.set_hexpand(true);
+    line.append(&label);
+    let button = gtk4::Button::new();
+    button.set_child(Some(&line));
+    button.set_tooltip_text(Some(name));
+    button.set_can_focus(false);
+    (button, line, label)
+}
+
+/// A button with text that opens a menu.
+fn menu_button(text: &str, tip: &str) -> (gtk4::Button, gtk4::Label) {
+    let line = ui::hbox(6);
+    let label = ui::label(text, "p-text");
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::None);
+    line.append(&label);
+    line.append(&ui::icon("pan-down-symbolic", 12));
+    let button = gtk4::Button::new();
+    button.add_css_class("launcher-menu");
+    button.set_child(Some(&line));
+    button.set_tooltip_text(Some(tip));
+    button.set_valign(gtk4::Align::Center);
+    (button, label)
 }
 
 impl Launcher {
@@ -89,27 +207,41 @@ impl Launcher {
         root.add_css_class("p-panel");
         root.append(&ui::grip());
 
-        let (head, detail) = ui::header("Aplicaciones", " ");
-        let sort = ui::icon_button("view-sort-ascending-symbolic", "Ordenar");
-        let view = ui::icon_button("view-list-icons-symbolic", "Cómo se ven (Ctrl + rueda)");
-        let center = ui::icon_button("zoom-fit-best-symbolic", "Volver al centro (otra vez: tamaño original)");
-        let settings = ui::icon_button("configure-symbolic", "Preferencias del sistema");
-        let power = ui::icon_button("system-shutdown-symbolic", "Apagar, reiniciar o cerrar sesión");
-        for b in [&sort, &view, &center, &settings, &power] {
-            head.append(b);
-        }
-        root.append(&head);
+        let mut side = Side::new();
+        let settings = side.action("configure-symbolic", "Preferencias", "Abre las Preferencias del sistema");
+        let power = side.action("system-shutdown-symbolic", "Apagar…", "Apagar, reiniciar, suspender o cerrar sesión");
+        let both = ui::hbox(8);
+        both.set_vexpand(true);
+        both.append(&side.root);
+        let main = ui::vbox(0);
+        main.set_hexpand(true);
+        both.append(&main);
+        root.append(&both);
 
         let search = gtk4::SearchEntry::new();
         search.add_css_class("p-search");
         search.set_placeholder_text(Some("Buscar apps, ajustes y archivos"));
         search.set_search_delay(60);
-        root.append(&search);
+        main.append(&search);
         let sum = gtk4::Button::with_label("");
         sum.add_css_class("launcher-sum");
         sum.set_tooltip_text(Some("Copiar el resultado"));
         sum.set_visible(false);
-        root.append(&sum);
+        main.append(&sum);
+
+        // What is below, and how it is seen
+        let head = ui::hbox(6);
+        head.add_css_class("launcher-head");
+        let title = ui::label("", "launcher-title");
+        let detail = ui::label("", "p-detail");
+        detail.set_hexpand(true);
+        let (sort, order) = menu_button("", "Cambiar el orden");
+        let (view, _) = menu_button("Vista", "Cómo se ven las apps (también con Ctrl y la rueda)");
+        head.append(&title);
+        head.append(&detail);
+        head.append(&sort);
+        head.append(&view);
+        main.append(&head);
 
         let popup = Popup::new(
             app,
@@ -121,8 +253,8 @@ impl Launcher {
                 slot: kwin::SLOT_LAUNCHER,
                 win_id: kwin::WIN_LAUNCHER,
                 glass: GlassPanelOptions::launcher(),
-                // The title, leaving the buttons on its right free
-                drag_zone: |x, y, w, _| y <= 22.0 || (y <= 66.0 && x <= w - 210.0),
+                // And the title, when there is room for it
+                drag_zone: |x, y, w, _| y <= 22.0 || (y <= 58.0 && x <= SIDE as f64 && w >= NARROW as f64),
                 strict_focus: false,
                 grab_keyboard: true,
                 quick: true,
@@ -140,7 +272,10 @@ impl Launcher {
             files: Rc::default(),
             turn: Arc::default(),
             category: Rc::new(Cell::new(AppCategory::All)),
-            tabs: ui::hbox(0),
+            side: Rc::new(side),
+            title,
+            order,
+            order_button: sort.clone(),
             columns: ui::hbox(10),
             searched: Rc::default(),
             walking: Rc::new(Cell::new(false)),
@@ -150,12 +285,14 @@ impl Launcher {
             let me = me.clone();
             sum.connect_clicked(move |_| me.copy_sum());
         }
-        me.tabs.append(&me.category_bar());
-        root.append(&sideways(&me.tabs));
+        for row in &me.side.rows {
+            let (me, category) = (me.clone(), row.category);
+            row.button.connect_clicked(move |_| me.pick(category));
+        }
         me.grid.set_actions(me.tile_actions());
         me.columns.add_css_class("launcher-columns");
-        root.append(&me.columns);
-        root.append(&me.grid.scroll);
+        main.append(&me.columns);
+        main.append(&me.grid.scroll);
 
         {
             let me = me.clone();
@@ -190,22 +327,6 @@ impl Launcher {
         }
         {
             let me = me.clone();
-            center.connect_clicked(move |_| {
-                {
-                    let mut s = me.state.borrow_mut();
-                    let c = &mut s.config;
-                    if c.launcher_x.take().is_none() && c.launcher_y.take().is_none() {
-                        c.launcher_size = None;
-                    }
-                    c.launcher_y = None;
-                    c.save();
-                }
-                me.apply_size();
-                me.popup.center();
-            });
-        }
-        {
-            let me = me.clone();
             settings.connect_clicked(move |_| {
                 me.hide();
                 let app = me.state.borrow().app_by_id("systemsettings.desktop").cloned();
@@ -218,8 +339,9 @@ impl Launcher {
         {
             let me = me.clone();
             power.connect_clicked(move |b| {
-                if let Some((x, y)) = me.below(b) {
-                    me.session_menu(x, y);
+                // Beside it: the drawer stays in sight
+                if let Some(r) = b.compute_bounds(&me.popup.win) {
+                    me.session_menu((r.x() + r.width()) as i32 + 6, (r.y() + r.height()) as i32 - 41);
                 }
             });
         }
@@ -278,7 +400,14 @@ impl Launcher {
             let (apply, least, st) = (me.clone(), me.clone(), state.clone());
             popup.make_resizable(Resizing {
                 smallest: Box::new(move || (least.smallest_width(), SMALLEST_HEIGHT)),
-                apply: Box::new(move |w, _| apply.fit_columns(w)),
+                apply: Box::new(move |w, _| {
+                    let before = apply.grid.columns();
+                    apply.fit_columns(w);
+                    // The most used ones are always one whole row
+                    if before != apply.grid.columns() && apply.grid.scroll.vadjustment().value() < 1.0 {
+                        apply.refresh(true);
+                    }
+                }),
                 done: Box::new(move |x, y, w, h| {
                     let mut s = st.borrow_mut();
                     (s.config.launcher_x, s.config.launcher_y) = (Some(x), Some(y));
@@ -356,7 +485,10 @@ impl Launcher {
 
     fn fit_columns(&self, w: i32) {
         let (_, width) = look(self.state.borrow().config.launcher_view);
-        self.grid.set_columns(((w - 32) / width).max(1) as usize);
+        let narrow = w < NARROW;
+        self.side.set_narrow(narrow);
+        let room = w - AROUND - if narrow { SIDE_NARROW } else { SIDE };
+        self.grid.set_columns((room / width).max(1) as usize);
     }
 
     pub fn toggle(&self) {
@@ -370,12 +502,7 @@ impl Launcher {
         }
         self.use_view();
         self.search.set_text("");
-        if self.category.get() != AppCategory::All {
-            // Left in "Juegos" last time, it would only search there
-            if let Some(all) = self.tabs.first_child().and_then(|bar| bar.first_child()).and_downcast::<gtk4::Button>() {
-                all.emit_clicked();
-            }
-        }
+        self.category.set(AppCategory::All);
         self.refresh(false);
         let saved = {
             let c = &self.state.borrow().config;
@@ -412,6 +539,32 @@ impl Launcher {
             self.search.grab_focus();
             self.search.set_position(-1);
         }
+    }
+
+    fn pick(&self, category: AppCategory) {
+        self.category.set(category);
+        // What was being looked for is over
+        self.search.set_text("");
+        self.refresh(false);
+        // The click took the keyboard: give it back, to keep typing
+        if self.popup.is_visible() {
+            self.search.grab_focus();
+        }
+    }
+
+    /// In the middle of the screen; if it was already there, also with its first size.
+    fn center(&self) {
+        {
+            let mut s = self.state.borrow_mut();
+            let c = &mut s.config;
+            if c.launcher_x.take().is_none() && c.launcher_y.take().is_none() {
+                c.launcher_size = None;
+            }
+            c.launcher_y = None;
+            c.save();
+        }
+        self.apply_size();
+        self.popup.center();
     }
 
     /// Another order; the same one again turns it around.
@@ -488,88 +641,123 @@ impl Launcher {
         if let Some(r) = &sum {
             self.sum.set_label(&format!("= {r}"));
         }
+        // It looks everywhere: what is not here may be in another category
+        if searching {
+            self.category.set(AppCategory::All);
+        }
         let category = self.category.get();
         let s = self.state.borrow();
-        let (sort, reversed) = (s.config.launcher_sort, s.config.launcher_reversed);
-        let uses = if sort == LauncherSort::Used { crate::app_facts::uses() } else { Default::default() };
         let apps = &s.apps;
+        let reversed = s.config.launcher_reversed;
+        let details = self.grid.look().shape == Shape::Details;
+        // The pages of the settings do not have a size, a date or a category
+        let settings = category == AppCategory::Settings;
+        let sort = if settings { LauncherSort::Name } else { s.config.launcher_sort };
+        let uses = if searching { Default::default() } else { crate::app_facts::uses() };
         let mut list = search(apps, &query);
-        if !s.config.launcher_settings || (category == AppCategory::All && !searching) {
+        list.retain(|(_, i)| match category {
             // Between the applications there are too many: they have their own category
-            list.retain(|(_, i)| !apps[*i].is_setting());
-        }
-        let mut elsewhere = false;
-        if category != AppCategory::All {
-            // What is being looked for may be in another category: better there than nowhere
-            elsewhere = searching && !list.is_empty() && !list.iter().any(|(_, i)| apps[*i].category == category);
-            if !elsewhere {
-                list.retain(|(_, i)| apps[*i].category == category);
-            }
-        }
+            AppCategory::All => !apps[*i].is_setting() || searching && s.config.launcher_settings,
+            other => apps[*i].category == other,
+        });
+        let times = |id: &str| uses.get(id).map_or((0, 0), |u| (u.times, u.last));
         list.sort_by(|(score_a, a), (score_b, b)| {
             let (a, b) = (&apps[*a], &apps[*b]);
             let by_name = || a.name_lower.cmp(&b.name_lower);
-            // The closest first; the order chosen for the grid only settles ties, after the pinned ones
-            let closest = if searching {
-                score_b.cmp(score_a).then_with(|| s.is_pinned(&b.id).cmp(&s.is_pinned(&a.id)))
-            } else {
-                Ordering::Equal
-            };
-            closest.then_with(|| a.is_setting().cmp(&b.is_setting())).then_with(|| {
-                let turn = |o: Ordering| if reversed { o.reverse() } else { o };
-                match sort {
-                    LauncherSort::Name => turn(by_name()),
-                    LauncherSort::Recent => turn(b.modified_secs.cmp(&a.modified_secs)).then_with(by_name),
-                    LauncherSort::Size => match (crate::app_facts::size(&a.id), crate::app_facts::size(&b.id)) {
-                        (Some(a), Some(b)) => turn(b.cmp(&a)),
-                        // The unknown ones, at the end in both directions
-                        (a, b) => a.is_none().cmp(&b.is_none()),
-                    }
-                    .then_with(by_name),
-                    LauncherSort::Used => {
-                        let of = |id: &str| uses.get(id).map_or((0, 0), |u| (u.times, u.last));
-                        turn(of(&b.id).cmp(&of(&a.id))).then_with(by_name)
-                    }
-                    LauncherSort::Category => turn(a.category.short_label().cmp(b.category.short_label())).then_with(by_name),
+            if searching {
+                // The closest first, and the pinned ones between two alike
+                let pinned = || s.is_pinned(&b.id).cmp(&s.is_pinned(&a.id));
+                return score_b.cmp(score_a).then_with(pinned).then_with(|| a.is_setting().cmp(&b.is_setting())).then_with(by_name);
+            }
+            let turn = |o: Ordering| if reversed { o.reverse() } else { o };
+            match sort {
+                LauncherSort::Name => turn(by_name()),
+                LauncherSort::Recent => turn(b.modified_secs.cmp(&a.modified_secs)).then_with(by_name),
+                LauncherSort::Size => match (crate::app_facts::size(&a.id), crate::app_facts::size(&b.id)) {
+                    (Some(a), Some(b)) => turn(b.cmp(&a)),
+                    // The unknown ones, at the end in both directions
+                    (a, b) => a.is_none().cmp(&b.is_none()),
                 }
-            })
+                .then_with(by_name),
+                LauncherSort::Used => turn(times(&b.id).cmp(&times(&a.id))).then_with(by_name),
+                LauncherSort::Category => turn(a.category.short_label().cmp(b.category.short_label())).then_with(by_name),
+            }
         });
-        let mut list: Vec<Shown> = list.into_iter().map(|(_, i)| Shown::App(i)).collect();
-        let look_for_files = searching && category == AppCategory::All && s.config.launcher_files;
+        let list: Vec<usize> = list.into_iter().map(|(_, i)| i).collect();
+        let found = list.len();
+        let mut parts: Vec<Section> = Vec::new();
+        let mut all: Vec<Shown> = Vec::new();
+        if searching {
+            let setting_first = list.first().is_some_and(|i| apps[*i].is_setting());
+            // The kind of the closest one goes first: it is what Enter opens
+            for settings in [setting_first, !setting_first] {
+                let before = all.len();
+                all.extend(list.iter().filter(|i| apps[**i].is_setting() == settings).map(|i| Shown::App(*i)));
+                let title = if settings { "Ajustes del sistema" } else { "Aplicaciones" };
+                parts.push(Section { title: title.into(), count: all.len() - before });
+            }
+        } else {
+            if category == AppCategory::All && sort != LauncherSort::Used {
+                let row = if self.grid.look().shape == Shape::Icons { self.grid.columns() } else { 5 };
+                let mut most: Vec<usize> = list.iter().copied().filter(|i| times(&apps[*i].id).0 > 0).collect();
+                most.sort_by_key(|i| Reverse(times(&apps[*i].id)));
+                most.truncate(row);
+                if most.len() >= row.min(4) {
+                    parts.push(Section { title: "Las que más usas".into(), count: most.len() });
+                    all.extend(most.into_iter().map(Shown::App));
+                }
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let name = |i: &usize| landmark(&apps[*i], sort, now, times(&apps[*i].id).0);
+            let mut groups = if sort == LauncherSort::Name && found <= LETTERS_FROM {
+                vec![Section { title: String::new(), count: found }]
+            } else {
+                group(list.iter().map(name), if sort == LauncherSort::Name { LETTERS_WITH } else { 0 })
+            };
+            if let [only] = groups.as_mut_slice() {
+                only.title = if parts.is_empty() { String::new() } else { "Todas".into() };
+            }
+            parts.append(&mut groups);
+            all.extend(list.into_iter().map(Shown::App));
+            self.side.count(apps, s.config.launcher_settings);
+        }
+        let look_for_files = searching && s.config.launcher_files;
         drop(s);
-        let apps_found = list.len();
         if !rebuild {
             // The ones of the last search that still fit stay until the new ones come
             self.files.borrow_mut().retain(|f| look_for_files && crate::recents::fits(&query, f));
             self.look_for_files(look_for_files.then(|| query.clone()));
         }
-        list.extend(self.files.borrow().iter().cloned().map(Shown::File));
-        let details = self.grid.look().shape == Shape::Details;
+        let files = self.files.borrow().len();
+        all.extend(self.files.borrow().iter().cloned().map(Shown::File));
+        parts.push(Section { title: "Archivos y carpetas".into(), count: files });
+        parts.retain(|p| p.count > 0);
+
+        self.side.mark(category);
+        self.title.set_text(if searching { "Resultados" } else { category.section_label() });
+        let by = LauncherSort::ALL.iter().find(|(by, _)| *by == sort).map_or("", |(_, name)| name);
+        self.order.set_text(&format!("Orden: {}", by.to_lowercase()));
+        // A search has its own order, and these pages too
+        self.order_button.set_visible(!searching && !settings);
+        self.columns.set_visible(details && !searching && !settings);
         if details {
             self.fill_columns(sort, reversed);
         }
         if details || sort == LauncherSort::Size {
             self.find_sizes();
         }
-        self.detail.set_text(&match list.len() {
+        self.detail.set_text(&match found + files {
             0 if sum.is_some() => "Enter copia el resultado".to_string(),
             0 => "Nada coincide".to_string(),
-            n if elsewhere => format!("Nada en {} · {n} en otras categorías", category.short_label()),
-            n if !searching && category == AppCategory::All => format!("{n} instaladas"),
-            n if n > apps_found => {
-                let of = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-                format!("{} y {}", of(apps_found, "app", "apps"), of(n - apps_found, "archivo", "archivos"))
-            }
-            1 => "1 resultado".into(),
-            n => format!("{n} resultados"),
+            n if searching => format!("{n} · Enter abre el primero"),
+            _ => String::new(),
         });
         self.walking.set(false);
-        if !rebuild && *self.shown.borrow() == list {
+        if !rebuild && *self.shown.borrow() == all && self.grid.shows(&parts) {
             self.grid.to_top();
         } else {
-            let count = list.len();
-            *self.shown.borrow_mut() = list;
-            self.grid.set_count(count);
+            *self.shown.borrow_mut() = all;
+            self.grid.set_sections(parts);
         }
         // What Enter would open
         self.grid.select(searching.then_some(0));
@@ -607,25 +795,6 @@ impl Launcher {
         self.detail.set_text("Resultado copiado");
     }
 
-    fn category_bar(&self) -> gtk4::Box {
-        let with_settings = self.state.borrow().config.launcher_settings;
-        let shown: Vec<_> = AppCategory::FILTER_ALL.into_iter().filter(|c| with_settings || *c != AppCategory::Settings).collect();
-        let names: Vec<_> = shown.iter().map(|c| ("", c.short_label())).collect();
-        let me = self.clone();
-        let bar = ui::choices(&names, 0, move |i| {
-            me.category.set(shown[i]);
-            me.refresh(false);
-            // The click took the keyboard: give it back, to keep typing
-            if me.popup.is_visible() {
-                me.search.grab_focus();
-                me.search.set_position(-1);
-            }
-        });
-        bar.set_homogeneous(false);
-        bar.add_css_class("p-tabs");
-        bar
-    }
-
     fn tile_actions(&self) -> TileActions {
         let (fill, open, options) = (self.clone(), self.clone(), self.clone());
         TileActions {
@@ -641,11 +810,6 @@ impl Launcher {
                 crate::icons::set_icon(&tile.icon, &app.icon, fill.grid.look().icon);
                 tile.name.set_text(&app.name);
                 let pinned = state.is_pinned(&app.id);
-                if pinned {
-                    tile.root.add_css_class("p-tile-pinned");
-                } else {
-                    tile.root.remove_css_class("p-tile-pinned");
-                }
                 let detail = if app.is_setting() {
                     "Ajustes del sistema".to_string()
                 } else {
@@ -687,7 +851,6 @@ impl Launcher {
         crate::icons::set_icon(&tile.icon, &crate::recents::icon_of(path), self.grid.look().icon);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         tile.name.set_text(&name);
-        tile.root.remove_css_class("p-tile-pinned");
         let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         tile.root.set_tooltip_text(Some(&format!("{name}\n{folder}")));
         if tile.facts.is_empty() {
@@ -768,14 +931,6 @@ impl Launcher {
         let me = self.clone();
         entries.push(ContextMenuEntry::Separator);
         entries.push(choice(reversed, "Al revés", move || me.change(|c| c.launcher_reversed = !reversed)));
-        let shown = self.state.borrow().config.launcher_settings;
-        let me = self.clone();
-        entries.push(choice(shown, "Incluir los ajustes del sistema", move || {
-            me.category.set(AppCategory::All);
-            me.change(|c| c.launcher_settings = !shown);
-            ui::clear(&me.tabs);
-            me.tabs.append(&me.category_bar());
-        }));
         self.menu.show_at(x, y, false, entries);
     }
 
@@ -789,6 +944,9 @@ impl Launcher {
             let me = self.clone();
             entries.push(choice(view == current, name, move || me.change(|c| c.launcher_view = view)));
         }
+        let me = self.clone();
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(choice(false, "Volver al centro", move || me.center()));
         self.menu.show_at(x, y, false, entries);
     }
 
@@ -846,7 +1004,8 @@ impl Launcher {
         self.menu.show_at(x, y, false, entries);
     }
 
-    /// Every option asks for confirmation in the same place.
+    /// Every option asks for confirmation in the same place. `y` is where the menu ends, with room
+    /// below for the confirmation of the last one.
     fn session_menu(&self, x: i32, y: i32) {
         const OPTIONS: [(&str, &str, &str, &str); 3] = [
             ("poweroff", "system-shutdown-symbolic", "Apagar", "¿Apagar el equipo?"),
@@ -903,32 +1062,54 @@ impl Launcher {
                     ];
                     // One row lower per option: "Cancelar" ends up under the pointer, so a double
                     // click never confirms
-                    me.menu.show_at(x, y + (first + row as i32) * 41, false, confirm);
+                    me.menu.show_at(x, me.menu.top() + (first + row as i32) * 41, false, confirm);
                 }),
             });
         }
-        self.menu.show_at(x, y, false, entries);
+        self.menu.show_at(x, y, true, entries);
     }
 }
 
-/// Lets a row be narrower than its content: the wheel moves it sideways.
-fn sideways(row: &gtk4::Box) -> gtk4::ScrolledWindow {
-    let view = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::External)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .child(row)
-        .build();
-    view.add_css_class("p-scroll");
-    let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
-    wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    let bar = view.hadjustment();
-    wheel.connect_scroll(move |wheel, dx, dy| {
-        let step = if wheel.unit() == gdk::ScrollUnit::Surface { 1.0 } else { 60.0 };
-        bar.set_value(bar.value() + (dx + dy) * step);
-        glib::Propagation::Stop
-    });
-    view.add_controller(wheel);
-    view
+/// What is written above an application and the ones like it, in this order.
+fn landmark(app: &DesktopApp, sort: LauncherSort, now: u64, times: u32) -> String {
+    const DAY: u64 = 24 * 3600;
+    const MB: u64 = 1_000_000;
+    let text = match sort {
+        LauncherSort::Name => return initial(&app.name_lower),
+        LauncherSort::Category => app.category.section_label(),
+        LauncherSort::Used if times > 0 => "Las que más usas",
+        LauncherSort::Used => "Sin abrir todavía",
+        LauncherSort::Recent => match now.saturating_sub(app.modified_secs) / DAY {
+            0 => "Último día",
+            1..=6 => "Última semana",
+            7..=30 => "Último mes",
+            31..=364 => "Último año",
+            _ => "Hace más de un año",
+        },
+        LauncherSort::Size => match crate::app_facts::size(&app.id).map(|b| b / MB) {
+            None => "Sin tamaño conocido",
+            Some(1000..) => "Más de 1 GB",
+            Some(100..) => "De 100 MB a 1 GB",
+            Some(10..) => "De 10 a 100 MB",
+            Some(_) => "Menos de 10 MB",
+        },
+    };
+    text.into()
+}
+
+/// The letter under which a name is looked for.
+fn initial(name: &str) -> String {
+    let c = name.chars().next().unwrap_or('#');
+    let plain = match c {
+        'á' | 'à' | 'ä' | 'â' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        c if c.is_alphabetic() => c,
+        _ => '#',
+    };
+    plain.to_uppercase().to_string()
 }
 
 /// An option of a menu, with a mark if it is the one in use.
@@ -946,5 +1127,15 @@ fn header(icon: &str, title: &str, detail: Option<&str>) -> ContextMenuEntry {
         icon: icon.into(),
         title: title.into(),
         subtitle: detail.map(Into::into),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_of_the_names() {
+        assert_eq!(["ñandú", "élite", "7-zip", "", "krita"].map(initial), ["Ñ", "E", "#", "#", "K"]);
     }
 }

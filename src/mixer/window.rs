@@ -761,14 +761,12 @@ impl Hands for MyHands {
 
     fn plugged(&self, from: &Node, to: &Node, old: Option<&Cable>) {
         let Some(me) = self.0.upgrade() else { return };
-        graph::run(World::now().connect(from, to).unwrap_or_default());
-        if let Some(old) = old {
-            // It may be another copy now, in the same place
-            let w = World::now();
-            let there = w.cables().into_iter().find(|c| c.from == old.from && c.to == old.to);
-            graph::run(there.map(|c| w.disconnect(&c)).unwrap_or_default());
-        }
-        me.fill();
+        let w = World::now();
+        let steps = match old {
+            Some(old) => w.replace(old, from, to),
+            None => w.connect(from, to),
+        };
+        me.run(steps.unwrap_or_default());
     }
 
     fn unplugged(&self, cable: &Cable) {

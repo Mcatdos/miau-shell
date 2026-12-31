@@ -28,7 +28,6 @@ const SETTINGS_CATEGORY: &str = "x-miau-settings";
 impl AppCategory {
     pub const FILTER_ALL: [AppCategory; 10] = [
         AppCategory::All,
-        AppCategory::Settings,
         AppCategory::Internet,
         AppCategory::Graphics,
         AppCategory::Multimedia,
@@ -37,6 +36,7 @@ impl AppCategory {
         AppCategory::Office,
         AppCategory::System,
         AppCategory::Other,
+        AppCategory::Settings,
     ];
 
     pub const GROUPS: [AppCategory; 8] = [
@@ -62,6 +62,21 @@ impl AppCategory {
             AppCategory::System => "Sistema",
             AppCategory::Other => "Otras",
             AppCategory::Settings => "Ajustes",
+        }
+    }
+
+    pub fn icon(&self) -> &'static str {
+        match self {
+            AppCategory::All => "view-app-grid-symbolic",
+            AppCategory::Internet => "applications-internet-symbolic",
+            AppCategory::Graphics => "applications-graphics-symbolic",
+            AppCategory::Multimedia => "applications-multimedia-symbolic",
+            AppCategory::Games => "applications-games-symbolic",
+            AppCategory::Development => "applications-development-symbolic",
+            AppCategory::Office => "applications-office-symbolic",
+            AppCategory::System => "applications-system-symbolic",
+            AppCategory::Other => "applications-other-symbolic",
+            AppCategory::Settings => "view-list-details-symbolic",
         }
     }
 

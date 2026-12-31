@@ -609,7 +609,8 @@ pub struct ShellConfig {
     /// Icons go to the closest cell when they are let go.
     #[serde(default)]
     pub desktop_snap: bool,
-    #[serde(default)]
+    /// With another name since 0.44: before, the order that had been chosen was not written anywhere.
+    #[serde(default, rename = "launcher_order")]
     pub launcher_sort: LauncherSort,
     /// From the last to the first.
     #[serde(default)]

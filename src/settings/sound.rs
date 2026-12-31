@@ -32,6 +32,7 @@ pub fn fill(sheet: &Sheet) {
         device(ui, &g, d, Side::In);
     }
     listening(sheet, &sources);
+    when_unplugged(sheet);
 }
 
 impl Settings {
@@ -181,4 +182,9 @@ fn mixer_row(sheet: &Sheet) {
     let g = sheet.group("Mezclador");
     let detail = "Conecta con cables cada app con varias salidas, y varios micrófonos con cada app, cada uno con su volumen";
     g.button("Tablero de cables", detail, "Abrir", |_| crate::quick_panel::open_mixer());
+}
+
+fn when_unplugged(sheet: &Sheet) {
+    let g = sheet.group("Al desconectar una salida");
+    g.toggle("Pausar los videos y la música", "Apagado, siguen sonando en la salida que quede", audio_home::pauses(), |_, on| audio_home::set_pauses(on));
 }

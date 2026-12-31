@@ -416,6 +416,10 @@ impl Popup {
         Bounds { x, y, w: w as f64, h: h as f64 }
     }
 
+    pub fn top(&self) -> i32 {
+        self.bubble.pos().1 as i32
+    }
+
     fn take_size(&self, b: Bounds, how: &Resizing) {
         (how.apply)(b.w as i32, b.h as i32);
         self.size.set(Some((b.w as i32, b.h as i32)));

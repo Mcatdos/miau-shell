@@ -50,6 +50,7 @@ mod sys_control;
 mod taskbar;
 mod theme;
 mod tile_grid;
+mod tile_rows;
 mod tools;
 mod tray;
 mod tv;

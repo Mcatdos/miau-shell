@@ -227,6 +227,11 @@ impl GlassContextMenu {
         self.popup.open_at(screen_x, screen_y, anchor_above);
     }
 
+    /// Where it starts.
+    pub fn top(&self) -> i32 {
+        self.popup.top()
+    }
+
     pub fn is_visible(&self) -> bool {
         self.popup.is_visible()
     }

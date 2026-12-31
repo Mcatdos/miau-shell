@@ -5,6 +5,9 @@
 //! of PipeWire (`module-null-sink`, and one `module-loopback` for each copy), so they go on working if the
 //! shell is not there. `plan` compares what there is with what there should be; it is asked every time that
 //! something changes in the sound, from `audio_home`.
+//!
+//! A device that disappears with a program in it may stop that program (browsers pause their videos): ours
+//! are not taken away until nobody is in them.
 
 mod board;
 mod graph;
@@ -19,11 +22,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Name of the copies as programs, to leave them out of recordings.
 pub const COPIES: &str = "miau-shell mezclador";
 const OUT: &str = "miau_out_";
 const IN: &str = "miau_in_";
+/// What a program has to leave a device of ours that is going to disappear.
+const LEAVE: Duration = Duration::from_secs(3);
+/// What a copy takes to be heard.
+const START: Duration = Duration::from_millis(120);
 /// Property that says which copy it is.
 const LEG: &str = "miau.leg";
 
@@ -99,6 +107,8 @@ struct State {
     buses: Vec<Bus>,
     /// Number of each copy as a stream, to change its volume at once.
     copies: HashMap<String, u32>,
+    /// Devices that are not wanted any more, with somebody still in them, and since when.
+    leaving: HashMap<String, Instant>,
     loaded: bool,
 }
 
@@ -274,9 +284,22 @@ struct Copy {
     muted: bool,
 }
 
-/// What is missing and what is left over. A copy waits until its channel is there: `devices` are the ones
-/// that exist, `.monitor` included.
-fn plan(buses: &[Bus], modules: &[Module], devices: &[String], copies: &[Copy]) -> Vec<Act> {
+/// What there is in the sound, as `plan` needs it.
+#[derive(Default)]
+struct Scene<'a> {
+    modules: &'a [Module],
+    /// The ones that exist, `.monitor` included.
+    devices: &'a [String],
+    copies: &'a [Copy],
+    /// Devices of ours with programs in them: they cannot go now.
+    busy: &'a [String],
+    /// Where a program sounds and listens when none of its own devices is there.
+    usual: [&'a str; 2],
+}
+
+/// What is missing and what is left over.
+fn plan(buses: &[Bus], scene: &Scene) -> Vec<Act> {
+    let Scene { modules, devices, copies, busy, usual } = scene;
     let mut acts = Vec::new();
     let mut wanted: HashMap<String, (&'static str, String)> = HashMap::new();
     let there = |d: &str| devices.iter().any(|x| x == d);
@@ -284,25 +307,41 @@ fn plan(buses: &[Bus], modules: &[Module], devices: &[String], copies: &[Copy]) 
         let node = b.node();
         wanted.insert(node.clone(), ("module-null-sink", b.null_sink()));
         for l in &b.legs {
-            if there(&node) && there(&l.device) {
+            if there(&l.device) || buses.iter().any(|b| b.node() == l.device.trim_end_matches(".monitor")) {
                 wanted.insert(format!("{node}/{}", l.device), ("module-loopback", b.copy(&l.device)));
             }
         }
+        // Like any other program, it does not become silent because something was unplugged
+        let usual = usual[usize::from(b.side == Side::In)];
+        let lost = b.own.is_some() && b.legs.iter().any(|l| !l.muted) && !b.legs.iter().any(|l| there(&l.device));
+        if lost && there(usual) && usual != node {
+            wanted.insert(format!("{node}/{usual}"), ("module-loopback", b.copy(usual)));
+        }
     }
+    let is_busy = |what: &str| {
+        let node = what.split('/').next().unwrap_or_default();
+        // One that goes, with its copies; or one that is only called something else now
+        busy.iter().any(|b| b == node) && (what == node || !buses.iter().any(|b| b.node() == node))
+    };
+    let mut leftovers = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
-    for m in modules {
+    for m in modules.iter() {
         let same = wanted.get(&m.what).is_some_and(|(_, args)| words(args) == words(&m.args));
-        if same && !kept.contains(&m.what.as_str()) {
+        if (same || is_busy(&m.what)) && !kept.contains(&m.what.as_str()) {
             kept.push(&m.what);
-        } else {
+        } else if wanted.contains_key(&m.what) {
+            // It goes before the one that takes its place
             acts.push(Act::Unload(m.id.clone()));
+        } else {
+            leftovers.push(Act::Unload(m.id.clone()));
         }
     }
     let mut missing: Vec<_> = wanted.iter().filter(|(what, _)| !kept.contains(&what.as_str())).collect();
     // The channels first
     missing.sort_by_key(|(what, _)| (what.contains('/'), what.as_str()));
     acts.extend(missing.into_iter().map(|(_, (module, args))| Act::Load(module, args.clone())));
-    for c in copies {
+    acts.extend(leftovers);
+    for c in *copies {
         let leg = buses.iter().find_map(|b| b.leg(c.what.strip_prefix(&b.node())?.strip_prefix('/')?));
         if let Some(leg) = leg {
             if leg.volume != c.volume {
@@ -336,15 +375,51 @@ fn module(line: &str) -> Option<Module> {
     Some(Module { id: id.into(), what, args: args.trim().into() })
 }
 
-/// Puts the sound as the user wants it, given `pactl list`. Says whether there was something to do.
-pub fn settle(all: &Value) -> bool {
+/// What `settle` has done.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Settled {
+    pub changed: bool,
+    /// There is a new device: programs should wait for its copies before going into it.
+    pub new_device: bool,
+}
+
+/// Devices of ours with somebody in them, besides our own copies.
+fn occupied(all: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    for (devices, streams, place) in [("sinks", "sink_inputs", "sink"), ("sources", "source_outputs", "source")] {
+        let list = |k: &str| all[k].as_array().into_iter().flatten();
+        for s in list(streams).filter(|s| !is_copy(&s["properties"])) {
+            let device = list(devices).find(|d| d["index"].is_u64() && d["index"] == s[place]);
+            let name = device.and_then(|d| d["name"].as_str()).unwrap_or_default();
+            if is_ours(name) && !name.ends_with(".monitor") && !found.iter().any(|f| f == name) {
+                found.push(name.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Puts the sound as the user wants it, given `pactl list` and the main output and input.
+pub fn settle(all: &Value, usual: [&str; 2]) -> Settled {
     let list = |k: &str| all[k].as_array().into_iter().flatten();
     let name = |v: &Value| v["name"].as_str().unwrap_or_default().to_string();
     let devices: Vec<String> = list("sinks").chain(list("sources")).map(name).collect();
     let buses = state().buses.clone();
     if buses.is_empty() && !devices.iter().any(|d| is_ours(d)) {
-        return false;
+        return Settled::default();
     }
+    let mut busy = occupied(all);
+    let waiting = {
+        let mut s = state();
+        let gone = |node: &String| !buses.iter().any(|b| b.node() == *node);
+        s.leaving.retain(|node, _| busy.contains(node) && gone(node));
+        for node in busy.iter().filter(|n| gone(n)) {
+            s.leaving.entry(node.clone()).or_insert_with(Instant::now);
+        }
+        // Some programs refuse to be moved
+        busy.retain(|node| s.leaving.get(node).is_none_or(|since| since.elapsed() < LEAVE));
+        busy.iter().any(gone)
+    };
     let mut copies = Vec::new();
     for s in list("sink_inputs") {
         let Some((bus, device)) = s["properties"][LEG].as_str().and_then(|l| l.split_once('/')) else { continue };
@@ -357,10 +432,17 @@ pub fn settle(all: &Value) -> bool {
         });
     }
     state().copies = copies.iter().map(|c| (c.what.clone(), c.number)).collect();
-    let Some(text) = pactl(&["list", "modules", "short"]) else { return false };
+    let Some(text) = pactl(&["list", "modules", "short"]) else { return Settled::default() };
     let modules: Vec<Module> = text.lines().filter_map(module).collect();
-    let acts = plan(&buses, &modules, &devices, &copies);
+    let acts = plan(&buses, &Scene { modules: &modules, devices: &devices, copies: &copies, busy: &busy, usual });
+    let mut starting = false;
     for act in &acts {
+        if starting && matches!(act, Act::Unload(_)) {
+            // The new copy sounds before the old one goes
+            std::thread::sleep(START);
+            starting = false;
+        }
+        starting |= matches!(act, Act::Load("module-loopback", _));
         match act {
             Act::Unload(id) => pactl(&["unload-module", id]),
             Act::Load(module, args) => pactl(&["load-module", module, args]),
@@ -368,7 +450,17 @@ pub fn settle(all: &Value) -> bool {
             Act::Mute(n, on) => pactl(&["set-sink-input-mute", &n.to_string(), if *on { "1" } else { "0" }]),
         };
     }
-    acts.iter().any(|a| matches!(a, Act::Load(..) | Act::Unload(_)))
+    Settled {
+        changed: waiting || acts.iter().any(|a| matches!(a, Act::Load(..) | Act::Unload(_))),
+        new_device: acts.iter().any(|a| matches!(a, Act::Load("module-null-sink", _))),
+    }
+}
+
+/// Takes away the hidden channels that are not needed, of programs that are silent now.
+pub fn tidy() {
+    if state().buses.iter().any(|b| b.own.is_some() && b.legs.len() == 1) {
+        graph::run(graph::World::now().spare_ones());
+    }
 }
 
 fn pactl(args: &[&str]) -> Option<String> {
@@ -397,21 +489,65 @@ mod tests {
     #[test]
     fn it_ends_with_nothing_to_do() {
         let buses = [bus("1", Side::Out, &["phones", "speakers"]), bus("2", Side::In, &["mic", "phones.monitor"])];
-        let mut there: Vec<String> = ["phones", "phones.monitor", "mic"].map(String::from).to_vec();
-        let first = plan(&buses, &[], &there, &[]);
-        assert_eq!(first.len(), 2, "the copies wait for their channel: {first:?}");
-        there.extend(["miau_out_1".into(), "miau_in_2".into()]);
-        let mut modules = done(&first);
-        let second = plan(&buses, &modules, &there, &[]);
-        // The speakers are not connected
-        assert_eq!(second.len(), 3, "{second:?}");
-        modules.extend(done(&second));
+        let there: Vec<String> = ["phones", "phones.monitor", "mic"].map(String::from).to_vec();
+        let first = plan(&buses, &Scene { devices: &there, ..Scene::default() });
+        // The speakers are not connected. The channels, before their copies
+        assert_eq!(first.len(), 5, "{first:?}");
+        assert!(first.iter().take(2).all(|a| matches!(a, Act::Load("module-null-sink", _))), "{first:?}");
+        let modules = done(&first);
         assert_eq!(modules[2].what.split('/').count(), 2);
-        assert!(plan(&buses, &modules, &there, &[]).is_empty());
+        let scene = Scene { modules: &modules, devices: &there, ..Scene::default() };
+        assert!(plan(&buses, &scene).is_empty());
         // One out, and one channel less
         let fewer = [bus("1", Side::Out, &["phones"])];
-        let acts = plan(&fewer, &modules, &there, &[]);
+        let acts = plan(&fewer, &scene);
         assert!(acts.len() == 3 && acts.iter().all(|a| matches!(a, Act::Unload(_))), "{acts:?}");
+    }
+
+    #[test]
+    fn nothing_goes_with_a_program_in_it() {
+        let there: Vec<String> = ["phones", "speakers"].map(String::from).to_vec();
+        let mut one = bus("1", Side::Out, &["phones", "speakers"]);
+        let modules = done(&plan(&[one.clone()], &Scene { devices: &there, ..Scene::default() }));
+        let busy = ["miau_out_1".to_string()];
+        let full = Scene { modules: &modules, devices: &there, busy: &busy, ..Scene::default() };
+        let empty = Scene { modules: &modules, devices: &there, ..Scene::default() };
+        // Deleted: it waits, with its copies
+        assert!(plan(&[], &full).is_empty());
+        assert_eq!(plan(&[], &empty).len(), 3);
+        // Another name: the same
+        one.name = "Otro".into();
+        assert!(plan(&[one.clone()], &full).is_empty());
+        assert_eq!(plan(&[one.clone()], &empty).len(), 2);
+        // But a cable goes at once, and only it
+        one.legs.remove(0);
+        assert_eq!(plan(&[one], &full).len(), 1);
+    }
+
+    #[test]
+    fn a_program_without_its_devices_goes_on() {
+        let mut one = Bus { own: Some("juego".into()), ..bus("1", Side::Out, &["phones", "tv"]) };
+        let there = |all: &[&str]| all.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        let loads = |one: &Bus, modules: &[Module], devices: &[String]| plan(&[one.clone()], &Scene { modules, devices, usual: ["speakers", "mic"], ..Scene::default() });
+        let modules = done(&loads(&one, &[], &there(&["speakers", "mic"])));
+        assert_eq!(modules.iter().map(|m| m.what.as_str()).collect::<Vec<_>>(), ["miau_out_1", "miau_out_1/speakers"]);
+        // One comes back: it sounds there before it stops here
+        let acts = loads(&one, &modules, &there(&["speakers", "mic", "tv"]));
+        assert!(matches!(acts.as_slice(), [Act::Load(..), Act::Unload(_)]), "{acts:?}");
+        // The user wants silence
+        one.legs.iter_mut().for_each(|l| l.muted = true);
+        assert_eq!(done(&loads(&one, &[], &there(&["speakers"]))).len(), 1);
+    }
+
+    #[test]
+    fn who_is_in_our_devices() {
+        let all = serde_json::json!({
+            "sinks": [{"index": 1, "name": "miau_out_1"}, {"index": 2, "name": "phones"}],
+            "sources": [{"index": 3, "name": "miau_out_1.monitor"}, {"index": 4, "name": "miau_in_2"}],
+            "sink_inputs": [{"sink": 1, "properties": {}}, {"sink": 2, "properties": {}}],
+            "source_outputs": [{"source": 3, "properties": {}}, {"source": 4, "properties": {LEG: "2/x"}}],
+        });
+        assert_eq!(occupied(&all), ["miau_out_1"]);
     }
 
     #[test]
@@ -419,7 +555,7 @@ mod tests {
         let mut b = bus("1", Side::Out, &["phones"]);
         b.legs[0].volume = 40;
         let copy = |volume| [Copy { number: 7, what: "miau_out_1/phones".into(), volume, muted: false }];
-        let volumes = |volume| plan(&[b.clone()], &[], &[], &copy(volume)).into_iter().filter(|a| matches!(a, Act::Volume(..))).collect::<Vec<_>>();
+        let volumes = |volume| plan(&[b.clone()], &Scene { copies: &copy(volume), ..Scene::default() }).into_iter().filter(|a| matches!(a, Act::Volume(..))).collect::<Vec<_>>();
         assert_eq!(volumes(100), [Act::Volume(7, 40)]);
         assert!(volumes(40).is_empty());
     }

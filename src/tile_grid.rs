@@ -1,6 +1,7 @@
 //! Scrolling grid of applications. Only the tiles in sight exist, and they are reused while scrolling:
 //! `gtk4::GridView` keeps thirty rows of them alive and places every one again in each frame.
 
+use crate::tile_rows::{Rows, Section};
 use crate::ui;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -9,18 +10,18 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Rows kept ready beyond each end of what is seen.
-const SPARE_ROWS: usize = 1;
+const SPARE_ROWS: i32 = 1;
 
 mod imp {
     use super::*;
 
-    /// Places its tiles; it asks for the height of all the rows, also of those without tiles.
+    /// Places its tiles and the titles of the sections; it asks for the height of all the rows, also of those
+    /// without tiles.
     #[derive(Default)]
     pub struct TileCanvas {
         pub tiles: RefCell<Vec<Rc<Tile>>>,
-        pub columns: Cell<usize>,
-        pub row_height: Cell<i32>,
-        pub count: Cell<usize>,
+        pub heads: RefCell<Vec<gtk4::Label>>,
+        pub rows: RefCell<Rows>,
     }
 
     #[glib::object_subclass]
@@ -35,31 +36,39 @@ mod imp {
             for tile in self.tiles.take() {
                 tile.root.unparent();
             }
+            for head in self.heads.take() {
+                head.unparent();
+            }
         }
     }
 
     impl WidgetImpl for TileCanvas {
         fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             let size = match orientation {
-                gtk4::Orientation::Vertical => {
-                    self.count.get().div_ceil(self.columns.get().max(1)) as i32 * self.row_height.get()
-                }
+                gtk4::Orientation::Vertical => self.rows.borrow().height(),
                 _ => 0,
             };
             (size, size, -1, -1)
         }
 
         fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
-            let columns = self.columns.get().max(1);
-            let (w, h) = (width / columns as i32, self.row_height.get());
+            let rows = self.rows.borrow();
+            let columns = rows.columns.max(1);
+            let (w, h) = (width / columns as i32, rows.row);
             // What does not divide evenly stays on both sides
             let left = (width - w * columns as i32) / 2;
             for tile in self.tiles.borrow().iter().filter(|t| t.root.is_child_visible()) {
-                let (row, column) = (tile.index.get() / columns, tile.index.get() % columns);
+                let (top, column) = rows.place(tile.index.get());
                 // GTK wants every widget measured before giving it a place
                 let _ = tile.root.measure(gtk4::Orientation::Horizontal, -1);
-                let place = gtk4::Allocation::new(left + column as i32 * w, row as i32 * h, w, h);
+                let place = gtk4::Allocation::new(left + column as i32 * w, top, w, h);
                 tile.root.size_allocate(&place, -1);
+            }
+            for (head, part) in self.heads.borrow().iter().zip(rows.parts()) {
+                if head.is_child_visible() {
+                    let _ = head.measure(gtk4::Orientation::Horizontal, -1);
+                    head.size_allocate(&gtk4::Allocation::new(0, part.top, width, rows.head), -1);
+                }
             }
         }
     }
@@ -178,35 +187,63 @@ impl TileGrid {
         new
     }
 
+    pub fn columns(&self) -> usize {
+        self.canvas.imp().rows.borrow().columns
+    }
+
     pub fn set_columns(&self, columns: usize) {
         let canvas = self.canvas.imp();
-        let before = canvas.columns.replace(columns);
-        if before == columns {
+        if columns == self.columns() {
             return;
         }
         // The same applications stay in sight, although now they are in other rows
         let bar = self.scroll.vadjustment();
-        let height = canvas.row_height.get().max(1) as f64;
-        let (row, rest) = ((bar.value() / height).floor(), bar.value() % height);
-        let row = (row as usize * before / columns) as f64;
+        let (to, height) = {
+            let mut rows = canvas.rows.borrow_mut();
+            let (first, _) = rows.between(bar.value(), bar.value() + bar.page_size());
+            let below = bar.value() - rows.place(first).0 as f64;
+            rows.columns = columns;
+            (rows.place(first).0 as f64 + below, rows.height() as f64)
+        };
         self.glide.stop();
-        let rows = canvas.count.get().div_ceil(columns) as f64;
-        bar.set_upper((rows * height).max(bar.page_size()));
-        bar.set_value(row * height + rest);
+        bar.set_upper(height.max(bar.page_size()));
+        bar.set_value(to);
         self.canvas.queue_resize();
         self.update();
     }
 
-    /// Shows a list of `count` elements from its beginning.
-    pub fn set_count(&self, count: usize) {
+    pub fn shows(&self, sections: &[Section]) -> bool {
+        self.canvas.imp().rows.borrow().sections == sections
+    }
+
+    /// Shows a list from its beginning, in these parts.
+    pub fn set_sections(&self, sections: Vec<Section>) {
         let canvas = self.canvas.imp();
         if canvas.tiles.borrow().is_empty() {
             self.add_tile();
         }
-        // The font may have changed since the last time
-        let height = canvas.tiles.borrow()[0].root.preferred_size().1.height();
-        canvas.row_height.set(height.max(1));
-        canvas.count.set(count);
+        // The font may have changed since the last time. With two lines of name there is room for any
+        let first = canvas.tiles.borrow()[0].clone();
+        first.name.set_text("A\nA");
+        let row = first.root.preferred_size().1.height().max(1);
+        {
+            let mut heads = canvas.heads.borrow_mut();
+            while heads.len() > sections.len() {
+                heads.pop().inspect(|h| h.unparent());
+            }
+            while heads.len() < sections.len() {
+                let head = ui::label("", "p-tile-head");
+                head.set_parent(&self.canvas);
+                heads.push(head);
+            }
+            for (head, section) in heads.iter().zip(&sections) {
+                head.set_text(&section.title);
+                head.set_child_visible(!section.title.is_empty());
+            }
+            let mut rows = canvas.rows.borrow_mut();
+            rows.head = heads.first().map_or(0, |h| h.preferred_size().1.height());
+            (rows.row, rows.sections) = (row, sections);
+        }
         for tile in canvas.tiles.borrow().iter() {
             tile.stale.set(true);
         }
@@ -220,9 +257,12 @@ impl TileGrid {
         self.glide.stop();
         self.selected.set(None);
         let canvas = self.canvas.imp();
-        canvas.count.set(0);
+        canvas.rows.borrow_mut().sections.clear();
         for tile in canvas.tiles.take() {
             tile.root.unparent();
+        }
+        for head in canvas.heads.take() {
+            head.unparent();
         }
     }
 
@@ -231,12 +271,16 @@ impl TileGrid {
         self.scroll.vadjustment().set_value(0.0);
     }
 
+    fn count(&self) -> usize {
+        self.canvas.imp().rows.borrow().count()
+    }
+
     pub fn selected(&self) -> Option<usize> {
         self.selected.get()
     }
 
     pub fn select(&self, index: Option<usize>) {
-        self.selected.set(index.filter(|i| *i < self.canvas.imp().count.get()));
+        self.selected.set(index.filter(|i| *i < self.count()));
         for tile in self.canvas.imp().tiles.borrow().iter() {
             self.mark(tile);
         }
@@ -244,24 +288,15 @@ impl TileGrid {
 
     /// Moves the selection with the arrow keys, keeping it in sight. False if there is nowhere to go.
     pub fn move_selection(&self, key: gdk::Key) -> bool {
-        let canvas = self.canvas.imp();
-        let (count, columns) = (canvas.count.get(), canvas.columns.get().max(1));
-        if count == 0 {
-            return false;
-        }
-        let next = match (self.selected.get(), key) {
-            (None, gdk::Key::Down) => 0,
-            (Some(i), gdk::Key::Down) if i + columns < count => i + columns,
-            // From the last full row to the end of a shorter one
-            (Some(i), gdk::Key::Down) if i / columns < (count - 1) / columns => count - 1,
-            (Some(i), gdk::Key::Up) if i >= columns => i - columns,
-            (Some(i), gdk::Key::Left) if i > 0 => i - 1,
-            (Some(i), gdk::Key::Right) if i + 1 < count => i + 1,
-            _ => return false,
+        let (next, top, height) = {
+            let rows = self.canvas.imp().rows.borrow();
+            let Some(next) = rows.step(self.selected.get(), key) else { return false };
+            let (top, _) = rows.place(next);
+            // With the title that it has above
+            let head = if rows.parts().any(|p| p.tiles == top) { rows.head } else { 0 };
+            (next, (top - head) as f64, (rows.row + head) as f64)
         };
         self.select(Some(next));
-        let height = canvas.row_height.get() as f64;
-        let top = (next / columns) as f64 * height;
         self.glide.show(&self.scroll, top, top + height);
         true
     }
@@ -280,14 +315,14 @@ impl TileGrid {
             return;
         };
         let canvas = self.canvas.imp();
-        let (columns, count) = (canvas.columns.get().max(1), canvas.count.get());
-        let row_height = canvas.row_height.get().max(1) as f64;
         let bar = self.scroll.vadjustment();
         // Before the first layout there is no height yet
         let page = if bar.page_size() > 1.0 { bar.page_size() } else { 400.0 };
-        let first = ((bar.value() / row_height) as usize).saturating_sub(SPARE_ROWS) * columns;
-        let last = (((bar.value() + page) / row_height).ceil() as usize + SPARE_ROWS) * columns;
-        let last = last.min(count);
+        let (first, last) = {
+            let rows = canvas.rows.borrow();
+            let spare = (SPARE_ROWS * rows.row) as f64;
+            rows.between(bar.value() - spare, bar.value() + page + spare)
+        };
 
         let needed = last.saturating_sub(first);
         if canvas.tiles.borrow().len() < needed {
@@ -328,7 +363,7 @@ impl TileGrid {
     fn add_tile(&self) {
         let look = self.look.get();
         let below = look.shape == Shape::Icons;
-        let root = if below { ui::vbox(8) } else { ui::hbox(10) };
+        let root = if below { ui::vbox(6) } else { ui::hbox(10) };
         root.add_css_class("p-tile");
         let icon = gtk4::Image::new();
         icon.set_pixel_size(look.icon);
@@ -337,6 +372,12 @@ impl TileGrid {
         if below {
             name.set_xalign(0.5);
             name.set_max_width_chars(13);
+            // Many begin the same way: the second line tells them apart
+            name.set_wrap(true);
+            name.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            name.set_lines(2);
+            name.set_justify(gtk4::Justification::Center);
+            name.set_yalign(0.0);
         } else {
             root.add_css_class("p-tile-line");
             name.set_hexpand(true);

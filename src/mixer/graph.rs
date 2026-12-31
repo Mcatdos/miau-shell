@@ -3,6 +3,9 @@
 //! A program with one cable is simply in that device. With more, it gets a channel of its own that nobody
 //! sees, and the cables are the copies of that channel. `connect` and `disconnect` say what has to be done;
 //! they only look at a `World`, so that they can be tried without sound.
+//!
+//! A program that is moved from one device to another may hear it, and some stop: whatever is taken out leaves
+//! the rest as it was. The channel that is not needed any more goes when the program is silent (`spare_ones`).
 
 use super::{Bus, Leg, IN, OUT};
 use crate::audio_home::{self, Program, Side};
@@ -161,17 +164,45 @@ impl World {
             // Without any cable it does not sound anywhere: that is a channel that goes nowhere
             return vec![Step::Own(side, key.into(), Vec::new())];
         };
-        let node = own.node();
-        let rest: Vec<&Leg> = own.legs.iter().filter(|l| l.device != device).collect();
-        let heard = format!("{node}.monitor");
-        let is_heard = self.buses.iter().any(|b| b.leg(&heard).is_some());
-        match rest.as_slice() {
-            // Alone and as it comes, nothing has to be in the middle
-            [one] if one.volume == 100 && !one.muted && !is_heard => {
-                vec![Step::Choose(side, key.into(), Some(one.device.clone())), Step::Remove(node)]
+        vec![Step::Unplug(own.node(), device.into())]
+    }
+
+    /// Programs that are silent, with a channel for only one cable as it comes: nothing has to be in the middle.
+    pub fn spare_ones(&self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for side in [Side::Out, Side::In] {
+            for p in self.programs(side).iter().filter(|p| !p.running) {
+                let Some(own) = self.own(side, &p.key) else { continue };
+                let [one] = own.legs.as_slice() else { continue };
+                let heard = format!("{}.monitor", own.node());
+                if one.volume == 100 && !one.muted && !self.buses.iter().any(|b| b.leg(&heard).is_some()) {
+                    steps.push(Step::Choose(side, p.key.clone(), Some(one.device.clone())));
+                    steps.push(Step::Remove(own.node()));
+                }
             }
-            _ => vec![Step::Unplug(node, device.into())],
         }
+        steps
+    }
+
+    /// One end of a cable goes somewhere else. The new one is there before the old one goes.
+    pub fn replace(&self, old: &Cable, from: &Node, to: &Node) -> Option<Vec<Step>> {
+        // The only one that a program has: it goes from one device to the other, without a channel
+        let alone = |side: Side, key: &str| self.own(side, key).is_none();
+        match (from, to) {
+            (Node::App(key), Node::Out(d) | Node::Channel(d)) if old.from == *from && matches!(old.to, Node::Out(_) | Node::Channel(_)) && alone(Side::Out, key) => {
+                return Some(vec![Step::Choose(Side::Out, key.clone(), Some(d.clone()))]);
+            }
+            (Node::Mic(d) | Node::Combined(d), Node::Listener(key)) if old.to == *to && alone(Side::In, key) => {
+                return Some(vec![Step::Choose(Side::In, key.clone(), Some(d.clone()))]);
+            }
+            _ => {}
+        }
+        let mut steps = self.connect(from, to)?;
+        let then = self.after(&steps);
+        // It may be another copy now, in the same place
+        let there = then.cables().into_iter().find(|c| c.from == old.from && c.to == old.to);
+        steps.extend(there.map(|c| then.disconnect(&c)).unwrap_or_default());
+        Some(steps)
     }
 
     /// The steps so that `from` can be listened to, and the device that it is then.
@@ -322,8 +353,12 @@ mod tests {
         assert!(w.connect(&app("juego"), &out("audifonos")).unwrap().is_empty());
         let w = plug(&w, &app("juego"), &out("tele"));
         assert_eq!((ends(&w, &app("juego")).len(), w.buses.len()), (3, 1));
-        // With only one left, the channel is not needed
-        let w = unplug(&unplug(&w, &app("juego"), &out("tele")), &app("juego"), &out("bocinas"));
+        // With only one left it is not touched while it sounds: the channel goes later
+        let mut w = unplug(&unplug(&w, &app("juego"), &out("tele")), &app("juego"), &out("bocinas"));
+        assert_eq!((ends(&w, &app("juego")), w.buses.len()), (vec![out("audifonos")], 1));
+        assert!(w.spare_ones().is_empty());
+        w.sounding[0].running = false;
+        let w = w.after(&w.spare_ones());
         assert_eq!((ends(&w, &app("juego")), w.buses.len()), (vec![out("audifonos")], 0));
         // And with none, silence
         let w = unplug(&w, &app("juego"), &out("audifonos"));
@@ -338,8 +373,24 @@ mod tests {
     fn a_volume_of_its_own_is_kept() {
         let mut w = plug(&world(), &app("juego"), &out("audifonos"));
         w.buses[0].legs[0].volume = 40;
-        let w = unplug(&w, &app("juego"), &out("audifonos"));
-        assert_eq!((w.buses.len(), w.buses[0].legs[0].volume), (1, 40));
+        let mut w = unplug(&w, &app("juego"), &out("audifonos"));
+        w.sounding[0].running = false;
+        assert_eq!((w.spare_ones().len(), w.buses.len(), w.buses[0].legs[0].volume), (0, 1, 40));
+    }
+
+    #[test]
+    fn an_end_goes_somewhere_else() {
+        let cable = |w: &World, from: &Node, to: &Node| w.cables().into_iter().find(|c| c.from == *from && c.to == *to).unwrap();
+        // Alone: no channel in the middle, and never in silence
+        let w = world();
+        let steps = w.replace(&cable(&w, &app("juego"), &out("bocinas")), &app("juego"), &out("tele")).unwrap();
+        assert_eq!(steps, [Step::Choose(Side::Out, "juego".into(), Some("tele".into()))]);
+        let w = plug(&w, &app("juego"), &out("audifonos"));
+        let w = w.after(&w.replace(&cable(&w, &app("juego"), &out("bocinas")), &app("juego"), &out("tele")).unwrap());
+        assert_eq!(ends(&w, &app("juego")), [out("audifonos"), out("tele")]);
+        // To another program
+        let w = w.after(&w.replace(&cable(&w, &app("juego"), &out("tele")), &app("musica"), &out("tele")).unwrap());
+        assert_eq!((ends(&w, &app("juego")), ends(&w, &app("musica"))), (vec![out("audifonos")], vec![out("bocinas"), out("tele")]));
     }
 
     #[test]

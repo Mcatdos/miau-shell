@@ -52,6 +52,8 @@ struct Saved {
     input: Memory,
     /// How to call the devices that are not connected.
     names: BTreeMap<String, String>,
+    /// Players stop when their output disappears.
+    pauses: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -242,6 +244,7 @@ struct Home {
     output: Keeper,
     input: Keeper,
     names: BTreeMap<String, String>,
+    pauses: bool,
 }
 
 impl Home {
@@ -253,7 +256,7 @@ impl Home {
     }
 
     fn saved(&self) -> Saved {
-        Saved { output: self.output.memory.clone(), input: self.input.memory.clone(), names: self.names.clone() }
+        Saved { output: self.output.memory.clone(), input: self.input.memory.clone(), names: self.names.clone(), pauses: self.pauses }
     }
 }
 
@@ -388,6 +391,24 @@ pub fn forget_device(side: Side, device: &str) {
     });
 }
 
+/// Whether players stop when their output disappears.
+pub fn pauses() -> bool {
+    home().pauses
+}
+
+pub fn set_pauses(on: bool) {
+    home().pauses = on;
+    look_again();
+    std::thread::spawn(tell_pauses);
+}
+
+/// WirePlumber stops them, unless it is told not to. It is not written in its configuration: without the shell
+/// it is as it was.
+fn tell_pauses() {
+    let on = pauses().to_string();
+    let _ = Command::new("wpctl").args(["settings", "linking.pause-playback", &on]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 /// Empty: PipeWire decides.
 pub fn choose_spare(side: Side, device: &str) {
     change(side, |k| {
@@ -428,6 +449,7 @@ pub fn start() {
         h.output.memory = saved.output.clone();
         h.input.memory = saved.input.clone();
         h.names = saved.names.clone();
+        h.pauses = saved.pauses;
     }
     let (tx, rx) = channel();
     let _ = WAKE.set(tx.clone());
@@ -514,6 +536,7 @@ fn listen(tx: &Sender<Wake>) {
             if tx.send(Wake::Now).is_err() {
                 return;
             }
+            tell_pauses();
             for line in child.stdout.take().into_iter().flat_map(|o| BufReader::new(o).lines()).map_while(Result::ok) {
                 if let Some(w) = matters(&line) {
                     let _ = tx.send(w);
@@ -540,6 +563,7 @@ fn matters(line: &str) -> Option<Wake> {
 
 fn work(rx: &Receiver<Wake>, mut saved: Saved) {
     let mut due: Option<Instant> = None;
+    let mut made = false;
     loop {
         let got = match due {
             Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -551,17 +575,23 @@ fn work(rx: &Receiver<Wake>, mut saved: Saved) {
                 let at = Instant::now() + Duration::from_millis(if w == Wake::Now { 60 } else { 500 });
                 due = Some(due.map_or(at, |d| d.min(at)));
             }
-            Err(RecvTimeoutError::Timeout) => due = look(&mut saved).then(|| Instant::now() + Duration::from_millis(700)),
+            Err(RecvTimeoutError::Timeout) => due = look(&mut saved, &mut made).map(|wait| Instant::now() + wait),
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
 
-/// Says whether it had to change something, to look again at how it ended.
-fn look(saved: &mut Saved) -> bool {
-    let Some((output, input, all)) = read() else { return false };
-    let mixed = crate::mixer::settle(&all);
+/// When to look again, if it had to change something: to see how it ended. `made` is about the last time.
+fn look(saved: &mut Saved, made: &mut bool) -> Option<Duration> {
+    let (output, input, all) = read()?;
+    let mixed = crate::mixer::settle(&all, [&output.usual, &input.usual]);
     drop(all);
+    if mixed.new_device && !*made {
+        // Its copies are starting: whoever goes there now would be in silence for a moment
+        *made = true;
+        return Some(Duration::from_millis(90));
+    }
+    *made = false;
     let now = Instant::now();
     let (orders, moved_devices, programs_changed) = {
         let mut h = home();
@@ -583,7 +613,7 @@ fn look(saved: &mut Saved) -> bool {
         let new_ones = running != (h.output.keys.clone(), h.input.keys.clone());
         (orders, moved, new_ones)
     };
-    let mut did = mixed;
+    let mut did = mixed.changed;
     for (side, list) in orders {
         for order in list {
             did = true;
@@ -597,6 +627,9 @@ fn look(saved: &mut Saved) -> bool {
             }
         }
     }
+    if programs_changed {
+        crate::mixer::tidy();
+    }
     if moved_devices || programs_changed {
         gtk4::glib::MainContext::default().invoke(move || {
             let all = HEARS.with(|h| h.borrow().clone());
@@ -605,7 +638,7 @@ fn look(saved: &mut Saved) -> bool {
             }
         });
     }
-    did
+    did.then_some(Duration::from_millis(700))
 }
 
 fn run(args: &[&str]) {
