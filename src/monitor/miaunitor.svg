@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Liquid Glass squircle backdrop -->
+    <linearGradient id="bgGrad" x1="18%" y1="8%" x2="86%" y2="94%">
+      <stop offset="0%" stop-color="#141933"/>
+      <stop offset="52%" stop-color="#101326"/>
+      <stop offset="100%" stop-color="#1E1030"/>
+    </linearGradient>
+
+    <!-- Iridescent aurora glow behind cat -->
+    <radialGradient id="auroraGlow" cx="50%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#A855F7" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FF6BA9" stop-opacity="0.0"/>
+    </radialGradient>
+
+    <!-- Glass top specular sheen -->
+    <linearGradient id="glassSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.36"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Outer liquid rim stroke -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#C084FC" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#F472B6" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <!-- Cat head sleek dark-glass gradient -->
+    <linearGradient id="catBody" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#293458"/>
+      <stop offset="55%" stop-color="#1A2038"/>
+      <stop offset="100%" stop-color="#131629"/>
+    </linearGradient>
+
+    <!-- Inner ear sakura/rose neon -->
+    <linearGradient id="earPink" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF8EC7"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+
+    <!-- Glowing cyan-violet-pink ECG pulse line -->
+    <linearGradient id="pulseGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="72%" stop-color="#C084FC"/>
+      <stop offset="100%" stop-color="#FF7EB3"/>
+    </linearGradient>
+
+    <!-- Eye glow -->
+    <radialGradient id="eyeGlow" cx="40%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#E0F7FF"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </radialGradient>
+
+    <filter id="neonBlur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Squircle container -->
+  <rect x="14" y="14" width="228" height="228" rx="56" ry="56" fill="url(#bgGrad)"/>
+  <rect x="14" y="14" width="228" height="228" rx="56" ry="56" fill="url(#auroraGlow)"/>
+
+  <!-- Subtle telemetry radar ring behind cat -->
+  <circle cx="128" cy="134" r="82" fill="none" stroke="#38BDF8" stroke-opacity="0.14" stroke-width="2" stroke-dasharray="6 8"/>
+  <circle cx="128" cy="134" r="64" fill="none" stroke="#C084FC" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <!-- Cat silhouette (ears + rounded face) -->
+  <path d="
+    M 64 114
+    L 54 56
+    C 53 47 63 42 71 48
+    L 103 74
+    C 118 69 138 69 153 74
+    L 185 48
+    C 193 42 203 47 202 56
+    L 192 114
+    C 201 130 202 152 193 171
+    C 181 196 156 210 128 210
+    C 100 210 75 196 63 171
+    C 54 152 55 130 64 114 Z"
+    fill="url(#catBody)" stroke="url(#rimGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+
+  <!-- Inner ears -->
+  <path d="M 67 65 L 92 84 L 73 102 Z" fill="url(#earPink)" opacity="0.88"/>
+  <path d="M 189 65 L 164 84 L 183 102 Z" fill="url(#earPink)" opacity="0.88"/>
+
+  <!-- Forehead telemetry bars (mini CPU gauge stripes like tabby markings!) -->
+  <rect x="124" y="80" width="8" height="17" rx="4" fill="#38BDF8" opacity="0.85"/>
+  <rect x="111" y="84" width="6" height="13" rx="3" fill="#A855F7" opacity="0.72"/>
+  <rect x="139" y="84" width="6" height="13" rx="3" fill="#A855F7" opacity="0.72"/>
+
+  <!-- Glowing cyber-cat eyes -->
+  <ellipse cx="97" cy="126" rx="14" ry="11.5" fill="#0A1022" stroke="#38BDF8" stroke-width="2" stroke-opacity="0.7"/>
+  <ellipse cx="159" cy="126" rx="14" ry="11.5" fill="#0A1022" stroke="#38BDF8" stroke-width="2" stroke-opacity="0.7"/>
+  <!-- Slit pupils + bright iris -->
+  <circle cx="97" cy="126" r="7.5" fill="url(#eyeGlow)"/>
+  <circle cx="159" cy="126" r="7.5" fill="url(#eyeGlow)"/>
+  <ellipse cx="97" cy="126" rx="2.4" ry="6.2" fill="#0B1124"/>
+  <ellipse cx="159" cy="126" rx="2.4" ry="6.2" fill="#0B1124"/>
+  <!-- Catchlights -->
+  <circle cx="93.5" cy="122.5" r="2.3" fill="#FFFFFF"/>
+  <circle cx="155.5" cy="122.5" r="2.3" fill="#FFFFFF"/>
+
+  <!-- Cute nose -->
+  <path d="M 121 141 L 135 141 L 128 148 Z" fill="#FF7EB3" rx="2"/>
+
+  <!-- Heartbeat / System Pulse ECG wave right across the cat's cheeks! -->
+  <path d="
+    M 36 164
+    L 84 164
+    L 95 164
+    L 104 146
+    L 114 184
+    L 128 152
+    L 139 175
+    L 148 164
+    L 220 164"
+    fill="none" stroke="url(#pulseGrad)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" filter="url(#neonBlur)"/>
+
+  <!-- Telemetry whisker accents -->
+  <line x1="36" y1="145" x2="62" y2="149" stroke="#7DD3FC" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+  <line x1="220" y1="145" x2="194" y2="149" stroke="#F472B6" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+  <line x1="42" y1="181" x2="66" y2="176" stroke="#7DD3FC" stroke-width="2.5" stroke-linecap="round" opacity="0.55"/>
+  <line x1="214" y1="181" x2="190" y2="176" stroke="#F472B6" stroke-width="2.5" stroke-linecap="round" opacity="0.55"/>
+
+  <!-- Liquid Glass top refraction gloss -->
+  <path d="M 70 18 L 186 18 C 216 18 238 40 238 70 L 238 92 C 195 112 61 112 18 92 L 18 70 C 18 40 40 18 70 18 Z"
+        fill="url(#glassSheen)"/>
+
+  <!-- Crisp Liquid Glass border -->
+  <rect x="16" y="16" width="224" height="224" rx="54" ry="54" fill="none" stroke="url(#rimGrad)" stroke-width="3.5" opacity="0.88"/>
+</svg>

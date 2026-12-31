@@ -41,13 +41,15 @@ pub enum Shortcut {
     MoveTask(bool),
     Activities,
     NextActivity(bool),
+    /// The task manager.
+    Tasks,
 }
 
 impl Shortcut {
     fn all() -> Vec<Self> {
         let mut all: Vec<_> = (0..10).map(Self::Task).collect();
         all.extend([Self::ShowDesktop, Self::DoNotDisturb, Self::ClearNotifications, Self::Clipboard, Self::NextWallpaper, Self::Capture]);
-        all.extend([Self::Launcher, Self::Activities]);
+        all.extend([Self::Launcher, Self::Activities, Self::Tasks]);
         all.extend([true, false].into_iter().flat_map(|on| [Self::NextTask(on), Self::MoveTask(on), Self::NextActivity(on)]));
         all.extend([Self::RecordRegion, Self::RecordScreen, Self::RecordWindow, Self::SaveReplay]);
         all
@@ -67,6 +69,7 @@ impl Shortcut {
             Self::ClearNotifications => fixed("clear history", "Borrar el historial de notificaciones", 0),
             // The keys of these are given by `give_keys`
             Self::Capture => fixed("miau capture", "Capturar una parte de la pantalla (miau-shell)", 0),
+            Self::Tasks => fixed("miau tasks", "Administrador de tareas (miau-shell)", CTRL | SHIFT | ESCAPE),
             Self::RecordRegion => fixed("miau record region", "Grabar una parte de la pantalla, o terminar (miau-shell)", 0),
             Self::RecordScreen => fixed("miau record screen", "Grabar la pantalla, o terminar (miau-shell)", 0),
             Self::RecordWindow => fixed("miau record window", "Grabar una ventana, o terminar (miau-shell)", 0),
@@ -160,27 +163,39 @@ async fn register(bus: &gio::DBusConnection, s: Shortcut) -> Result<(), glib::Er
 const SHIFT: i32 = 0x0200_0000;
 const ALT: i32 = 0x0800_0000;
 const PRINT: i32 = 0x0100_0009;
+const ESCAPE: i32 = 0x0100_0000;
 
 fn as_keys(keys: &[i32]) -> Vec<(Vec<i32>,)> {
     keys.iter().map(|k| (vec![*k, 0, 0, 0],)).collect()
 }
 
-/// Keys KDE gives to Spectacle for something the shell also does.
+/// Keys that KDE gives to other programs for something the shell also does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keys {
     Capture,
     Record,
+    /// The ones of the System Monitor.
+    Tasks,
 }
 
-/// What each one of ours takes the place of in Spectacle, and with which keys.
+/// What each one of ours takes the place of, and with which keys.
 type Swap = (Shortcut, &'static str, &'static str, &'static [i32]);
 
 impl Keys {
+    /// Whose they were.
+    fn owner(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Tasks => ("org.kde.plasma-systemmonitor.desktop", "Monitor del sistema"),
+            _ => ("org.kde.spectacle.desktop", "Spectacle"),
+        }
+    }
+
     fn swaps(self) -> &'static [Swap] {
         const S: i32 = b'S' as i32;
         const R: i32 = b'R' as i32;
         match self {
             Self::Capture => &[(Shortcut::Capture, "_launch", "Iniciar Spectacle", &[META | SHIFT | S])],
+            Self::Tasks => &[(Shortcut::Tasks, "_launch", "Iniciar Monitor del sistema", &[META | ESCAPE])],
             Self::Record => &[
                 (Shortcut::RecordRegion, "RecordRegion", "Iniciar/detener grabación de región", &[META | SHIFT | R, META | R]),
                 (Shortcut::RecordScreen, "RecordScreen", "Iniciar/detener grabación de pantalla", &[META | ALT | R]),
@@ -190,7 +205,7 @@ impl Keys {
     }
 }
 
-/// Gives these keys to the shell (`ours`) or back to Spectacle, which is what KDE gives them to.
+/// Gives these keys to the shell (`ours`) or back to the one that KDE gives them to.
 /// The rest of the keys of each one stay as they are.
 pub async fn give_keys(which: Keys, ours: bool) -> bool {
     let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await else {
@@ -211,9 +226,10 @@ pub async fn give_keys(which: Keys, ours: bool) -> bool {
     for (mine, theirs, name, swapped) in which.swaps() {
         let (id, text, _) = mine.details();
         let shell = [COMPONENT.to_string(), id, COMPONENT.to_string(), text];
-        let spectacle = ["org.kde.spectacle.desktop", theirs, "Spectacle", name].map(String::from);
+        let (component, called) = which.owner();
+        let other = [component, theirs, called, name].map(String::from);
         // A key only goes to someone else once it is free
-        let order = if ours { [(&spectacle, false), (&shell, true)] } else { [(&shell, false), (&spectacle, true)] };
+        let order = if ours { [(&other, false), (&shell, true)] } else { [(&shell, false), (&other, true)] };
         for (action, gets_them) in order {
             let action = action.to_vec();
             let Ok(now) = call("shortcutKeys", (&action,).to_variant()).await else {
@@ -222,7 +238,7 @@ pub async fn give_keys(which: Keys, ours: bool) -> bool {
             let now = now.child_value(0).get::<Vec<(Vec<i32>,)>>().unwrap_or_default();
             let mut keys: Vec<i32> = now.iter().filter_map(|(k,)| k.first().copied()).filter(|k| *k != 0 && !swapped.contains(k)).collect();
             // The one it has when nothing has been saved yet
-            if keys.is_empty() && action[1] == "_launch" {
+            if keys.is_empty() && action[1] == "_launch" && which == Keys::Capture {
                 keys.push(PRINT);
             }
             if gets_them {
@@ -249,5 +265,6 @@ mod tests {
         assert_eq!(Shortcut::from_id("activate task manager entry 10"), Some(Shortcut::Task(9)));
         assert_eq!(Shortcut::from_id("cycle-panels"), None);
         assert_eq!(Shortcut::SaveReplay.details().2, 0x1800_0047);
+        assert_eq!(Keys::Tasks.swaps()[0].3, [0x1100_0000]);
     }
 }

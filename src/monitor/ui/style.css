@@ -1,0 +1,246 @@
+/* Every step of a transition redraws the whole window */
+button, entry, row, label { transition: none; }
+
+window.miaunitor {
+    /* No backdrop-filter: GTK 4.24 computes it on the CPU and never tells KWin about it */
+    background: var(--ground);
+    color: alpha(var(--ink), 0.94);
+    font-size: 13px;
+}
+
+scrollbar, scrollbar trough { margin: 0; padding: 0; border: none; background: none; transition: none; }
+scrollbar.vertical { min-width: 10px; }
+scrollbar slider {
+    min-width: 5px;
+    min-height: 28px;
+    margin: 3px 2px;
+    border: none;
+    border-radius: 99px;
+    background: alpha(var(--ink), 0.17);
+    transition: none;
+}
+scrollbar slider:hover { background: alpha(var(--ink), 0.34); }
+scrolledwindow undershoot, scrolledwindow overshoot { background: none; box-shadow: none; }
+
+/* ── Navigation ── */
+.side {
+    min-width: 176px;
+    padding: 14px 10px 10px;
+    background: alpha(var(--raised), 0.75);
+    border-right: 1px solid alpha(var(--ink), 0.07);
+}
+.side-narrow { min-width: 0; }
+.brand { margin: 0 2px 14px; }
+.brand-name { font-size: 17px; font-weight: 800; }
+.tab {
+    padding: 9px 12px;
+    border: none;
+    border-radius: calc(9px * var(--round));
+    background: none;
+    box-shadow: none;
+    color: alpha(var(--ink), 0.80);
+    font-weight: 500;
+}
+.tab:hover { background: alpha(var(--ink), 0.07); }
+.tab-on, .tab-on:hover {
+    background: alpha(var(--accent), 0.16);
+    color: var(--ink);
+    box-shadow: inset 3px 0 0 var(--accent);
+}
+.side-note { margin: 0 10px 8px; font-size: 11.5px; color: alpha(var(--ink), 0.55); }
+.side-foot flowboxchild { padding: 0; background: none; }
+
+/* ── Pages ── */
+.page { padding: 14px 16px 16px; }
+.page-title { margin-right: 18px; font-size: 20px; font-weight: 700; }
+.search {
+    min-height: 34px;
+    padding: 0 10px;
+    border: none;
+    border-radius: calc(9px * var(--round));
+    background: alpha(var(--ink), 0.07);
+    box-shadow: none;
+    color: inherit;
+}
+.search:focus-within { outline: 1.5px solid alpha(var(--accent), 0.75); outline-offset: -1px; }
+.hint { color: alpha(var(--ink), 0.62); }
+
+.btn, .icon-btn {
+    min-height: 34px;
+    padding: 0 14px;
+    border: none;
+    border-radius: calc(9px * var(--round));
+    background: alpha(var(--ink), 0.08);
+    box-shadow: none;
+    color: inherit;
+    font-weight: 600;
+}
+.icon-btn { min-width: 34px; padding: 0; background: none; }
+.btn:hover, .icon-btn:hover { background: alpha(var(--ink), 0.14); }
+.btn:disabled { opacity: 0.38; }
+.btn-danger { background: rgba(244, 63, 94, 0.24); color: mix(#F43F5E, var(--ink), 0.45); }
+.btn-danger:hover { background: rgba(244, 63, 94, 0.55); color: white; }
+
+.choices { padding: 3px; border-radius: calc(10px * var(--round)); background: alpha(var(--ink), 0.06); }
+.choice {
+    min-height: 26px;
+    padding: 0 12px;
+    border: none;
+    border-radius: calc(7px * var(--round));
+    background: none;
+    box-shadow: none;
+    color: alpha(var(--ink), 0.75);
+    font-weight: 500;
+}
+.choice:hover { background: alpha(var(--ink), 0.07); }
+.choice-on, .choice-on:hover { background: alpha(var(--accent), 0.24); color: var(--ink); }
+
+/* ── Tables ── */
+.table {
+    border-radius: calc(12px * var(--round));
+    background: var(--raised);
+    border: 1px solid alpha(var(--ink), 0.07);
+}
+/* Under the bar of the rows there are no columns */
+.table-head { padding-right: 10px; border-bottom: 1px solid alpha(var(--ink), 0.09); }
+.column {
+    min-height: 0;
+    padding: 7px 10px 6px;
+    border: none;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    color: alpha(var(--ink), 0.72);
+}
+.column:first-child { padding-left: 34px; border-top-left-radius: calc(11px * var(--round)); }
+.column:last-child { border-top-right-radius: calc(11px * var(--round)); }
+.column:hover { background: alpha(var(--ink), 0.05); }
+.column-total { font-size: 16px; font-weight: 700; color: var(--ink); }
+.column-title { font-size: 11.5px; font-weight: 500; }
+
+.row:hover { background: alpha(var(--ink), 0.045); }
+.row.selected { background: alpha(var(--accent), 0.17); }
+.row.section { background: none; }
+.row.section .row-title { font-weight: 700; color: var(--soft); }
+.row-name { padding: 0 10px 0 10px; }
+.row-title { font-weight: 500; }
+.row-note { font-size: 11.5px; color: alpha(var(--ink), 0.48); }
+.cell { padding: 0 10px; color: alpha(var(--ink), 0.62); font-feature-settings: "tnum"; }
+.cell-words { color: alpha(var(--ink), 0.72); }
+
+/* The more something takes, the more its color shows */
+.cell.cpu-1 { background: rgba(56, 189, 248, 0.08); color: var(--ink); }
+.cell.cpu-2 { background: rgba(56, 189, 248, 0.17); color: var(--ink); }
+.cell.cpu-3 { background: rgba(56, 189, 248, 0.30); color: var(--ink); }
+.cell.cpu-4 { background: rgba(56, 189, 248, 0.48); color: var(--ink); }
+.cell.mem-1 { background: rgba(168, 85, 247, 0.09); color: var(--ink); }
+.cell.mem-2 { background: rgba(168, 85, 247, 0.19); color: var(--ink); }
+.cell.mem-3 { background: rgba(168, 85, 247, 0.32); color: var(--ink); }
+.cell.mem-4 { background: rgba(168, 85, 247, 0.50); color: var(--ink); }
+.cell.gpu-1 { background: rgba(52, 211, 153, 0.08); color: var(--ink); }
+.cell.gpu-2 { background: rgba(52, 211, 153, 0.16); color: var(--ink); }
+.cell.gpu-3 { background: rgba(52, 211, 153, 0.28); color: var(--ink); }
+.cell.gpu-4 { background: rgba(52, 211, 153, 0.44); color: var(--ink); }
+.cell.disk-1 { background: rgba(251, 191, 36, 0.07); color: var(--ink); }
+.cell.disk-2 { background: rgba(251, 191, 36, 0.15); color: var(--ink); }
+.cell.disk-3 { background: rgba(251, 191, 36, 0.27); color: var(--ink); }
+.cell.disk-4 { background: rgba(251, 191, 36, 0.42); color: var(--ink); }
+.cell.net-1 { background: rgba(244, 114, 182, 0.08); color: var(--ink); }
+.cell.net-2 { background: rgba(244, 114, 182, 0.17); color: var(--ink); }
+.cell.net-3 { background: rgba(244, 114, 182, 0.30); color: var(--ink); }
+.cell.net-4 { background: rgba(244, 114, 182, 0.46); color: var(--ink); }
+.cell.svc-1 { color: #34D399; }
+.cell.svc-2 { color: #FB7185; font-weight: 700; }
+.cell.svc-3 { color: #FBBF24; }
+.column.cpu-2, .column.mem-2, .column.gpu-2, .column.disk-2,
+.column.cpu-3, .column.mem-3, .column.gpu-3, .column.disk-3 { background: rgba(251, 191, 36, 0.13); }
+.column.cpu-4, .column.mem-4, .column.gpu-4, .column.disk-4 { background: rgba(244, 63, 94, 0.26); }
+
+/* ── Panel of the selected process ── */
+.inspector {
+    padding: 16px 14px;
+    border-radius: calc(12px * var(--round));
+    background: var(--raised);
+    border: 1px solid alpha(var(--ink), 0.07);
+}
+.inspector-name { font-size: 16px; font-weight: 700; }
+.inspector-kind { font-size: 12px; color: alpha(var(--ink), 0.62); }
+.about {
+    padding: 9px 11px;
+    border-radius: calc(9px * var(--round));
+    background: alpha(var(--accent), 0.10);
+    font-size: 12.5px;
+    color: var(--ink);
+}
+.command { font-family: monospace; font-size: 11px; color: alpha(var(--ink), 0.70); }
+
+.fact-name { font-size: 11.5px; color: alpha(var(--ink), 0.55); }
+.fact-value { font-size: 14px; font-weight: 600; font-feature-settings: "tnum"; }
+flowbox flowboxchild { padding: 0; background: none; }
+.gauge-name { font-size: 12.5px; color: alpha(var(--ink), 0.80); }
+.gauge-value { font-size: 12.5px; font-weight: 600; font-feature-settings: "tnum"; }
+
+progressbar.bar trough, progressbar.bar progress { margin: 0; min-width: 0; }
+progressbar.bar trough { min-height: 6px; border: none; border-radius: 99px; background: alpha(var(--ink), 0.09); }
+progressbar.bar progress { min-height: 6px; border: none; border-radius: 99px; background: #38BDF8; }
+progressbar.bar-mem progress { background: #A855F7; }
+progressbar.bar-disk progress { background: #FBBF24; }
+progressbar.bar-heat progress { background: #FB923C; }
+progressbar.bar-gpu progress { background: #34D399; }
+progressbar.bar-alert progress { background: #F43F5E; }
+
+/* ── Performance ── */
+.card {
+    padding: 7px 9px;
+    border: none;
+    border-radius: calc(10px * var(--round));
+    background: none;
+    box-shadow: none;
+    color: inherit;
+    font-weight: 400;
+}
+.card:hover { background: alpha(var(--ink), 0.06); }
+.card-on, .card-on:hover { background: alpha(var(--ink), 0.10); }
+.card-name { font-size: 13.5px; font-weight: 600; }
+.card-brief { font-size: 12px; color: alpha(var(--ink), 0.68); font-feature-settings: "tnum"; }
+.part { padding: 2px 10px 10px 4px; }
+.part-name { font-size: 22px; font-weight: 700; }
+.part-model { color: alpha(var(--ink), 0.75); }
+.part-section { margin-top: 4px; font-size: 14px; font-weight: 700; }
+.chart-note { font-size: 11.5px; color: alpha(var(--ink), 0.55); }
+
+.logs { padding: 8px 10px; border-radius: calc(10px * var(--round)); background: alpha(var(--ink), 0.05); color: alpha(var(--ink), 0.85); font-size: 11.5px; }
+.logs text { background: none; color: inherit; }
+paned > separator { min-height: 10px; background: none; border: none; }
+
+/* ── Over everything else ── */
+.toast {
+    margin-bottom: 22px;
+    padding: 9px 10px 9px 16px;
+    min-height: 34px;
+    border-radius: calc(12px * var(--round));
+    background: var(--menu);
+    border: 1px solid alpha(var(--accent), 0.45);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+popover.menu > contents {
+    padding: 5px;
+    border-radius: calc(11px * var(--round));
+    background: var(--menu);
+    border: 1px solid alpha(var(--ink), 0.12);
+    color: alpha(var(--ink), 0.94);
+}
+.menu-item {
+    min-height: 30px;
+    padding: 0 14px 0 11px;
+    border: none;
+    border-radius: calc(7px * var(--round));
+    background: none;
+    box-shadow: none;
+    color: inherit;
+    font-weight: 500;
+}
+.menu-item:hover { background: alpha(var(--accent), 0.20); }
+.menu-danger { color: mix(#F43F5E, var(--ink), 0.45); }
+.menu-danger:hover { background: rgba(244, 63, 94, 0.40); color: white; }
+popover.menu separator { margin: 4px 6px; background: alpha(var(--ink), 0.09); min-height: 1px; }

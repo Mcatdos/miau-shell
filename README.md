@@ -21,6 +21,11 @@ Prototipo de escritorio/shell para Wayland (compatible con **KWin** y **Hyprland
   - *Avisos:* no molestar, silencio a ciertas horas y qué apps pueden interrumpir.
   - *Todo lo de KDE:* sus páginas, también en el buscador.
 - **Lo que faltaba de Plasma:** buscar archivos en el cajón, los últimos archivos de cada app en su clic derecho, `Alt+Tab` con tu tema, menús de las apps en la barra, papelera en el escritorio, actividades (`Win+Q`), moverse por las ventanas con `Win+Ctrl+Re Pág/Av Pág`, y bloquear, suspender, hibernar o cambiar de usuario desde el cajón.
+- **Administrador de tareas** (`Win+Esc`, `Ctrl+Mayús+Esc`, clic derecho en la barra o `miau-shell tareas`): Miaunitor, en lugar del Monitor del sistema de KDE. Es un proceso aparte: cerrado no gasta nada.
+  - *Procesos:* las aplicaciones y los servicios con lo que gasta cada uno de procesador, memoria, gráficos, disco y red; se abren para ver sus procesos, y dice para qué sirve cada uno. Finalizar, forzar, pausar y cambiar su prioridad; avisa antes si es algo de lo que depende tu sesión.
+  - *Rendimiento:* procesador, memoria, gráficos, discos, red, temperaturas y batería, con su último minuto.
+  - *Detalles* y *Servicios:* todos los procesos, y los servicios de systemd con su registro.
+  - Sigue tu tema y el modo claro u oscuro. Quien abra el de KDE abre este; se devuelve en Ajustes → Plasma y atajos.
 - **Actualizaciones** (Ajustes → miau-shell): avisa de las versiones nuevas y las instala desde su repositorio con un clic, comprobando la descarga; la anterior queda al lado como `miau-shell.anterior`. También dice cuántos programas del sistema hay por actualizar.
 - **Lo que antes ponía Plasma:** aviso en pantalla de volumen, brillo, panel táctil y perfil de energía; notificaciones con botones, respuesta escrita e imágenes; panel de memorias USB, tarjetas y discos externos (abrir y expulsar, también cifrados); calendario al pulsar el reloj.
 - **Iconos en el escritorio** con los archivos de tu carpeta Escritorio, cada uno exactamente donde lo sueltes. Selecciona varios con un rectángulo y se mueven juntos, con la misma física que las ventanas de la shell: a otro lugar, a una carpeta o a Dolphin. Clic derecho en varios: meterlos en una carpeta nueva, mover, alinear, duplicar, comprimir… Usan la letra de Preferencias del sistema y el icono que le pongas a cada carpeta en Dolphin. En Ajustes se puede pedir que se acomoden en cuadrícula.
@@ -61,7 +66,7 @@ Es para KDE Plasma con Wayland en Arch, CachyOS y los que se basan en ellos. Él
 - instala con pacman lo que falte;
 - compila el efecto de cristal para tu KWin;
 - pone miau-shell como tu escritorio, en ese momento y en cada sesión, y apaga el de Plasma **sin desinstalarlo**;
-- pone Fotos en lugar de Gwenview, el `Alt + Tab` con tu tema, y las capturas y grabaciones en lugar de Spectacle. Los menús de las apps en la barra también se pueden elegir.
+- pone Fotos en lugar de Gwenview, el `Alt + Tab` con tu tema, y las capturas y grabaciones en lugar de Spectacle, y el administrador de tareas en lugar del Monitor del sistema. Los menús de las apps en la barra también se pueden elegir.
 
 Al abrirlo otra vez, actualiza, repara o **quita miau-shell y devuelve todo lo de KDE**: el escritorio, los atajos, `Alt + Tab` y las imágenes. Tu configuración se queda en `~/.config/miau-shell`.
 

@@ -28,6 +28,7 @@ mod launcher;
 mod liquid_glass;
 mod menubar;
 mod mixer;
+mod monitor;
 mod notifications;
 mod osd;
 mod overflow_drawer;
@@ -136,6 +137,7 @@ fn main() {
     match args.next() {
         Some(a) if a == photos::WORD => return photos::run(args.collect()),
         Some(a) if a == tv::WORD => return tv::run(args.collect()),
+        Some(a) if a == monitor::WORD => return monitor::run(args.collect()),
         Some(a) if a == "--version" => return println!("miau-shell {}", update::VERSION),
         Some(a) if [setup::REPLACE, setup::GIVE_BACK, setup::PREPARE, setup::UNDO].iter().any(|w| a == *w) => {
             let more = args.next().unwrap_or_default();
@@ -170,6 +172,11 @@ fn main() {
         let primary_conn = primary_mon
             .as_ref()
             .and_then(|m| m.connector().map(|s| s.to_string()));
+        // Before looking for the applications: these are some of them. Almost always there is nothing to write
+        monitor::install(pre_cfg.tasks_ours != Some(false));
+        photos::install();
+        tv::install();
+        clock::install();
         let shared = state::AppState::new(pre_cfg, mx, my, sw, sh, primary_conn);
         let shared_tray = tray::TrayManager::new();
         let ctx_menu =
@@ -486,12 +493,6 @@ fn main() {
             });
             app.add_action(&act);
         }
-        std::thread::spawn(|| {
-            photos::install();
-            tv::install();
-            clock::install();
-        });
-
         let desktop_win = desktop::build_desktop(
             app,
             shared.clone(),
@@ -830,6 +831,7 @@ fn main() {
                 shortcuts::Shortcut::ClearNotifications => notifs.clear_all(),
                 shortcuts::Shortcut::NextWallpaper => slides::next(&st),
                 shortcuts::Shortcut::Capture => capture.choose(capture::Purpose::Picture),
+                shortcuts::Shortcut::Tasks => monitor::open(&st),
                 shortcuts::Shortcut::RecordRegion => tools.film(tools::Film::Region),
                 shortcuts::Shortcut::RecordScreen => tools.film(tools::Film::Screen),
                 shortcuts::Shortcut::RecordWindow => tools.film(tools::Film::Window),
@@ -840,12 +842,16 @@ fn main() {
                 let st = first.clone();
                 glib::spawn_future_local(async move {
                     let has = |keys: Option<bool>| keys.is_some();
-                    let (captures, records) = {
+                    let (captures, records, tasks) = {
                         let c = &st.borrow().config;
-                        (has(c.capture_key_ours), has(c.recording.keys_ours))
+                        (has(c.capture_key_ours), has(c.recording.keys_ours), has(c.tasks_ours))
                     };
                     if !captures && shortcuts::give_keys(shortcuts::Keys::Capture, true).await {
                         st.borrow_mut().config.capture_key_ours = Some(true);
+                        st.borrow().config.save();
+                    }
+                    if !tasks && shortcuts::give_keys(shortcuts::Keys::Tasks, true).await {
+                        st.borrow_mut().config.tasks_ours = Some(true);
                         st.borrow().config.save();
                     }
                     if !records && recorder::available() && shortcuts::give_keys(shortcuts::Keys::Record, true).await {

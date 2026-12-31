@@ -80,6 +80,7 @@ fn unit(w: f32, h: f32) -> f32 {
 
 /// `miau-shell tv [--instalar theme]`
 pub fn run(args: Vec<std::ffi::OsString>) {
+    crate::state::call_process(c"miau-tv");
     if let Some(at) = args.iter().position(|a| a == INSTALL) {
         let said = args.get(at + 1).ok_or("¿Qué tema? miau-shell tv --instalar archivo.miautema".to_string()).and_then(|f| theme::install(Path::new(f)));
         match said {

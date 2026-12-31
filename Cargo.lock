@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "miau-shell"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -757,6 +757,7 @@ dependencies = [
  "gtk4",
  "gtk4-layer-shell",
  "image",
+ "libc",
  "moxcms",
  "pangocairo",
  "png",

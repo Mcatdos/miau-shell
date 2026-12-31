@@ -154,6 +154,16 @@ pub fn build_taskbar(
                 },
                 ContextMenuEntry::Separator,
                 ContextMenuEntry::Action {
+                    icon: "miaunitor".into(),
+                    label: "Administrador de tareas".into(),
+                    destructive: false,
+                    on_click: {
+                        let st = st_p.clone();
+                        Box::new(move || crate::monitor::open(&st))
+                    },
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Action {
                     icon: "list-add".into(),
                     label: "Agregar widgets...".into(),
                     destructive: false,

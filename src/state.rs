@@ -116,6 +116,12 @@ pub fn user_command(program: &str) -> std::process::Command {
 }
 
 /// Returns unused glibc heap pages back to Linux immediately so idle RAM stays minimal.
+/// How the system calls this process, for the ones that are not the shell although they are the same program.
+pub fn call_process(name: &std::ffi::CStr) {
+    // SAFETY: the name is a string with its end, and it only changes how this process is called.
+    unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
+}
+
 pub fn trim_heap() {
     unsafe {
         let _ = malloc_trim(0);

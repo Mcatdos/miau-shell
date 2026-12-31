@@ -473,14 +473,13 @@ pub fn make_first_available_icon(candidates: &[&str], pixel_size: i32) -> gtk4::
 }
 
 fn find_in_pixmaps(name: &str) -> Option<PathBuf> {
-    let base = Path::new("/usr/share/pixmaps");
-    for ext in ["svg", "png", "xpm", "ico"] {
-        let p = base.join(format!("{name}.{ext}"));
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    // The ones of the shell too: GTK does not see a folder that was made after it looked
+    let own = dirs::data_dir().map(|d| d.join("icons/hicolor/scalable/apps"));
+    let folders = [Some(PathBuf::from("/usr/share/pixmaps")), own];
+    folders.into_iter().flatten().find_map(|base| {
+        let files = ["svg", "png", "xpm", "ico"].map(|ext| base.join(format!("{name}.{ext}")));
+        files.into_iter().find(|p| p.is_file())
+    })
 }
 
 #[cfg(test)]

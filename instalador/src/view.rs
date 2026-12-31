@@ -66,7 +66,7 @@ type Option6 = (&'static str, &'static str, fn(&mut Plan) -> &mut bool);
 
 /// What each one takes the place of.
 const OPTIONS: [Option6; 6] = [
-    ("Barra, cajón de apps, paneles, avisos y escritorio", "En lugar de plasmashell", |p| &mut p.desktop),
+    ("Barra, cajón de apps, paneles, avisos y escritorio", "En lugar de plasmashell, con su propio administrador de tareas", |p| &mut p.desktop),
     ("Cristal con refracción", "Un efecto que se compila para tu KWin", |p| &mut p.glass),
     ("Fotos", "Abre las imágenes en lugar de Gwenview", |p| &mut p.photos),
     ("Alt + Tab con tu tema", "En lugar del de KDE", |p| &mut p.alt_tab),
@@ -310,7 +310,7 @@ impl View {
         c.text(EDGE, 160.0, 18.0, true, WHITE, "¿Quitar miau-shell?");
         let what = [
             "Vuelve el escritorio de Plasma, ahora mismo.",
-            "Vuelven a KDE los atajos de Spectacle, su Alt + Tab y las imágenes.",
+            "Vuelven los atajos de KDE, su Alt + Tab, su Monitor del sistema y las imágenes.",
             "Se borran el programa y el efecto de cristal de KWin (te pide tu contraseña).",
             "Tu configuración se queda en ~/.config/miau-shell, por si vuelves.",
             "Los programas que instaló pacman también se quedan.",

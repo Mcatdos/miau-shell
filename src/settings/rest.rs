@@ -346,6 +346,13 @@ pub fn more(sheet: &Sheet) {
         crate::menubar::turn(on);
         crate::state::notify_windows_change(&me.state);
     });
+    let g = sheet.group("Administrador de tareas");
+    let detail = "Miaunitor, con Win + Esc, en lugar del Monitor del sistema de KDE. Ctrl + Mayús + Esc lo abre siempre";
+    g.toggle("En lugar del de KDE", detail, c.tasks_ours.unwrap_or(true), |me, on| {
+        crate::monitor::install(on);
+        hand_keys(me, Keys::Tasks, on, |c, on| c.tasks_ours = Some(on));
+    });
+    g.button("Abrirlo", "Qué está abierto y cuánto gasta", "Abrir", |me| crate::monitor::open(&me.state));
     let g = sheet.group("Atajos de teclado");
     let keys = "Win: cajón · Win + 1 a 9: apps de la barra · Win + V: portapapeles · Win + Ctrl + Re Pág o Av Pág: ventana anterior o siguiente · Win + Q: actividades";
     g.button("Cambiarlos", keys, "Abrir en KDE", |_| crate::apps::run_command("systemsettings", &["kcm_keys"]));

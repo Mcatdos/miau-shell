@@ -573,6 +573,9 @@ pub struct ShellConfig {
     /// changes in System Settings is respected.
     #[serde(default)]
     pub capture_key_ours: Option<bool>,
+    /// Who is the task manager, with its key: Miaunitor or the one of KDE. Empty until it has been given once.
+    #[serde(default)]
+    pub tasks_ours: Option<bool>,
     #[serde(default)]
     pub recording: crate::recorder::RecordConfig,
     /// The menus of the programs in the taskbar.
@@ -662,6 +665,7 @@ impl Default for ShellConfig {
             launcher_x: None,
             launcher_y: None,
             capture_key_ours: None,
+            tasks_ours: None,
             recording: Default::default(),
             global_menu: false,
             switcher_ours: false,

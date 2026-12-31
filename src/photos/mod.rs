@@ -52,6 +52,7 @@ image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-a
 
 /// `miau-shell fotos [--editar | --convertir] [files or folder]`
 pub fn run(args: Vec<std::ffi::OsString>) {
+    crate::state::call_process(c"miau-fotos");
     let [edit, convert] = [EDIT, CONVERT].map(|word| args.iter().any(|a| a == word));
     let paths: Vec<PathBuf> = args.iter().filter(|a| *a != EDIT && *a != CONVERT).filter_map(|a| gio::File::for_commandline_arg(a).path()).collect();
     // While GTK wakes up

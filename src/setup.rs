@@ -130,8 +130,12 @@ fn undo() -> Result<(), String> {
     if c.recording.keys_ours == Some(true) {
         context.block_on(give_keys(Keys::Record, false));
     }
+    if c.tasks_ours == Some(true) {
+        context.block_on(give_keys(Keys::Tasks, false));
+    }
+    crate::monitor::uninstall();
     // If it comes back, it asks for them again
-    (c.capture_key_ours, c.recording.keys_ours, c.global_menu) = (None, None, false);
+    (c.capture_key_ours, c.recording.keys_ours, c.tasks_ours, c.global_menu) = (None, None, None, false);
     c.save();
     let _ = Command::new("wpctl").args(["settings", "linking.pause-playback", "true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     give_back()
