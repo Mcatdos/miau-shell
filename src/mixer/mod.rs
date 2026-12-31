@@ -6,6 +6,12 @@
 //! shell is not there. `plan` compares what there is with what there should be; it is asked every time that
 //! something changes in the sound, from `audio_home`.
 
+mod board;
+mod graph;
+mod window;
+
+pub use window::Mixer;
+
 use crate::audio_home::{self, Side};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +43,9 @@ pub struct Bus {
     pub side: Side,
     #[serde(default)]
     pub legs: Vec<Leg>,
+    /// Made for only one program, with several cables: its key. The user does not see it as a mixer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<String>,
 }
 
 impl Bus {
@@ -50,7 +59,10 @@ impl Bus {
     }
 
     fn null_sink(&self) -> String {
-        let name: String = self.name.chars().map(|c| if "\"'\\".contains(c) { ' ' } else { c }).collect();
+        let mut name: String = self.name.chars().map(|c| if "\"'\\".contains(c) { ' ' } else { c }).collect();
+        if self.own.is_some() {
+            name.push_str(if self.side == Side::Out { " · salidas" } else { " · entradas" });
+        }
         let class = if self.side == Side::In { "media.class=Audio/Source/Virtual channel_map=front-left,front-right " } else { "" };
         format!("sink_name={} {class}sink_properties='device.description=\"{name}\" node.virtual=true'", self.node())
     }
@@ -116,8 +128,35 @@ fn save(buses: &[Bus]) {
 
 // ------------------------------------------------------------------- for the user
 
+/// The ones that the user has made.
 pub fn buses(side: Side) -> Vec<Bus> {
-    state().buses.iter().filter(|b| b.side == side).cloned().collect()
+    state().buses.iter().filter(|b| b.side == side && b.own.is_none()).cloned().collect()
+}
+
+fn all() -> Vec<Bus> {
+    state().buses.clone()
+}
+
+/// Whether this device is the hidden one of a program.
+pub fn is_own(device: &str) -> bool {
+    state().buses.iter().any(|b| b.own.is_some() && b.node() == device)
+}
+
+/// The program is somewhere else now: its hidden channel is not needed.
+pub fn drop_own(side: Side, key: &str, device: Option<&str>) {
+    let old = state().buses.iter().find(|b| b.side == side && b.own.as_deref() == Some(key)).map(Bus::node);
+    if let Some(node) = old.filter(|n| Some(n.as_str()) != device) {
+        change(|all| {
+            all.retain(|b| b.node() != node);
+            // Whoever was listening to it does not have it any more
+            let heard = format!("{node}.monitor");
+            all.iter_mut().for_each(|b| b.legs.retain(|l| l.device != heard));
+        });
+    }
+}
+
+fn free_id(all: &[Bus]) -> String {
+    (1..).map(|n: u32| n.to_string()).find(|id| !all.iter().any(|b| b.id == *id)).unwrap_or_default()
 }
 
 pub fn any() -> bool {
@@ -143,8 +182,20 @@ pub fn add(side: Side, name: &str, devices: &[String]) -> String {
     let legs = devices.iter().map(|d| Leg { device: d.clone(), volume: 100, muted: false }).collect();
     let mut node = String::new();
     change(|all| {
-        let id = (1..).map(|n: u32| n.to_string()).find(|id| !all.iter().any(|b| b.id == *id)).unwrap_or_default();
-        let bus = Bus { id, name: name.into(), side, legs };
+        let bus = Bus { id: free_id(all), name: name.into(), side, legs, own: None };
+        node = bus.node();
+        all.push(bus);
+    });
+    node
+}
+
+/// The hidden one of a program.
+fn add_own(side: Side, key: &str, legs: Vec<Leg>) -> String {
+    let name = key.split_once(':').map_or(key, |(_, name)| name).to_string();
+    let mut node = String::new();
+    change(|all| {
+        all.retain(|b| b.side != side || b.own.as_deref() != Some(key));
+        let bus = Bus { id: free_id(all), name, side, legs, own: Some(key.into()) };
         node = bus.node();
         all.push(bus);
     });
@@ -154,7 +205,11 @@ pub fn add(side: Side, name: &str, devices: &[String]) -> String {
 pub fn remove(node: &str) {
     let side = if node.starts_with(OUT) { Side::Out } else { Side::In };
     audio_home::forget_device(side, node);
-    change(|all| all.retain(|b| b.node() != node));
+    change(|all| {
+        all.retain(|b| b.node() != node);
+        let heard = format!("{node}.monitor");
+        all.iter_mut().for_each(|b| b.legs.retain(|l| l.device != node && l.device != heard));
+    });
 }
 
 pub fn rename(node: &str, name: &str) {
@@ -327,7 +382,7 @@ mod tests {
 
     fn bus(id: &str, side: Side, devices: &[&str]) -> Bus {
         let legs = devices.iter().map(|d| Leg { device: d.to_string(), volume: 100, muted: false }).collect();
-        Bus { id: id.into(), name: "Mi 'canal'".into(), side, legs }
+        Bus { id: id.into(), name: "Mi 'canal'".into(), side, legs, own: None }
     }
 
     /// What `pactl` would list after doing it.

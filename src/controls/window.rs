@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The names are the ones of `gapplication action dev.obed.MiauShell panel`.
-const PANELS: [(&str, &str); 14] = [
+const PANELS: [(&str, &str); 15] = [
     ("launcher", "Cajón de apps"),
     ("tv", "Modo TV"),
     ("clipboard", "Portapapeles"),
@@ -21,6 +21,7 @@ const PANELS: [(&str, &str); 14] = [
     ("record-screen", "Grabar pantalla"),
     ("replay", "Guardar repetición"),
     ("tools", "Herramientas"),
+    ("mixer", "Mezclador"),
     ("audio", "Sonido"),
     ("bluetooth", "Bluetooth"),
     ("network", "Red"),

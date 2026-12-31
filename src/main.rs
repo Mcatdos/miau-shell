@@ -210,6 +210,7 @@ fn main() {
         let osd = osd::Osd::new(app, shared.clone(), primary_mon.as_ref());
         let clock = clock::Clock::start(app, &shared, notif_center.clone());
         let controls = controls::Controls::start(app, &shared, &osd);
+        let mixer = mixer::Mixer::start(app, &shared);
         let recorder = recorder::Recorder::new(shared.clone(), notif_center.clone(), osd.clone());
         let capture = capture::Capture::new(app, shared.clone(), notif_center.clone(), osd.clone(), recorder.clone());
         let tools = tools::Tools::new(notif_center.clone(), osd.clone(), capture.clone(), recorder.clone());
@@ -428,6 +429,7 @@ fn main() {
                     Some("replay") => return films.recorder().save_replay(),
                     Some("tv") => return tv::open(),
                     Some("controls") => return hands.open(None),
+                    Some("mixer") => return mixer.open(),
                     Some("audio") => quick_panel::QuickTab::Audio,
                     Some("network") => quick_panel::QuickTab::Network,
                     Some("power") => quick_panel::QuickTab::Power,

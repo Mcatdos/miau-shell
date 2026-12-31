@@ -1173,6 +1173,82 @@ scrollbar slider {
     background: alpha(var(--fg), 0.10);
 }
 
+/* ── Mixer ── */
+.mix-head {
+    margin: 6px 18px 10px;
+}
+
+.mix-head button {
+    margin-left: 4px;
+}
+
+.mix-board {
+    padding: 0 18px 24px;
+}
+
+/* The cable that is being pulled takes it from here */
+.mix-board > widget {
+    color: var(--accent);
+}
+
+.mix-node {
+    padding: 10px 10px 8px;
+    border-radius: calc(16px * var(--round));
+    /* Solid: the cables that go to the other side pass behind */
+    background-color: var(--panel);
+    background-image: linear-gradient(alpha(var(--fg), 0.075), alpha(var(--fg), 0.075));
+    border: 1px solid alpha(var(--edge), 0.10);
+}
+
+.mix-closed > * {
+    opacity: 0.50;
+}
+
+.mix-port {
+    margin-top: 16px;
+    min-width: 14px;
+    min-height: 14px;
+    border: 2px solid alpha(var(--fg), 0.38);
+    border-radius: 9999px;
+}
+
+.mix-port:hover,
+.mix-port-open {
+    border-color: var(--accent);
+    background: alpha(var(--accent), 0.30);
+}
+
+.p-row.mix-menu {
+    padding: 3px 4px;
+    min-height: 20px;
+}
+
+.p-row.mix-row {
+    padding: 4px 6px;
+    min-height: 20px;
+}
+
+.mix-option {
+    font-size: 13px;
+    color: alpha(var(--fg), 0.90);
+}
+
+.mix-summary {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-text);
+}
+
+.p-slider-row.mix-volume {
+    margin: 0 2px;
+}
+
+.mix-pop > contents {
+    padding: 14px;
+    background: var(--panel);
+    color: var(--fg);
+}
+
 /* ── Controls and keyboards ── */
 window.settings,
 window.controls {

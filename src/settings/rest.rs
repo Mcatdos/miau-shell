@@ -217,9 +217,10 @@ fn heard(sheet: &Sheet, r: &RecordConfig) {
             Hear::Only | Hear::Except => apps_heard(sheet, &g, r),
             Hear::Output => {
                 if let Some(now) = ui.sound.borrow().clone() {
-                    let devices: Vec<String> = now.sinks.iter().map(|d| d.name.clone()).collect();
+                    let sinks: Vec<_> = now.sinks.iter().filter(|d| !crate::mixer::is_own(&d.name)).collect();
+                    let devices: Vec<String> = sinks.iter().map(|d| d.name.clone()).collect();
                     let chosen = devices.iter().position(|d| *d == r.output);
-                    let names: Vec<&str> = std::iter::once("Elige una").chain(now.sinks.iter().map(|d| d.description.as_str())).collect();
+                    let names: Vec<&str> = std::iter::once("Elige una").chain(sinks.iter().map(|d| d.description.as_str())).collect();
                     g.list("Salida", "Se graba todo lo que sale por ella", &names, chosen.map_or(0, |i| i + 1), move |me, i| {
                         let device = i.checked_sub(1).and_then(|i| devices.get(i)).cloned().unwrap_or_default();
                         hear(me, |c| c.output = device);
@@ -236,7 +237,7 @@ fn heard(sheet: &Sheet, r: &RecordConfig) {
         let first = first.clone();
         hear(me, |c| c.microphones = if on { Vec::new() } else { first });
     });
-    for d in now.sources.iter().filter(|_| !r.microphones.is_empty()) {
+    for d in now.sources.iter().filter(|d| !r.microphones.is_empty() && !crate::mixer::is_own(&d.name)) {
         let device = d.name.clone();
         g.toggle(&d.description, "", r.microphones.contains(&d.name), move |me, on| {
             hear(me, |c| {

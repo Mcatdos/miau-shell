@@ -308,7 +308,9 @@ pub fn view(side: Side) -> View {
 
 /// `None`: whatever the main one is.
 pub fn choose_app(side: Side, id: u32, key: &str, device: Option<String>) {
+    let to = device.clone();
     change(side, |k| k.choose_app(id, key, device));
+    crate::mixer::drop_own(side, key, to.as_deref());
 }
 
 pub fn choose_main(side: Side, device: &str) {
@@ -350,6 +352,7 @@ pub fn programs(side: Side) -> Vec<Program> {
 
 /// All that a program sounds, now and later, goes to this device. `None`: whatever the main one is.
 pub fn choose_program(side: Side, key: &str, device: Option<String>) {
+    let to = device.clone();
     change(side, |k| {
         let ids: Vec<u32> = k.keys.iter().filter(|(_, of)| *of == key).map(|(id, _)| *id).collect();
         for id in ids {
@@ -360,6 +363,12 @@ pub fn choose_program(side: Side, key: &str, device: Option<String>) {
             None => k.memory.apps.remove(key),
         };
     });
+    crate::mixer::drop_own(side, key, to.as_deref());
+}
+
+/// The devices that can be used now, the ones of the mixer too.
+pub fn ready(side: Side) -> Vec<String> {
+    home().side(side).ready.clone()
 }
 
 /// It is not going to come back: its programs follow the main one.

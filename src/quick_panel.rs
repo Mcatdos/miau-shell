@@ -371,6 +371,17 @@ impl QuickPanel {
             }
             self.missing_and_spare(&list, Side::Out, &home, &snap.sinks);
         }
+        {
+            let row = ui::row(Some(&ui::icon("audio-card-symbolic", 18)), "Mezclador", "Cada app a varias salidas, con cables");
+            row.append(&ui::icon("go-next-symbolic", 14));
+            let b = ui::row_button(&row);
+            let me = self.clone();
+            b.connect_clicked(move |_| {
+                me.hide();
+                open_mixer();
+            });
+            list.append(&b);
+        }
         list.append(&ui::section("Aplicaciones"));
         if snap.app_streams.is_empty() {
             list.append(&ui::empty("Aquí aparece cada app que esté sonando, con su volumen y su salida."));
@@ -378,7 +389,8 @@ impl QuickPanel {
         for app in &snap.app_streams {
             let want = home.want(app.index);
             // Its own one is not connected
-            let away = want.filter(|w| !snap.sinks.iter().any(|s| s.name == *w));
+            let several = want.is_some_and(crate::mixer::is_own);
+            let away = want.filter(|w| !several && !snap.sinks.iter().any(|s| s.name == *w));
             let on = snap.sinks.iter().find(|s| s.index == app.sink_index);
             let media = match away {
                 Some(_) => on.map_or("Desconectada".into(), |s| format!("Por ahora en {}", s.description)),
@@ -386,7 +398,15 @@ impl QuickPanel {
                 None => app.media_name.clone(),
             };
             let row = ui::row(Some(&make_themed_icon(&app.icon_name, 24)), &app.app_name, &media);
-            if snap.sinks.len() > 1 || away.is_some() {
+            if several {
+                let b = ui::text_button("Varias salidas");
+                let me = self.clone();
+                b.connect_clicked(move |_| {
+                    me.hide();
+                    open_mixer();
+                });
+                row.append(&b);
+            } else if snap.sinks.len() > 1 || away.is_some() {
                 let mut names = vec![String::new()];
                 let mut labels = vec!["La principal".to_string()];
                 for s in &snap.sinks {
@@ -1538,6 +1558,13 @@ impl QuickPanel {
     }
 }
 
+/// Opens the board of the mixer.
+pub fn open_mixer() {
+    if let Some(app) = gtk4::gio::Application::default() {
+        app.activate_action("panel", Some(&"mixer".to_variant()));
+    }
+}
+
 /// Opens the window of settings in one of its sections.
 pub fn open_settings(page: &str) {
     if let Some(app) = gtk4::gio::Application::default() {
@@ -1547,6 +1574,8 @@ pub fn open_settings(page: &str) {
 
 /// The devices of the mixer, as the user calls them.
 fn named(mut devices: Vec<AudioDevice>) -> Vec<AudioDevice> {
+    // The hidden ones of the programs with several cables are only seen on the board
+    devices.retain(|d| !crate::mixer::is_own(&d.name));
     for d in &mut devices {
         if let Some(name) = crate::mixer::name_of(&d.name) {
             (d.description, d.icon_name) = (name, "audio-card".into());
