@@ -328,6 +328,8 @@ python3 tv-animacion.py revisar *.webp
 python3 tv-animacion.py hoja juego.webp juego.png
 ```
 
+Se guardan sin pérdida, para que los brillos y degradados salgan limpios. Si lleva fotos o texturas y pesa demasiado, `--calidad 90` la hace mucho más ligera; no bajes de ahí, porque en una tele los degradados oscuros salen con bloques y manchas que se arrastran.
+
 `revisar` dice si cada archivo sirve para su nombre, y en qué momento tapa todo. Lo que marque `MAL` hay que corregirlo. `hoja` pone doce momentos en una imagen, con cuadritos donde es transparente: **mírala siempre**, porque `revisar` no sabe si se ve bien.
 
 Si no usas HTML, saca los cuadros en PNG con transparencia a una carpeta (`0001.png`, `0002.png`…):

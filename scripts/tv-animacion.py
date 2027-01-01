@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convierte, revisa y enseña las animaciones del modo TV de miau-shell.
 
-    tv-animacion.py hacer  escena.html inicio.webp [--fps 60] [--dur 2.8] [--ancho 1280] [--alto 720] [--calidad 82]
+    tv-animacion.py hacer  escena.html inicio.webp [--fps 60] [--dur 2.8] [--ancho 1280] [--alto 720] [--calidad 100]
     tv-animacion.py revisar inicio.webp [juego.webp ...]
     tv-animacion.py hoja   inicio.webp hoja.png
 
@@ -117,12 +117,13 @@ class Browser:
 
 
 def save(pictures, a):
-    """Cada cuadro entero. Guardar solo lo que cambia pesa menos, pero se salta los cambios suaves y deja restos en los brillos."""
+    """Con calidad 100, sin pérdida. Con menos, cada cuadro entero: guardar solo lo que cambia deja restos en los brillos."""
     from PIL import Image
     pictures = (Image.open(p).convert("RGBA") for p in pictures)
     lasts = (round((n + 1) * 1000 / a.fps) - round(n * 1000 / a.fps) for n in itertools.count())
     first = next(pictures)
-    first.save(a.salida, "WEBP", save_all=True, append_images=pictures, duration=list(itertools.islice(lasts, a.cuantos)), loop=0, quality=a.calidad, method=4, kmin=0, kmax=1)
+    how = {"lossless": True, "quality": 60, "method": 4} if a.calidad >= 100 else {"quality": a.calidad, "method": 4, "kmin": 0, "kmax": 1}
+    first.save(a.salida, "WEBP", save_all=True, append_images=pictures, duration=list(itertools.islice(lasts, a.cuantos)), loop=0, **how)
 
 
 def make(a):
@@ -216,8 +217,8 @@ def check(file):
             bad.append("el último cuadro no es transparente: al terminar desaparecería de golpe")
         if not shortest <= end <= longest:
             notes.append(f"lo normal para {kind} es de {shortest} a {longest} s")
-        if weight > 3 << 20:
-            notes.append("pesa más de 3 MB")
+        if weight > 8 << 20:
+            notes.append("pesa más de 8 MB: prueba con --calidad 90")
     elif kind in LOOPS:
         if kind != "fondo" and alphas and min(a[0] for a in alphas) == 255:
             bad.append("no tiene transparencia")
@@ -269,7 +270,7 @@ def main():
     m = s.add_parser("hacer", help="de HTML, o de una carpeta de PNG, a WebP con transparencia")
     m.add_argument("entrada")
     m.add_argument("salida")
-    for name, kind, usual in [("--fps", int, 60), ("--dur", float, 0), ("--ancho", int, 1280), ("--alto", int, 720), ("--calidad", int, 82)]:
+    for name, kind, usual in [("--fps", int, 60), ("--dur", float, 0), ("--ancho", int, 1280), ("--alto", int, 720), ("--calidad", int, 100)]:
         m.add_argument(name, type=kind, default=usual)
     r = s.add_parser("revisar", help="dice si sirven")
     r.add_argument("archivos", nargs="+")

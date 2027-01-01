@@ -2969,10 +2969,13 @@ fn follow_visibility(win: &gtk4::ApplicationWindow, app: &gtk4::Application, sta
         });
         win.add_controller(pointer);
     }
-    let last = Cell::new(None);
+    let last = Rc::new(Cell::new(None));
     let apply: Rc<dyn Fn()> = {
-        let (win, edge, state) = (win.clone(), edge.clone(), state.clone());
+        let (win, edge, state, last) = (win.clone(), edge.clone(), state.clone(), last.clone());
         Rc::new(move || {
+            if state.borrow().tv_in_front {
+                return;
+            }
             let how = state.borrow().config.dock_visibility;
             if last.replace(Some(how)) == Some(how) {
                 return;
@@ -2990,6 +2993,28 @@ fn follow_visibility(win: &gtk4::ApplicationWindow, app: &gtk4::Application, sta
         })
     };
     apply();
+    {
+        let (win, edge, apply) = (win.clone(), edge.clone(), apply.clone());
+        let (before, st) = (Cell::new(false), state.clone());
+        let follow = Rc::new(move || {
+            let (tv, raised) = (st.borrow().tv_in_front, st.borrow().dock_is_raised());
+            let usual = if tv { Layer::Bottom } else { Layer::Top };
+            // Not hidden: KWin would give the keyboard to the desktop
+            edge.set_layer(usual);
+            win.set_layer(if raised { Layer::Overlay } else { usual });
+            if before.replace(tv) == tv {
+                return;
+            }
+            // Its room is for the game too
+            if tv {
+                win.set_exclusive_zone(0);
+            } else {
+                last.set(None);
+                apply();
+            }
+        });
+        state.borrow_mut().on_dock_away_change.push(follow);
+    }
     let mut st = state.borrow_mut();
     st.on_layout_change.push(apply);
     st.on_monitor_change.push(Rc::new(move |mon| {
@@ -3328,6 +3353,7 @@ pub fn build_secondary_taskbar(
         let menu_r = ctx_menu.clone();
         let conn_r = connector.clone();
         Rc::new(move || {
+            let (tv, away) = (st_r.borrow().tv_in_front, st_r.borrow().dock_is_away());
             let (is_primary, sec, icon_sz, pad, mb, dark, pinned_ids, open_wins, show_titles) = {
                 let st = st_r.borrow();
                 (
@@ -3369,7 +3395,12 @@ pub fn build_secondary_taskbar(
                 return;
             }
             if gtk4_layer_shell::is_supported() {
-                win_r.auto_exclusive_zone_enable();
+                win_r.set_layer(if away { Layer::Bottom } else { Layer::Top });
+                if tv {
+                    win_r.set_exclusive_zone(0);
+                } else {
+                    win_r.auto_exclusive_zone_enable();
+                }
             }
             if !win_r.is_visible() {
                 win_r.present();
@@ -3541,6 +3572,7 @@ pub fn build_secondary_taskbar(
         st.on_pins_change.push(rebuild_all.clone());
         st.on_windows_change.push(rebuild_all.clone());
         st.on_layout_change.push(rebuild_all.clone());
+        st.on_dock_away_change.push(rebuild_all.clone());
         st.on_secondary_change.push(rebuild_all.clone());
     }
     {

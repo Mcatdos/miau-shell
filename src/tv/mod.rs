@@ -7,10 +7,12 @@
 //! - `stage` and `views/`: the games drawn, and each way of laying them out.
 //! - `backdrop`: what is behind. `veil`: the WebP animations that go over everything.
 //! - `theme` and `themes/`: what changes all of that, and how it is installed.
+//! - `front`: who is over whom: the game, this or Steam.
 //! - `window`: puts them together.
 
 mod art;
 mod backdrop;
+mod front;
 mod games;
 mod pad;
 mod page;
@@ -123,6 +125,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
     });
     tv.start();
     crate::ui::run_until_closed(tv.win(), Duration::from_secs(3));
+    front::stop();
 }
 
 /// Two would fight for the controller. The name is kept while `bus` is.

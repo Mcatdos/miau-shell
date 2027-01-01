@@ -61,7 +61,8 @@ pub fn find() -> Vec<Game> {
 impl Game {
     pub fn play(&self) {
         match &self.start {
-            Start::Steam(id) => crate::apps::run_command("steam", &[&format!("steam://rungameid/{id}")]),
+            // If it was closed, without its window
+            Start::Steam(id) => crate::apps::run_command("steam", &["-silent", &format!("steam://rungameid/{id}")]),
             Start::App(file) => {
                 if let Some(app) = crate::apps::read_launcher(file) {
                     app.launch();

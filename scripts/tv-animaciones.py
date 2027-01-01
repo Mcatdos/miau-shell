@@ -253,8 +253,8 @@ def make(name):
     count = round(lasts * FPS)
     drawn = (Image.fromarray(pixels(draw, n / FPS), "RGBA") for n in range(count))
     times = [round((n + 1) * 1000 / FPS) - round(n * 1000 / FPS) for n in range(count)]
-    # Cada cuadro entero: guardando solo lo que cambia quedan restos en los brillos
-    next(drawn).save(to, save_all=True, append_images=drawn, duration=times, loop=0, quality=82, method=4, kmin=0, kmax=1)
+    # Sin pérdida: con ella los brillos suaves salen con bloques y anillos que se arrastran, sobre todo en una tele
+    next(drawn).save(to, save_all=True, append_images=drawn, duration=times, loop=0, lossless=True, quality=60, method=4)
     print(f"{to.name}: {count} cuadros, {to.stat().st_size // 1024} KB")
 
 

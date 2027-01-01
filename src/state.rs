@@ -200,6 +200,8 @@ pub struct AppState {
     pub quick_panel_visible: bool,
     pub clipboard_visible: bool,
     pub dock_reserved_bottom: i32,
+    /// The TV mode or one of its games is in front, and the taskbar would be in the way.
+    pub tv_in_front: bool,
     pub last_dock_click: Option<Instant>,
     pub save_gen: u64,
     pub on_change: Vec<Rc<dyn Fn()>>,
@@ -210,6 +212,7 @@ pub struct AppState {
     pub on_monitor_change: Vec<Rc<dyn Fn(&gdk::Monitor)>>,
     pub on_secondary_change: Vec<Rc<dyn Fn()>>,
     pub on_dock_overlay_change: Vec<Rc<dyn Fn(bool)>>,
+    pub on_dock_away_change: Vec<Rc<dyn Fn()>>,
     /// Volume, network, energy... may have changed.
     pub on_status_change: Vec<Rc<dyn Fn()>>,
     pub on_marks_change: Vec<Rc<dyn Fn()>>,
@@ -291,6 +294,7 @@ impl AppState {
             quick_panel_visible: false,
             clipboard_visible: false,
             dock_reserved_bottom: 72,
+            tv_in_front: false,
             last_dock_click: None,
             save_gen: 0,
             on_change: Vec::new(),
@@ -301,6 +305,7 @@ impl AppState {
             on_monitor_change: Vec::new(),
             on_secondary_change: Vec::new(),
             on_dock_overlay_change: Vec::new(),
+            on_dock_away_change: Vec::new(),
             on_status_change: Vec::new(),
             press_task: None,
             task_marks: Default::default(),
@@ -421,6 +426,15 @@ impl AppState {
     }
 
     /// Whether live KWin GPU blur (via GTK 4.24 CSS `backdrop-filter` -> `ext_background_effect_v1`) is active.
+    /// Under the windows. With the applications or a panel open it is needed, whoever is in front.
+    pub fn dock_is_away(&self) -> bool {
+        self.tv_in_front && !self.dock_is_raised()
+    }
+
+    pub fn dock_is_raised(&self) -> bool {
+        self.launcher_visible || self.quick_panel_visible || self.clipboard_visible
+    }
+
     pub fn use_live_gpu_blur(&self) -> bool {
         self.config.live_backdrop_enabled
     }
@@ -732,12 +746,29 @@ pub fn sync_dock_overlay(state: &SharedState) {
     let (elevate, callbacks) = {
         let st = state.borrow();
         (
-            st.launcher_visible || st.quick_panel_visible || st.clipboard_visible,
+            st.dock_is_raised(),
             st.on_dock_overlay_change.clone(),
         )
     };
     for cb in callbacks {
         cb(elevate);
+    }
+    if state.borrow().tv_in_front {
+        notify_dock_away(state);
+    }
+}
+
+/// Takes the taskbars away, or brings them back.
+pub fn set_tv_in_front(state: &SharedState, on: bool) {
+    if std::mem::replace(&mut state.borrow_mut().tv_in_front, on) != on {
+        notify_dock_away(state);
+    }
+}
+
+fn notify_dock_away(state: &SharedState) {
+    let callbacks = state.borrow().on_dock_away_change.clone();
+    for cb in callbacks {
+        cb();
     }
 }
 

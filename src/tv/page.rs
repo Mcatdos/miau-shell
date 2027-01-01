@@ -22,6 +22,10 @@ pub trait Page {
     fn game(&self) -> Option<Rc<Game>> {
         None
     }
+    /// A game is being opened, or it is already in front of this.
+    fn opening(&self) -> bool {
+        false
+    }
     /// It has just come in sight.
     fn enter(&self) {}
     /// The games, the favorites or the theme have changed.

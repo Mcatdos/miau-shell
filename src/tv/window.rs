@@ -3,6 +3,7 @@
 
 use super::art::Store;
 use super::backdrop::Backdrop;
+use super::front::{self, Doing};
 use super::games::{self, Game};
 use super::pad::{self, Act};
 use super::page::{sign, text, Page};
@@ -45,6 +46,8 @@ struct Inner {
     said: Cell<u32>,
     left: Cell<u32>,
     leaving: Cell<bool>,
+    /// The user has gone to see Steam.
+    steam: Cell<bool>,
     watch: RefCell<Vec<gio::FileMonitor>>,
     pointer: Cell<u32>,
 }
@@ -56,7 +59,7 @@ impl Tv {
     pub fn new() -> Self {
         let config = Config::load();
         let store = Store::default();
-        let win = gtk4::Window::builder().title("Modo TV").decorated(false).default_width(1280).default_height(720).build();
+        let win = gtk4::Window::builder().title(Doing::Nothing.title()).decorated(false).default_width(1280).default_height(720).build();
         win.add_css_class("tv");
         win.add_css_class("clear");
         let head = gtk4::CenterBox::new();
@@ -104,6 +107,7 @@ impl Tv {
             said: Cell::default(),
             left: Cell::default(),
             leaving: Cell::default(),
+            steam: Cell::default(),
             watch: RefCell::default(),
             pointer: Cell::default(),
         }));
@@ -149,6 +153,9 @@ impl Tv {
         let i = &self.0;
         i.body.set_opacity(0.0);
         i.win.present();
+        glib::spawn_future_local(async {
+            front::start().await;
+        });
         let me = self.clone();
         let show = move || {
             me.0.body.set_opacity(1.0);
@@ -195,6 +202,7 @@ impl Tv {
     pub fn play(&self, game: &Rc<Game>) {
         let (me, game) = (self.clone(), game.clone());
         let open = move || {
+            me.0.steam.set(false);
             me.push(Opening::new(&me, &game));
             game.play();
         };
@@ -315,11 +323,29 @@ impl Tv {
         let front = i.panel.borrow().clone().or(page.clone());
         let (Some(page), Some(front)) = (page, front) else { return };
         i.title.set_text(&page.title());
+        self.tell();
         i.backdrop.set_game(page.game().as_deref());
         crate::ui::clear(&i.hints);
         for (act, words) in front.hints() {
             i.hints.append(&self.hint(act, words));
         }
+    }
+
+    /// What is being done, for whoever puts the windows in order.
+    fn tell(&self) {
+        let i = &self.0;
+        let opening = i.pages.borrow().last().is_some_and(|p| p.opening());
+        let doing = if i.steam.get() { Doing::Steam } else if opening { Doing::Opening } else { Doing::Nothing };
+        if i.win.title().as_deref() != Some(doing.title()) {
+            i.win.set_title(Some(doing.title()));
+        }
+    }
+
+    /// Lets the windows of Steam come to the front until this is back in it.
+    pub fn show_steam(&self, address: &str) {
+        self.0.steam.set(true);
+        self.tell();
+        crate::apps::run_command("steam", &[address]);
     }
 
     fn hint(&self, act: Act, words: &str) -> gtk4::Box {
@@ -508,6 +534,8 @@ impl Tv {
         self.0.left.set(turn);
         let me = self.clone();
         if on {
+            self.0.steam.set(false);
+            self.tell();
             // How long it has been played, and what was installed meanwhile
             if turn > 1 {
                 self.find_games();

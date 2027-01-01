@@ -114,9 +114,8 @@ impl About {
         );
         if let Start::Steam(id) = game.start {
             if game.source == "Steam" {
-                me.buttons.add_face(&button("gear", &text("Opciones en Steam", "wide-name"), "choice"), move || {
-                    crate::apps::run_command("steam", &[&format!("steam://gameproperties/{id}")]);
-                });
+                let tv = tv.clone();
+                me.buttons.add_face(&button("gear", &text("Opciones en Steam", "wide-name"), "choice"), move || tv.show_steam(&format!("steam://gameproperties/{id}")));
             }
         }
         let bar = hbox(0);
@@ -176,6 +175,7 @@ impl Page for About {
 
 /// Between asking for a game and its window.
 pub struct Opening {
+    tv: Tv,
     game: Rc<Game>,
     root: gtk4::Overlay,
 }
@@ -200,39 +200,37 @@ impl Opening {
         let words = text(&format!("Abriendo {}…", game.name), "title");
         words.set_xalign(0.5);
         column.append(&words);
-        if matches!(game.start, Start::Steam(_)) {
-            let more = text("Si Steam estaba cerrado puede tardar un poco", "about");
-            more.set_xalign(0.5);
-            column.append(&more);
-        }
+        let of_steam = matches!(game.start, Start::Steam(_));
+        let more = text(if of_steam { "Si Steam estaba cerrado puede tardar un poco" } else { "" }, "about");
+        more.set_xalign(0.5);
+        column.append(&more);
         root.set_child(Some(&column));
-        let me = Rc::new(Self { game: game.clone(), root });
-        // It goes away when the game is in front, or if it never comes
-        let (tv, weak, waited, away) = (tv.clone(), Rc::downgrade(&me), Cell::new(0u32), Cell::new(false));
+        let me = Rc::new(Self { tv: tv.clone(), game: game.clone(), root });
+        // It goes away when the game has been in front and is not any more
+        let (tv, weak, waited, behind) = (tv.clone(), Rc::downgrade(&me), Cell::new(0u32), Cell::new(0u32));
         glib::timeout_add_local(Duration::from_millis(500), move || {
             let Some(me) = weak.upgrade().filter(|me| me.root.parent().is_some()) else { return glib::ControlFlow::Break };
             waited.set(waited.get() + 1);
             let here = tv.win().is_active();
-            if !here {
-                away.set(true);
-            }
+            // The windows of Steam ask for the front for a moment, and are sent back
+            behind.set(if here && behind.get() < 3 { 0 } else { behind.get() + 1 });
+            let away = behind.get() >= 3;
             // It keeps its place, but it does not spend anything while the game is in front
             if waiting.is_child_visible() != here {
                 waiting.set_child_visible(here);
+                // It lost its place meanwhile, and nobody else would give it back
+                waiting.queue_resize();
             }
-            let late = waited.get() > 90 && !away.get();
-            // The windows of Steam come and go while it prepares the game
-            let back = away.get() && tv.win().is_active() && waited.get() > 30;
-            if (late || back) && me.root.is_mapped() {
-                if late {
-                    tv.back();
-                    tv.say("El juego no se ha abierto todavía");
-                } else {
-                    let after = tv.clone();
-                    tv.show_clip(Clip::Back, move || {
-                        after.back();
-                    });
-                }
+            if waited.get() == 60 && !away {
+                more.set_text(if of_steam { "Está tardando. Puede que Steam te esté preguntando algo: presiona X para verlo" } else { "Está tardando más de lo normal" });
+            }
+            // A launcher may close before its game opens
+            let back = away && here && waited.get() > 30;
+            if back && me.root.is_mapped() {
+                let after = tv.clone();
+                tv.show_clip(Clip::Back, move || {
+                    after.back();
+                });
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
@@ -247,12 +245,23 @@ impl Page for Opening {
     }
 
     fn act(&self, act: Act) -> bool {
+        if act == Act::Extra && matches!(self.game.start, Start::Steam(_)) {
+            self.tv.show_steam("steam://open/main");
+        }
         // Not to open it twice
         !matches!(act, Act::Back)
     }
 
     fn hints(&self) -> Vec<(Act, &'static str)> {
-        vec![(Act::Back, "Volver")]
+        let mut all = vec![(Act::Back, "Volver")];
+        if matches!(self.game.start, Start::Steam(_)) {
+            all.insert(0, (Act::Extra, "Ver Steam"));
+        }
+        all
+    }
+
+    fn opening(&self) -> bool {
+        true
     }
 
     fn game(&self) -> Option<Rc<Game>> {

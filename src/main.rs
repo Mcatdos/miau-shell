@@ -472,6 +472,23 @@ fn main() {
             app.add_action(&act);
         }
 
+        // KWin tells it while the TV mode is open, see tv/front.js
+        {
+            let act = gio::SimpleAction::new("tv-front", Some(glib::VariantTy::STRING));
+            let st = shared.clone();
+            act.connect_activate(move |_, param| state::set_tv_in_front(&st, param.and_then(|p| p.str()) == Some("on")));
+            app.add_action(&act);
+            // However it ends, the taskbar comes back
+            let st = shared.clone();
+            gio::bus_watch_name(
+                gio::BusType::Session,
+                tv::APP_ID,
+                gio::BusNameWatcherFlags::NONE,
+                |_, _, _| {},
+                move |_, _| state::set_tv_in_front(&st, false),
+            );
+        }
+
         // `gapplication action dev.obed.MiauShell alarm "'5:45 Despertar'"`
         {
             let act = gio::SimpleAction::new("alarm", Some(glib::VariantTy::STRING));
