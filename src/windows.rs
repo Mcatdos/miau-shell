@@ -37,6 +37,22 @@ pub struct OpenWindow {
     pub menu: Option<(String, String)>,
 }
 
+/// Where a window is and whose it is. It changes with every step of whoever drags it, and nobody is told.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    pub id: String,
+    pub title: String,
+    pub app_id: String,
+    pub pid: u32,
+    pub active: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 #[derive(Debug)]
 pub enum WindowCmd {
     ToggleOrActivate(String),
@@ -70,6 +86,7 @@ pub struct WindowTracker {
     pub windows: Arc<Mutex<Vec<OpenWindow>>>,
     pub version: Arc<AtomicU64>,
     pub showing_desktop: Arc<AtomicBool>,
+    places: Arc<Mutex<Vec<Place>>>,
     cmd_tx: Sender<WindowCmd>,
 }
 
@@ -80,6 +97,7 @@ impl WindowTracker {
         let showing_desktop = Arc::new(AtomicBool::new(
             query_kwin_showing_desktop().unwrap_or(false),
         ));
+        let places = Arc::new(Mutex::new(Vec::new()));
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         // Live-sync `showing_desktop` via KWin D-Bus signal (tracks button clicks, Meta+D, and window focus!)
@@ -88,8 +106,9 @@ impl WindowTracker {
         let w_clone = windows.clone();
         let v_clone = version.clone();
         let sd_clone = showing_desktop.clone();
+        let p_clone = places.clone();
         thread::spawn(move || {
-            if run_kwin_wayland_tracker(w_clone.clone(), v_clone.clone(), sd_clone.clone(), &cmd_rx)
+            if run_kwin_wayland_tracker(w_clone.clone(), p_clone, v_clone.clone(), sd_clone.clone(), &cmd_rx)
                 .is_err()
             {
                 // Fallback to Hyprland IPC if running under Hyprland
@@ -101,8 +120,14 @@ impl WindowTracker {
             windows,
             version,
             showing_desktop,
+            places,
             cmd_tx,
         }
+    }
+
+    /// All the windows, the ones that are not in the taskbar too.
+    pub fn places(&self) -> Vec<Place> {
+        self.places.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// `run` is called now and after every change, on the main thread.
@@ -234,6 +259,9 @@ fn subscribe_kwin_showing_desktop(showing_desktop: Arc<AtomicBool>, version: Arc
 struct PlasmaEntry {
     proxy: OrgKdePlasmaWindow,
     info: OpenWindow,
+    pid: u32,
+    /// Left, top, width and height.
+    area: (i32, i32, i32, i32),
 }
 
 struct PlasmaWaylandState {
@@ -241,12 +269,24 @@ struct PlasmaWaylandState {
     order: Vec<String>,
     entries: HashMap<String, PlasmaEntry>,
     shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
+    shared_places: Arc<Mutex<Vec<Place>>>,
     shared_version: Arc<AtomicU64>,
     dirty: bool,
+    moved: bool,
 }
 
 impl PlasmaWaylandState {
     fn sync_shared(&mut self) {
+        if self.dirty || self.moved {
+            self.moved = false;
+            let place = |e: &PlasmaEntry| {
+                let (i, (x, y, w, h)) = (&e.info, e.area);
+                let (id, title, app_id) = (i.id.clone(), i.title.clone(), i.app_id.clone());
+                Place { id, title, app_id, pid: e.pid, active: i.active, minimized: i.minimized, fullscreen: i.fullscreen, x, y, w, h }
+            };
+            let places = self.order.iter().filter_map(|k| self.entries.get(k)).map(place).collect();
+            *self.shared_places.lock().unwrap_or_else(|e| e.into_inner()) = places;
+        }
         if !self.dirty {
             return;
         }
@@ -328,6 +368,8 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for PlasmaWaylandState {
                             fullscreen: false,
                             menu: None,
                         },
+                        pid: 0,
+                        area: Default::default(),
                     },
                 );
                 state.dirty = true;
@@ -359,6 +401,8 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for PlasmaWaylandState {
                             fullscreen: false,
                             menu: None,
                         },
+                        pid: 0,
+                        area: Default::default(),
                     },
                 );
                 state.dirty = true;
@@ -424,6 +468,22 @@ impl Dispatch<OrgKdePlasmaWindow, String> for PlasmaWaylandState {
                     }
                 }
             }
+            org_kde_plasma_window::Event::PidChanged { pid } => {
+                if let Some(e) = state.entries.get_mut(key) {
+                    e.pid = pid;
+                    state.moved = true;
+                }
+            }
+            org_kde_plasma_window::Event::Geometry { x, y, width, height } => {
+                if let Some(e) = state.entries.get_mut(key) {
+                    let area = (x, y, width as i32, height as i32);
+                    // Some games cover the screen without saying that they are in full screen, and the ones that
+                    // are not being dragged change of screen at once
+                    state.dirty |= if e.info.active { (area.2, area.3) != (e.area.2, e.area.3) } else { area != e.area };
+                    e.area = area;
+                    state.moved = true;
+                }
+            }
             org_kde_plasma_window::Event::ApplicationMenu { service_name, object_path } => {
                 if let Some(e) = state.entries.get_mut(key) {
                     e.info.menu = Some((service_name, object_path)).filter(|(s, p)| !s.is_empty() && !p.is_empty());
@@ -456,6 +516,7 @@ extern "C" {
 
 fn run_kwin_wayland_tracker(
     shared_windows: Arc<Mutex<Vec<OpenWindow>>>,
+    shared_places: Arc<Mutex<Vec<Place>>>,
     shared_version: Arc<AtomicU64>,
     showing_desktop: Arc<AtomicBool>,
     cmd_rx: &Receiver<WindowCmd>,
@@ -470,8 +531,10 @@ fn run_kwin_wayland_tracker(
         order: Vec::new(),
         entries: HashMap::new(),
         shared_windows,
+        shared_places,
         shared_version,
         dirty: false,
+        moved: false,
     };
 
     let _registry = display.get_registry(&qh, ());

@@ -26,6 +26,8 @@ pub struct Group {
     pub name: Arc<str>,
     pub icon: Arc<str>,
     pub kind: Kind,
+    /// Its categories in the menu, `A;B;`.
+    pub kinds: Arc<str>,
     /// Positions in the list of processes; the first is the one that started the others.
     pub members: Vec<usize>,
     pub own_bytes: u64,
@@ -37,6 +39,7 @@ pub struct Group {
 struct Entry {
     name: Arc<str>,
     icon: Arc<str>,
+    kinds: Arc<str>,
     /// It shows in the menu, and not to run inside a terminal.
     in_menu: bool,
 }
@@ -109,6 +112,7 @@ impl AppIndex {
         self.entries.push(Entry {
             name: name.into(),
             icon: field("Icon").into(),
+            kinds: field("Categories").into(),
             in_menu: !yes("NoDisplay") && !yes("Hidden") && !yes("Terminal"),
         });
         let mut keys = vec![id.to_lowercase()];
@@ -253,6 +257,7 @@ impl AppIndex {
             name,
             icon,
             kind,
+            kinds: entry.map_or_else(|| "".into(), |e| self.entries[e].kinds.clone()),
             own_bytes: 0,
             load: Load::default(),
             members,

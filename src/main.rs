@@ -16,6 +16,7 @@ mod desktop;
 mod desktop_icons;
 mod disks;
 mod flock;
+mod games;
 mod glass_panel;
 mod hints;
 mod hotkey;
@@ -139,6 +140,7 @@ fn main() {
         Some(a) if a == photos::WORD => return photos::run(args.collect()),
         Some(a) if a == tv::WORD => return tv::run(args.collect()),
         Some(a) if a == monitor::WORD => return monitor::run(args.collect()),
+        Some(a) if a == games::WORD => return games::rehearse(),
         Some(a) if a == "--version" => return println!("miau-shell {}", update::VERSION),
         Some(a) if [setup::REPLACE, setup::GIVE_BACK, setup::PREPARE, setup::UNDO].iter().any(|w| a == *w) => {
             let more = args.next().unwrap_or_default();
@@ -879,6 +881,7 @@ fn main() {
                 });
             });
         }
+        games::watch(&shared);
         {
             let st = shared.clone();
             windows::WindowTracker::listen(move || {

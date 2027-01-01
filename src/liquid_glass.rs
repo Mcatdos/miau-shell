@@ -578,6 +578,8 @@ pub struct ShellConfig {
     pub tasks_ours: Option<bool>,
     #[serde(default)]
     pub recording: crate::recorder::RecordConfig,
+    #[serde(default)]
+    pub games: crate::games::GameConfig,
     /// The menus of the programs in the taskbar.
     #[serde(default)]
     pub global_menu: bool,
@@ -669,6 +671,7 @@ impl Default for ShellConfig {
             capture_key_ours: None,
             tasks_ours: None,
             recording: Default::default(),
+            games: Default::default(),
             global_menu: false,
             switcher_ours: false,
             switcher_before: String::new(),

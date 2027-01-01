@@ -5,11 +5,11 @@
 //! closed there is nothing. `sysinfo` and `net_diag` read the system in a thread, `apps` says what each process
 //! is, and `ui` shows it. `look` gives it the colors of the shell.
 
-mod apps;
+pub mod apps;
 mod charts;
 mod look;
 mod net_diag;
-mod sysinfo;
+pub mod sysinfo;
 mod ui;
 
 use crate::photos::{own_path, put};

@@ -5,6 +5,7 @@
 mod about;
 mod bar;
 mod desk;
+mod games;
 mod glass;
 mod look;
 mod printers;
@@ -39,6 +40,7 @@ enum Page {
     Drawer,
     Desk,
     Capture,
+    Games,
     More,
     Shell,
     Kde,
@@ -46,7 +48,7 @@ enum Page {
 
 impl Page {
     /// In the order of the list, that is the one of the type.
-    const ALL: [(Page, &str, &str); 16] = [
+    const ALL: [(Page, &str, &str); 17] = [
         (Page::Network, "Red", "network-wireless-symbolic"),
         (Page::Bluetooth, "Bluetooth", "network-bluetooth-symbolic"),
         (Page::Sound, "Sonido", "audio-volume-high-symbolic"),
@@ -60,6 +62,7 @@ impl Page {
         (Page::Drawer, "Cajón de apps", "view-app-grid-symbolic"),
         (Page::Desk, "Escritorio y fondo", "user-desktop-symbolic"),
         (Page::Capture, "Captura y grabación", "camera-photo-symbolic"),
+        (Page::Games, "Modo juego", "input-gaming-symbolic"),
         (Page::More, "Plasma y atajos", "plugins-symbolic"),
         (Page::Shell, "miau-shell", "system-software-update-symbolic"),
         (Page::Kde, "Todo lo de KDE", "configure-symbolic"),
@@ -67,9 +70,9 @@ impl Page {
 
     /// The name to open it from outside: `panel 'settings:sound'`.
     fn called(name: &str) -> Option<Page> {
-        const NAMES: [&str; 16] = [
+        const NAMES: [&str; 17] = [
             "network", "bluetooth", "sound", "screens", "power", "notices", "printers", "look", "glass", "bar", "drawer", "desktop", "capture",
-            "plasma", "shell", "kde",
+            "games", "plasma", "shell", "kde",
         ];
         NAMES.iter().position(|n| *n == name).map(|i| Page::ALL[i].0)
     }
@@ -89,6 +92,7 @@ impl Page {
             Page::Drawer => rest::drawer(sheet),
             Page::Desk => desk::fill(sheet),
             Page::Capture => rest::capture(sheet),
+            Page::Games => games::fill(sheet),
             Page::More => rest::more(sheet),
             Page::Shell => about::fill(sheet),
             Page::Kde => system::everything(sheet),
