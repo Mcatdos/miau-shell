@@ -62,6 +62,7 @@ window.tv.clear { background: transparent; }
 .opening-banner { min-width: calc(560 * var(--u)); min-height: calc(262 * var(--u)); border-radius: calc(10 * var(--u)); box-shadow: 0 calc(12 * var(--u)) calc(50 * var(--u)) alpha(black, .5); }
 .opening-banner .logo { min-width: calc(220 * var(--u)); min-height: calc(110 * var(--u)); margin: calc(20 * var(--u)); }
 .opening-banner .banner-name { font-size: calc(30 * var(--u)); margin: calc(20 * var(--u)); }
+.loading { min-width: calc(320 * var(--u)); min-height: calc(120 * var(--u)); margin: calc(18 * var(--u)) 0 calc(10 * var(--u)); }
 .dots { margin: calc(34 * var(--u)) 0 calc(18 * var(--u)); }
 .dot { min-width: calc(12 * var(--u)); min-height: calc(12 * var(--u)); margin: 0 calc(6 * var(--u)); border-radius: 99px; background: var(--accent); animation: jump 900ms ease-in-out infinite; }
 .dot2 { animation-delay: 130ms; }

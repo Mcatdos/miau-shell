@@ -46,22 +46,28 @@ impl View for Row {
             // A bit of the one before is left in sight
             let peek = if group.games.len() > 1 { at.min(1.0) * (narrow * 0.45 + look.gap) } else { 0.0 };
             let mut x = EDGE + peek - at * (narrow + look.gap);
-            for (i, game) in group.games.iter().enumerate() {
+            let mut seen_ones = Vec::new();
+            for i in 0..group.games.len() {
                 let near = (1.0 - (at - i as f32).abs()).max(0.0) * here;
                 let w = lerp(narrow, wide, near);
                 if x > p.w {
                     break;
                 }
                 if x + w > 0.0 {
-                    let area = rect(x, top, w, h);
-                    p.card(game, area, near, (g, i));
-                    if near > 0.02 {
-                        let under = top + h + 18.0;
-                        p.words(Words { text: &game.name, at: (x + 2.0, under), size: 26.0, bold: true, color: fade(text, near), side: Side::Left, most: p.w - x - EDGE });
-                        p.words(Words { text: &Paint::about(game), at: (x + 2.0, under + 36.0), size: 16.0, bold: false, color: fade(muted, near), side: Side::Left, most: p.w - x - EDGE });
-                    }
+                    seen_ones.push((i, rect(x, top, w, h), near));
                 }
                 x += w + look.gap;
+            }
+            // What sticks out of the chosen one goes over its neighbors
+            seen_ones.sort_by(|a, b| a.2.total_cmp(&b.2));
+            for (i, area, near) in seen_ones {
+                let (game, x) = (&group.games[i], area.x());
+                p.card(game, area, near, (g, i));
+                if near > 0.02 {
+                    let under = top + h + 18.0;
+                    p.words(Words { text: &game.name, at: (x + 2.0, under), size: 26.0, bold: true, color: fade(text, near), side: Side::Left, most: p.w - x - EDGE });
+                    p.words(Words { text: &Paint::about(game), at: (x + 2.0, under + 36.0), size: 16.0, bold: false, color: fade(muted, near), side: Side::Left, most: p.w - x - EDGE });
+                }
             }
             p.to.pop();
         }

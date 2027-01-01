@@ -141,6 +141,10 @@ impl Page for Browse {
         self.stage.game()
     }
 
+    fn enter(&self) {
+        self.stage.enter();
+    }
+
     fn refresh(&self) {
         let theme = self.tv.theme();
         self.stage.set_groups(groups(&self.tv.games(), &self.tv.config().favorites, self.library));

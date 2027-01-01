@@ -3,16 +3,16 @@
 
     python scripts/tv-animaciones.py [inicio] [juego] [salida]
 
-Necesita pycairo, numpy y ffmpeg. Lo transparente deja ver lo que hay debajo, y el modo TV cambia de
+Necesita pycairo, numpy y Pillow. Lo transparente deja ver lo que hay debajo, y el modo TV cambia de
 pantalla en el primer cuadro que lo tapa todo; por eso cada una tiene que taparlo todo alguna vez.
 """
 import math
-import subprocess
 import sys
 from pathlib import Path
 
 import cairo
 import numpy as np
+from PIL import Image
 
 W, H, FPS = 1280, 720, 60
 OUT = Path(__file__).resolve().parent.parent / "src/tv/clips"
@@ -250,14 +250,11 @@ def pixels(draw, t):
 def make(name):
     draw, lasts = CLIPS[name]
     to = OUT / f"{name}.webp"
-    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-           "-c:v", "libwebp_anim", "-pix_fmt", "yuva420p", "-quality", "82", "-compression_level", "5", "-loop", "1", str(to)]
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     count = round(lasts * FPS)
-    for n in range(count):
-        p.stdin.write(pixels(draw, n / FPS).tobytes())
-    p.stdin.close()
-    p.wait()
+    drawn = (Image.fromarray(pixels(draw, n / FPS), "RGBA") for n in range(count))
+    times = [round((n + 1) * 1000 / FPS) - round(n * 1000 / FPS) for n in range(count)]
+    # Cada cuadro entero: guardando solo lo que cambia quedan restos en los brillos
+    next(drawn).save(to, save_all=True, append_images=drawn, duration=times, loop=0, quality=82, method=4, kmin=0, kmax=1)
     print(f"{to.name}: {count} cuadros, {to.stat().st_size // 1024} KB")
 
 

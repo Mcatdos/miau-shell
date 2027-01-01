@@ -23,6 +23,7 @@ const OWN: &[(&str, &str, &str)] = &[
 ];
 pub const USUAL: &str = "vapor";
 const GUIDE: &str = include_str!("themes/LEEME.md");
+const MOTION_GUIDE: &str = include_str!("themes/ANIMACIONES.md");
 
 /// How the games are laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -130,6 +131,64 @@ pub enum Bar {
     None,
 }
 
+/// How one screen gives way to another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pages {
+    #[default]
+    Fade,
+    /// From one side.
+    Slide,
+    /// From below.
+    Rise,
+    None,
+}
+
+/// How the cards appear when a screen opens, starting with the chosen one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cards {
+    #[default]
+    None,
+    Fade,
+    Rise,
+    Zoom,
+}
+
+/// The movement that is not in a file. Times in milliseconds.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Motion {
+    pub pages: Pages,
+    pub pages_ms: u32,
+    /// The panels at the sides.
+    pub panel_ms: u32,
+    pub cards: Cards,
+    pub cards_ms: u32,
+    /// How fast everything goes to the chosen one: 2 is double.
+    pub speed: f32,
+    /// How much `elegido.webp` sticks out of the card on each side, from 0 to 1 of its height.
+    pub frame_out: f32,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self { pages: Pages::Fade, pages_ms: 190, panel_ms: 170, cards: Cards::None, cards_ms: 320, speed: 1.0, frame_out: 0.12 }
+    }
+}
+
+impl Motion {
+    /// A mistake in a number cannot leave it stuck.
+    fn sane(mut self) -> Self {
+        for ms in [&mut self.pages_ms, &mut self.panel_ms, &mut self.cards_ms] {
+            *ms = (*ms).min(1500);
+        }
+        self.speed = self.speed.clamp(0.25, 4.0);
+        self.frame_out = self.frame_out.clamp(0.0, 1.0);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Colors {
@@ -177,6 +236,7 @@ pub struct Theme {
     pub home: Look,
     pub library: Look,
     pub background: Background,
+    pub motion: Motion,
     pub bar: Bar,
     #[serde(skip)]
     pub id: String,
@@ -200,7 +260,7 @@ fn themes_folder() -> PathBuf {
 pub fn all() -> Vec<Theme> {
     let own = OWN.iter().filter_map(|(id, json, css)| {
         let theme: Theme = serde_json::from_str(json).ok()?;
-        Some(Theme { id: id.to_string(), css: css.to_string(), ..theme })
+        Some(Theme { id: id.to_string(), css: css.to_string(), motion: theme.motion.clone().sane(), ..theme })
     });
     let mut installed: Vec<Theme> = fs::read_dir(themes_folder()).into_iter().flatten().flatten().filter_map(|e| read(&e.path()).ok()).collect();
     installed.sort_by_key(|t| t.name.to_lowercase());
@@ -224,7 +284,7 @@ fn read(from: &Path) -> Result<Theme, String> {
     }
     let id = from.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let name = if theme.name.trim().is_empty() { id.clone() } else { theme.name.trim().chars().take(40).collect() };
-    Ok(Theme { id, name, css, folder: Some(from.to_path_buf()), ..theme })
+    Ok(Theme { id, name, css, folder: Some(from.to_path_buf()), motion: theme.motion.clone().sane(), ..theme })
 }
 
 /// A style can only use the pictures of its folder: with an address it could tell somebody that it is used.
@@ -353,6 +413,7 @@ pub fn duplicate(theme: &Theme) -> Result<PathBuf, String> {
         let _ = fs::write(&file, serde_json::to_string_pretty(&json).unwrap_or_default());
     }
     fs::write(to.join("LEEME.md"), GUIDE).map_err(text)?;
+    fs::write(to.join("ANIMACIONES.md"), MOTION_GUIDE).map_err(text)?;
     Ok(to)
 }
 
@@ -382,6 +443,11 @@ impl Theme {
         let path = Path::new(name);
         let inside = !name.is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
         self.folder.as_ref().filter(|_| inside).map(|f| f.join(path)).filter(|p| p.is_file())
+    }
+
+    /// An animation: the one of the user, for any theme, or the one of this one.
+    pub fn clip(&self, name: &str) -> Option<PathBuf> {
+        Some(folder().join(name)).filter(|f| f.is_file()).or_else(|| self.file(name))
     }
 
     /// The colors as variables, ours, and what the theme says.
@@ -423,6 +489,13 @@ mod tests {
         let t: Theme = serde_json::from_str(r##"{"name":"Poco","colors":{"accent":"#FF0000"},"home":{"view":"wheel"}}"##).unwrap();
         assert_eq!((t.colors.accent, t.colors.text, t.home.view, t.library.view), (Rgb(255, 0, 0), Rgb::WHITE, ViewKind::Wheel, ViewKind::Row));
         assert!(t.style(1.0).contains("--accent: #FF0000;"));
+    }
+
+    #[test]
+    fn movement_with_mistakes() {
+        let t: Theme = serde_json::from_str(r#"{"motion":{"pages":"slide","cards":"zoom","cards_ms":90000,"speed":0}}"#).unwrap();
+        let m = t.motion.sane();
+        assert_eq!((m.pages, m.pages_ms, m.cards, m.cards_ms, m.speed), (Pages::Slide, 190, Cards::Zoom, 1500, 0.25));
     }
 
     #[test]

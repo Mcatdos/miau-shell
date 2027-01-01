@@ -22,6 +22,8 @@ pub trait Page {
     fn game(&self) -> Option<Rc<Game>> {
         None
     }
+    /// It has just come in sight.
+    fn enter(&self) {}
     /// The games, the favorites or the theme have changed.
     fn refresh(&self) {}
 }

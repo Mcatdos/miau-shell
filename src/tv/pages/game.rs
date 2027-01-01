@@ -3,6 +3,7 @@
 use super::super::games::{Game, Start};
 use super::super::pad::Act;
 use super::super::page::{sign, text, Choices, Page};
+use super::super::veil::{looping, Clip};
 use super::super::window::Tv;
 use crate::ui::{hbox, vbox};
 use gtk4::prelude::*;
@@ -182,7 +183,15 @@ impl Opening {
         column.set_halign(gtk4::Align::Center);
         column.set_valign(gtk4::Align::Center);
         column.append(&banner(tv, game, "opening-banner"));
-        column.append(&dots());
+        let waiting: gtk4::Widget = match looping(&tv.theme(), "cargando.webp") {
+            Some(own) => {
+                own.add_css_class("loading");
+                own.upcast()
+            }
+            None => dots().upcast(),
+        };
+        waiting.set_halign(gtk4::Align::Center);
+        column.append(&waiting);
         let words = text(&format!("Abriendo {}…", game.name), "title");
         words.set_xalign(0.5);
         column.append(&words);
@@ -198,16 +207,26 @@ impl Opening {
         glib::timeout_add_local(Duration::from_millis(500), move || {
             let Some(me) = weak.upgrade().filter(|me| me.root.parent().is_some()) else { return glib::ControlFlow::Break };
             waited.set(waited.get() + 1);
-            if !tv.win().is_active() {
+            let here = tv.win().is_active();
+            if !here {
                 away.set(true);
+            }
+            // It keeps its place, but it does not spend anything while the game is in front
+            if waiting.is_child_visible() != here {
+                waiting.set_child_visible(here);
             }
             let late = waited.get() > 90 && !away.get();
             // The windows of Steam come and go while it prepares the game
             let back = away.get() && tv.win().is_active() && waited.get() > 30;
             if (late || back) && me.root.is_mapped() {
-                tv.back();
                 if late {
+                    tv.back();
                     tv.say("El juego no se ha abierto todavía");
+                } else {
+                    let after = tv.clone();
+                    tv.show_clip(Clip::Back, move || {
+                        after.back();
+                    });
                 }
                 return glib::ControlFlow::Break;
             }

@@ -4,7 +4,8 @@
 use super::art::Store;
 use super::games::Game;
 use super::pad::Act;
-use super::theme::{Look, Theme, ViewKind};
+use super::theme::{Cards, Look, Theme, ViewKind};
+use super::veil::Loop;
 use super::views;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -32,6 +33,18 @@ pub struct Scene {
     pub scroll_to: Cell<f64>,
     /// How chosen each one looks, in walls: the one that is, and the ones that were.
     lit: Vec<((usize, usize), f64)>,
+    /// Seconds left for the cards to finish coming in.
+    entering: f64,
+}
+
+/// Seconds between a card and the next one, and how many wait for their turn.
+const WAVE: f32 = 0.035;
+const WAITING: usize = 12;
+
+/// How much of a card has come in, from 0 to 1: `age` seconds since the first one, `place` cards from it.
+fn come_in(age: f32, place: usize, lasts: f32) -> f32 {
+    let t = ((age - place.min(WAITING) as f32 * WAVE) / lasts.max(0.01)).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 
 impl Scene {
@@ -123,6 +136,11 @@ pub struct Paint<'a> {
     /// Something is still coming in.
     coming: Cell<bool>,
     places: RefCell<Vec<(graphene::Rect, usize, usize)>>,
+    /// Seconds since the cards began to come in, while they do.
+    age: Option<f32>,
+    chosen: (usize, usize),
+    /// What goes over the chosen one.
+    frame: Option<gdk::Texture>,
 }
 
 /// Where a text goes with respect to its x.
@@ -228,7 +246,17 @@ impl Paint<'_> {
     pub fn card(&self, game: &Game, area: graphene::Rect, chosen: f32, who: (usize, usize)) {
         let look = self.look;
         self.places.borrow_mut().push((area, who.0, who.1));
-        let grow = 1.0 + look.grow * chosen;
+        let motion = &self.theme.motion;
+        let far = if who.0 == self.chosen.0 { who.1.abs_diff(self.chosen.1) } else { who.1 + 3 * who.0.abs_diff(self.chosen.0) };
+        let seen = self.age.map_or(1.0, |age| come_in(age, far, motion.cards_ms as f32 / 1000.0));
+        if seen <= 0.0 {
+            return;
+        }
+        let area = if motion.cards == Cards::Rise { rect(area.x(), area.y() + 70.0 * (1.0 - seen), area.width(), area.height()) } else { area };
+        if seen < 1.0 {
+            self.to.push_opacity(seen as f64);
+        }
+        let grow = (1.0 + look.grow * chosen) * if motion.cards == Cards::Zoom { lerp(0.72, 1.0, seen) } else { 1.0 };
         let (w, h) = (area.width() * grow, area.height() * grow);
         let area = rect(area.x() - (w - area.width()) / 2.0, area.y() - (h - area.height()) / 2.0, w, h);
         let shape = gsk::RoundedRect::from_rect(area, look.radius.min(h / 2.0));
@@ -247,6 +275,15 @@ impl Paint<'_> {
             let out = look.ring + 2.0;
             let edge = gsk::RoundedRect::from_rect(rect(area.x() - out, area.y() - out, w + 2.0 * out, h + 2.0 * out), if look.radius > 0.0 { look.radius + out } else { 0.0 });
             self.to.append_border(&edge, &[look.ring; 4], &[fade(focus, chosen); 4]);
+        }
+        if let Some(t) = self.frame.as_ref().filter(|_| chosen > 0.01) {
+            let out = motion.frame_out * h;
+            self.to.push_opacity(chosen as f64);
+            self.to.append_scaled_texture(t, gsk::ScalingFilter::Linear, &rect(area.x() - out, area.y() - out, w + 2.0 * out, h + 2.0 * out));
+            self.to.pop();
+        }
+        if seen < 1.0 {
+            self.to.pop();
         }
     }
 
@@ -367,6 +404,9 @@ mod imp {
         pub places: RefCell<Vec<(graphene::Rect, usize, usize)>>,
         pub last: Cell<i64>,
         pub ticking: Cell<bool>,
+        /// Everything is in its place, and it has been drawn there.
+        pub still: Cell<bool>,
+        pub frame: RefCell<Option<Loop>>,
         pub on_change: RefCell<Option<Heard>>,
         pub on_open: RefCell<Option<Heard>>,
     }
@@ -391,6 +431,7 @@ mod imp {
             let (theme, look, art) = (self.theme.borrow().clone(), self.look.borrow().clone(), self.art.borrow().clone());
             snapshot.save();
             snapshot.scale(unit, unit);
+            let scene = self.scene.borrow();
             let paint = Paint {
                 to: snapshot,
                 w: w / unit,
@@ -402,8 +443,10 @@ mod imp {
                 unit,
                 coming: Cell::new(false),
                 places: RefCell::default(),
+                age: (scene.entering > 0.0).then(|| me.enter_time() - scene.entering as f32),
+                chosen: (scene.group, scene.items.get(scene.group).copied().unwrap_or(0)),
+                frame: self.frame.borrow().as_ref().and_then(|f| f.shown.clone()),
             };
-            let scene = self.scene.borrow();
             let before = scene.scroll_to.get();
             views::of(look.view).draw(&paint, &scene);
             // Where to slide is known when drawing
@@ -430,6 +473,8 @@ impl Stage {
         me.set_hexpand(true);
         me.set_vexpand(true);
         *me.imp().art.borrow_mut() = art.clone();
+        // What moves by itself stops when it is not seen
+        me.connect_map(|me| me.wake());
         let click = gtk4::GestureClick::new();
         click.set_button(1);
         {
@@ -484,10 +529,41 @@ impl Stage {
     }
 
     pub fn dress(&self, theme: &Rc<Theme>, look: &Look) {
+        // The same one again does not start its animation over
+        let same = Rc::ptr_eq(&self.imp().theme.borrow(), theme);
         *self.imp().theme.borrow_mut() = theme.clone();
         *self.imp().look.borrow_mut() = look.clone();
         self.imp().scene.borrow_mut().arrive();
-        self.queue_draw();
+        if !same {
+            *self.imp().frame.borrow_mut() = Loop::open(theme, "elegido.webp");
+        }
+        self.wake();
+    }
+
+    fn enter_time(&self) -> f32 {
+        self.imp().theme.borrow().motion.cards_ms as f32 / 1000.0 + WAITING as f32 * WAVE
+    }
+
+    /// The cards come in one after the other, if the theme wants it and the system moves things.
+    pub fn enter(&self) {
+        let wanted = self.imp().theme.borrow().motion.cards != Cards::None;
+        if wanted && self.settings().is_gtk_enable_animations() {
+            self.imp().scene.borrow_mut().entering = self.enter_time() as f64;
+            self.wake();
+        }
+    }
+
+    /// The one over the chosen card moves only while somebody is looking.
+    fn move_frame(&self, dt: f64) -> bool {
+        let mut frame = self.imp().frame.borrow_mut();
+        let Some(f) = frame.as_mut() else { return false };
+        if !f.moves() || !self.is_mapped() || !self.root().and_downcast::<gtk4::Window>().is_some_and(|w| w.is_active()) {
+            return false;
+        }
+        if f.advance(dt) {
+            self.queue_draw();
+        }
+        true
     }
 
     /// Keeps the chosen one, if it is still there.
@@ -543,6 +619,7 @@ impl Stage {
 
     /// Draws until everything is in its place, and then nothing more.
     pub fn wake(&self) {
+        self.imp().still.set(false);
         self.queue_draw();
         if self.imp().ticking.replace(true) {
             return;
@@ -553,9 +630,17 @@ impl Stage {
             let now = clock.frame_time();
             let dt = if i.last.get() == 0 { 1.0 / 60.0 } else { ((now - i.last.get()) as f64 / 1e6).clamp(0.001, 0.05) };
             i.last.set(now);
-            let moving = i.scene.borrow_mut().advance(dt);
-            me.queue_draw();
-            if moving {
+            let speed = i.theme.borrow().motion.speed as f64;
+            let moving = {
+                let mut scene = i.scene.borrow_mut();
+                let entering = scene.entering > 0.0;
+                scene.entering = (scene.entering - dt).max(0.0);
+                scene.advance(dt * speed) || entering
+            };
+            if !i.still.replace(!moving) || moving {
+                me.queue_draw();
+            }
+            if me.move_frame(dt) || moving {
                 return glib::ControlFlow::Continue;
             }
             i.ticking.set(false);
@@ -577,6 +662,14 @@ pub mod tests {
         let mut s = Scene { groups, items: vec![0; counts.len()], ..Default::default() };
         s.arrive();
         s
+    }
+
+    #[test]
+    fn cards_come_in_by_turns() {
+        assert_eq!((come_in(0.0, 0, 0.3), come_in(0.3, 0, 0.3), come_in(0.035, 1, 0.3)), (0.0, 1.0, 0.0));
+        assert!(come_in(0.1, 0, 0.3) > come_in(0.1, 2, 0.3));
+        // The last ones also arrive before it ends
+        assert!(come_in(0.3 + WAITING as f32 * WAVE, 500, 0.3) > 0.9999);
     }
 
     #[test]

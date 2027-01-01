@@ -3,11 +3,13 @@
 
 use super::stage::{cover, rect};
 use super::theme::Theme;
-use crate::photos::motion::{Frame, Player, Turn};
+use crate::photos::decode;
+use crate::photos::motion::{moves, Frame, Player, Turn};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, gsk};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Clip {
@@ -15,32 +17,107 @@ pub enum Clip {
     Hello,
     /// When a game is opened.
     Play,
+    /// When a game is closed and this is in front again. We have none.
+    Back,
     /// When it goes, showing the desktop again.
     Bye,
 }
 
 impl Clip {
-    fn file(self) -> &'static str {
+    pub const ALL: [Self; 4] = [Self::Hello, Self::Play, Self::Back, Self::Bye];
+
+    pub fn file(self) -> &'static str {
         match self {
             Clip::Hello => "inicio.webp",
             Clip::Play => "juego.webp",
+            Clip::Back => "regreso.webp",
             Clip::Bye => "salida.webp",
         }
     }
 
     /// The one of the user, the one of the theme or ours.
-    fn data(self, theme: &Theme) -> Vec<u8> {
-        let own = super::theme::folder().join(self.file());
-        let there = [Some(own), theme.file(self.file())].into_iter().flatten().find_map(|f| std::fs::read(f).ok());
-        there.unwrap_or_else(|| {
-            match self {
+    fn data(self, theme: &Theme) -> Option<Vec<u8>> {
+        theme.clip(self.file()).and_then(|f| std::fs::read(f).ok()).or_else(|| {
+            let ours = match self {
                 Clip::Hello => &include_bytes!("clips/inicio.webp")[..],
                 Clip::Play => include_bytes!("clips/juego.webp"),
+                Clip::Back => return None,
                 Clip::Bye => include_bytes!("clips/salida.webp"),
-            }
-            .to_vec()
+            };
+            Some(ours.to_vec())
         })
     }
+}
+
+/// An animation that repeats, for whoever draws it.
+pub struct Loop {
+    /// None if it is a picture that does not move.
+    player: Option<Player>,
+    until: f64,
+    time: f64,
+    pub shown: Option<gdk::Texture>,
+}
+
+impl Loop {
+    /// None if there is no such file.
+    pub fn open(theme: &Theme, name: &str) -> Option<Self> {
+        let file = theme.clip(name)?;
+        if std::fs::read(&file).is_ok_and(|d| moves(&d)) {
+            return Some(Self { player: Some(Player::new(&file)), until: 0.0, time: 0.0, shown: None });
+        }
+        let still = decode::small(&file, 1024)?.into_texture().upcast();
+        Some(Self { player: None, until: 0.0, time: 0.0, shown: Some(still) })
+    }
+
+    pub fn moves(&self) -> bool {
+        self.player.is_some()
+    }
+
+    /// Says whether there is another picture to draw.
+    pub fn advance(&mut self, gone: f64) -> bool {
+        self.time += gone.min(0.1);
+        if self.time < self.until {
+            return false;
+        }
+        match self.player.as_mut().map(|p| p.next()) {
+            Some(Turn::Ready(f)) => {
+                self.until = self.until.max(self.time - 0.1) + f.lasts.as_secs_f64();
+                self.shown = Some(f.texture);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// One of them in a widget, that only moves while it is mapped.
+pub fn looping(theme: &Theme, name: &str) -> Option<gtk4::Picture> {
+    let own = Loop::open(theme, name)?;
+    let picture = gtk4::Picture::for_paintable(&own.shown.clone().unwrap_or_else(|| gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_static(&[0; 4]), 4).upcast()));
+    picture.set_content_fit(gtk4::ContentFit::Contain);
+    picture.set_can_shrink(true);
+    if own.moves() {
+        let own = Rc::new(RefCell::new(own));
+        picture.connect_map(move |p| {
+            let (own, last) = (own.clone(), Cell::new(0));
+            p.add_tick_callback(move |p, clock| {
+                if !p.is_mapped() {
+                    return glib::ControlFlow::Break;
+                }
+                let now = clock.frame_time();
+                let gone = match last.replace(now) {
+                    0 => 0.0,
+                    last => (now - last) as f64 / 1e6,
+                };
+                let mut own = own.borrow_mut();
+                if own.advance(gone) {
+                    p.set_paintable(own.shown.as_ref());
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+    Some(picture)
 }
 
 type Once = Box<dyn FnOnce()>;
@@ -110,7 +187,11 @@ impl Veil {
     /// `done`, when it is over.
     pub fn play(&self, clip: Clip, theme: &Theme, covered: impl FnOnce() + 'static, done: impl FnOnce() + 'static) {
         self.finish();
-        let player = Player::once(clip.data(theme));
+        let Some(data) = clip.data(theme) else {
+            covered();
+            return done();
+        };
+        let player = Player::once(data);
         *self.imp().playing.borrow_mut() =
             Some(Playing { player, until: 0.0, time: 0.0, started: false, waiting: 0.0, covered: Some(Box::new(covered)), done: Some(Box::new(done)) });
         self.imp().last.set(0);

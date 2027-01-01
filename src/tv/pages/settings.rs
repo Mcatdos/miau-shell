@@ -3,6 +3,7 @@
 use super::super::pad::Act;
 use super::super::page::{text, Choices, Page};
 use super::super::theme::{self, Theme};
+use super::super::veil::Clip;
 use super::super::window::Tv;
 use crate::ui::{hbox, vbox};
 use gtk4::gdk;
@@ -81,19 +82,23 @@ impl Page for Settings {
         }
         {
             let tv = self.tv.clone();
-            self.list.add("film", "Animación al abrir un juego", yes(config.clips), move || {
+            self.list.add("film", "Animación al abrir y cerrar un juego", yes(config.clips), move || {
                 tv.set_config(|c| c.clips = !c.clips);
                 tv.refresh();
             });
         }
         {
             let tv = self.tv.clone();
-            self.list.add("folder", "Usar mis animaciones", "inicio.webp · juego.webp · salida.webp", move || {
+            self.list.add("folder", "Usar mis animaciones", "Para todos los temas", move || {
                 let folder = theme::folder();
                 let _ = std::fs::create_dir_all(&folder);
                 crate::apps::show_folder(&folder.to_string_lossy());
-                tv.say("Pon ahí tus WebP con esos nombres y listo");
+                tv.say("Pon ahí inicio, juego, regreso, salida, cargando o elegido, en .webp");
             });
+        }
+        {
+            let tv = self.tv.clone();
+            self.list.add("play", "Ver las animaciones", "", move || tv.rehearse(Clip::ALL.to_vec()));
         }
         self.list.heading("Pantalla");
         {

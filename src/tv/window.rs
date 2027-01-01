@@ -7,7 +7,7 @@ use super::games::{self, Game};
 use super::pad::{self, Act};
 use super::page::{sign, text, Page};
 use super::pages::{browse::Browse, game::Opening, menu};
-use super::theme::{self, Bar, Theme};
+use super::theme::{self, Bar, Pages, Theme};
 use super::veil::{Clip, Veil};
 use super::Config;
 use crate::ui::hbox;
@@ -45,7 +45,7 @@ struct Inner {
     said: Cell<u32>,
     left: Cell<u32>,
     leaving: Cell<bool>,
-    watch: RefCell<Option<gio::FileMonitor>>,
+    watch: RefCell<Vec<gio::FileMonitor>>,
     pointer: Cell<u32>,
 }
 
@@ -72,15 +72,12 @@ impl Tv {
         shade.add_css_class("shade");
         shade.set_visible(false);
         let side = gtk4::Revealer::new();
-        side.set_transition_duration(170);
         let toast = text("", "toast");
         toast.set_halign(gtk4::Align::Center);
         toast.set_valign(gtk4::Align::End);
         toast.set_visible(false);
         toast.set_can_target(false);
         let stack = gtk4::Stack::new();
-        stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
-        stack.set_transition_duration(190);
         let backdrop = Backdrop::new(&store);
         let body = gtk4::Overlay::new();
         body.set_child(Some(&backdrop));
@@ -156,6 +153,7 @@ impl Tv {
         let show = move || {
             me.0.body.set_opacity(1.0);
             me.0.win.remove_css_class("clear");
+            me.enter();
         };
         if i.config.borrow().hello {
             i.veil.play(Clip::Hello, &self.theme(), show, || {});
@@ -200,20 +198,59 @@ impl Tv {
             me.push(Opening::new(&me, &game));
             game.play();
         };
+        self.show_clip(Clip::Play, open);
+    }
+
+    /// The ones of the games, if they are wanted. `covered` changes what is under.
+    pub fn show_clip(&self, clip: Clip, covered: impl FnOnce() + 'static) {
         if self.0.config.borrow().clips {
-            self.0.veil.play(Clip::Play, &self.theme(), open, || {});
+            self.0.veil.play(clip, &self.theme(), covered, || {});
         } else {
-            open();
+            covered();
         }
+    }
+
+    /// Some of them one after the other, without doing anything else, to see how they look.
+    pub fn rehearse(&self, mut clips: Vec<Clip>) {
+        if clips.is_empty() || self.0.leaving.get() {
+            return;
+        }
+        let (me, now) = (self.clone(), clips.remove(0));
+        self.0.veil.play(now, &self.theme(), || {}, move || {
+            // Not inside of the end of the one before
+            glib::idle_add_local_once(move || me.rehearse(clips));
+        });
+    }
+
+    /// The screen in front has just come in sight.
+    fn enter(&self) {
+        let page = self.0.pages.borrow().last().cloned();
+        if let Some(page) = page {
+            page.enter();
+        }
+    }
+
+    fn turn_pages(&self, forward: bool) {
+        use gtk4::StackTransitionType as To;
+        self.0.stack.set_transition_type(match (self.0.theme.borrow().motion.pages, forward) {
+            (Pages::Fade, _) => To::Crossfade,
+            (Pages::Slide, true) => To::SlideLeft,
+            (Pages::Slide, false) => To::SlideRight,
+            (Pages::Rise, true) => To::SlideUp,
+            (Pages::Rise, false) => To::SlideDown,
+            (Pages::None, _) => To::None,
+        });
     }
 
     // ----------------------------------------------------------------- screens
 
     pub fn push(&self, page: Rc<dyn Page>) {
         let root = page.root();
+        self.turn_pages(true);
         self.0.stack.add_child(&root);
         self.0.stack.set_visible_child(&root);
         self.0.pages.borrow_mut().push(page);
+        self.enter();
         self.look_again();
     }
 
@@ -234,14 +271,17 @@ impl Tv {
     }
 
     fn show_last(&self, gone: impl IntoIterator<Item = Rc<dyn Page>>) {
+        self.turn_pages(false);
         if let Some(last) = self.0.pages.borrow().last() {
             self.0.stack.set_visible_child(&last.root());
         }
         for page in gone {
             let stack = self.0.stack.clone();
             // When it is not seen any more
-            glib::timeout_add_local_once(Duration::from_millis(260), move || stack.remove(&page.root()));
+            let after = self.0.stack.transition_duration() as u64 + 70;
+            glib::timeout_add_local_once(Duration::from_millis(after), move || stack.remove(&page.root()));
         }
+        self.enter();
         self.look_again();
     }
 
@@ -493,8 +533,13 @@ impl Tv {
             if me.0.games.borrow().iter().map(|g| &**g).eq(found.iter()) {
                 return;
             }
+            let first = me.0.games.borrow().is_empty();
             *me.0.games.borrow_mut() = found.into_iter().map(Rc::new).collect();
             me.refresh();
+            // Covered by the animation they will enter when it uncovers them
+            if first && !me.0.win.has_css_class("clear") {
+                me.enter();
+            }
         });
     }
 
@@ -594,30 +639,47 @@ impl Tv {
                 i.status.append(&i.clock);
             }
         }
+        i.stack.set_transition_duration(theme.motion.pages_ms);
+        i.side.set_transition_duration(theme.motion.panel_ms);
         i.backdrop.dress(&theme);
         self.watch(&theme);
     }
 
-    /// Whoever is making a theme sees it change when saving.
+    /// Whoever is making a theme sees it change when saving, and the animations when they are left there.
     fn watch(&self, theme: &Theme) {
-        *self.0.watch.borrow_mut() = None;
-        let Some(folder) = &theme.folder else { return };
-        let Ok(monitor) = gio::File::for_path(folder).monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) else { return };
-        let (me, id, waiting) = (self.clone(), theme.id.clone(), Rc::new(Cell::new(false)));
-        monitor.connect_changed(move |_, _, _, _| {
-            if waiting.replace(true) {
-                return;
-            }
-            let (me, id, waiting) = (me.clone(), id.clone(), waiting.clone());
-            glib::timeout_add_local_once(Duration::from_millis(300), move || {
-                waiting.set(false);
-                // A mistake in the middle of writing it does not change the theme
-                if me.theme().id == id && theme::get(&id).id == id {
-                    me.use_theme(&id);
+        let waiting: Rc<RefCell<Vec<String>>> = Rc::default();
+        let folders = [Some(theme::folder()), theme.folder.clone()];
+        let watch = |folder: std::path::PathBuf| {
+            let monitor = gio::File::for_path(&folder).monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE).ok()?;
+            let (me, id, waiting, of_theme) = (self.clone(), theme.id.clone(), waiting.clone(), theme.folder.as_ref() == Some(&folder));
+            monitor.connect_changed(move |_, file, other, _| {
+                let names = [Some(file), other].into_iter().flatten().filter_map(|f| f.basename()).map(|n| n.to_string_lossy().into_owned());
+                // In the other folder there is also what is saved from here
+                let names: Vec<String> = names.filter(|n| of_theme || n.ends_with(".webp")).collect();
+                if names.is_empty() {
+                    return;
+                }
+                let first = waiting.borrow().is_empty();
+                waiting.borrow_mut().extend(names);
+                if first {
+                    let (me, id, waiting) = (me.clone(), id.clone(), waiting.clone());
+                    glib::timeout_add_local_once(Duration::from_millis(400), move || {
+                        let names = waiting.take();
+                        // A mistake in the middle of writing it does not change the theme
+                        if me.theme().id != id || theme::get(&id).id != id {
+                            return;
+                        }
+                        me.use_theme(&id);
+                        let new = Clip::ALL.into_iter().filter(|c| names.iter().any(|n| n == c.file()) && me.theme().clip(c.file()).is_some()).collect::<Vec<_>>();
+                        if !me.0.veil.is_playing() {
+                            me.rehearse(new);
+                        }
+                    });
                 }
             });
-        });
-        *self.0.watch.borrow_mut() = Some(monitor);
+            Some(monitor)
+        };
+        *self.0.watch.borrow_mut() = folders.into_iter().flatten().filter_map(watch).collect();
     }
 
     fn keep_time(&self) {

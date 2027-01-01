@@ -7,5 +7,6 @@
   "home": { "view": "wheel", "shape": "wide", "size": 330, "gap": 10, "radius": 0, "grow": 0.0, "ring": 4, "glow": 46, "names": true },
   "library": { "view": "wall", "shape": "portrait", "size": 232, "gap": 26, "radius": 0, "grow": 0.09, "ring": 4, "glow": 38, "dim": 0.45 },
   "background": { "kind": "grid", "shade": 0.0, "scanlines": 0.22 },
+  "motion": { "pages": "slide", "pages_ms": 150, "panel_ms": 110, "cards": "zoom", "cards_ms": 200, "speed": 1.4 },
   "bar": "top"
 }

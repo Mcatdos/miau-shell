@@ -6,5 +6,6 @@
   "home": { "view": "cross", "shape": "wide", "size": 92, "gap": 22, "radius": 3, "grow": 0.0, "ring": 0, "glow": 20, "names": true },
   "library": { "view": "cross", "shape": "wide", "size": 92, "gap": 22, "radius": 3, "grow": 0.0, "ring": 0, "glow": 20, "names": true },
   "background": { "kind": "waves", "shade": 0.0 },
+  "motion": { "pages": "slide", "pages_ms": 240, "cards": "fade", "cards_ms": 300, "speed": 0.85 },
   "bar": "top"
 }

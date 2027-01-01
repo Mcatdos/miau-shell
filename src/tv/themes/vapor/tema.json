@@ -6,5 +6,6 @@
   "home": { "view": "row", "shape": "portrait", "size": 310, "gap": 16, "radius": 4, "grow": 0.0, "ring": 3, "glow": 26 },
   "library": { "view": "wall", "shape": "portrait", "size": 262, "gap": 22, "radius": 4, "grow": 0.07, "ring": 3, "glow": 24 },
   "background": { "kind": "blur", "shade": 0.42 },
+  "motion": { "cards": "rise", "cards_ms": 340 },
   "bar": "top"
 }
