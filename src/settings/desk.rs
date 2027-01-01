@@ -1,5 +1,6 @@
 //! "Escritorio y fondo": the wallpaper and what is over it.
 
+use crate::magnet::Pattern;
 use super::rows::{buttons, Sheet};
 use super::{Settings, Then};
 use crate::slides::Slides;
@@ -71,7 +72,14 @@ pub fn fill(sheet: &Sheet) {
     });
     let g = sheet.group("Iconos");
     g.switch("Archivos de la carpeta Escritorio", "", c.desktop_icons, Then::Layout, |c, on| c.desktop_icons = on);
-    g.switch("Acomodarlos en cuadrícula", "Al soltar uno, va al lugar más cercano", c.desktop_snap, Then::Nothing, |c, on| c.desktop_snap = on);
+    g.list(
+        "Puntitos para acomodarlos",
+        "Arrastra con Ctrl presionado. La rueda o Alt cambian de patrón",
+        &Pattern::ALL.map(|(_, name)| name),
+        c.desktop_pattern.index(),
+        |me, i| me.change(Then::Nothing, |c| c.desktop_pattern = Pattern::ALL[i].0),
+    );
+    g.switch("Usarlos siempre", "Sin presionar Ctrl. Entonces Ctrl los deja libres", c.desktop_snap, Then::Nothing, |c, on| c.desktop_snap = on);
     g.toggle("Papelera", "Para tirar archivos arrastrándolos. Clic derecho: vaciarla", crate::desktop_icons::has_bin(), |_, on| {
         crate::desktop_icons::put_bin(on);
     });

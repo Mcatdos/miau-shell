@@ -281,9 +281,9 @@ pub fn land(layer: &gtk4::Fixed, tiles: Vec<(gtk4::Widget, (f64, f64))>, pointer
     });
 }
 
-/// Each icon goes by itself from one place to another.
-pub fn glide(layer: &gtk4::Fixed, tiles: Vec<(gtk4::Widget, (i32, i32), (i32, i32))>, turn: &Rc<Cell<u32>>) {
-    const LASTS: f64 = 260_000.0;
+/// Each icon goes by itself from one place to another, in `lasts` milliseconds.
+pub fn glide(layer: &gtk4::Fixed, tiles: Vec<(gtk4::Widget, (i32, i32), (i32, i32))>, lasts: u32, turn: &Rc<Cell<u32>>) {
+    let lasts = lasts as f64 * 1000.0;
     let mine = turn.get().wrapping_add(1);
     turn.set(mine);
     let turn = turn.clone();
@@ -294,7 +294,7 @@ pub fn glide(layer: &gtk4::Fixed, tiles: Vec<(gtk4::Widget, (i32, i32), (i32, i3
             start.set(now);
         }
         let over = turn.get() != mine;
-        let part = if over { 1.0 } else { ((now - start.get()) as f64 / LASTS).min(1.0) };
+        let part = if over { 1.0 } else { ((now - start.get()) as f64 / lasts).min(1.0) };
         // Fast at first
         let part = 1.0 - (1.0 - part).powi(3);
         for (tile, from, to) in tiles.iter().filter(|(t, _, _)| t.parent().as_ref() == Some(layer.upcast_ref())) {

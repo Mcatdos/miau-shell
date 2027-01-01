@@ -26,6 +26,7 @@ mod kwin_capture;
 mod kwin_glass_bridge;
 mod launcher;
 mod liquid_glass;
+mod magnet;
 mod menubar;
 mod mixer;
 mod monitor;

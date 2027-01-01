@@ -289,6 +289,33 @@ scrollbar slider {
     background: alpha(var(--accent), 0.20);
 }
 
+.desk-patterns {
+    padding: 4px;
+    border-radius: calc(12px * var(--round));
+    border: 1px solid alpha(var(--edge), 0.22);
+    background: alpha(var(--panel), 0.94);
+    color: var(--fg);
+    font-size: 12px;
+}
+
+.desk-pattern {
+    padding: 3px 9px;
+    border-radius: calc(9px * var(--round));
+    color: alpha(var(--fg), 0.72);
+}
+
+.desk-pattern-on {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 700;
+}
+
+.desk-pattern-help {
+    padding: 3px 7px 3px 9px;
+    color: alpha(var(--fg), 0.5);
+    font-size: 11px;
+}
+
 .desk-rename {
     min-height: 26px;
     padding: 0 7px;

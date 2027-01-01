@@ -5,6 +5,7 @@ use crate::context_menu::{app_actions, ContextMenuEntry, GlassContextMenu};
 use crate::flock::{self, Flock, Wobble};
 use crate::icons;
 use crate::jobs;
+use crate::magnet::{Dots, Field, Names, Pattern, Wheel};
 use crate::notifications::{Notice, NotificationCenter};
 use crate::state::{schedule_config_save, SharedState};
 use crate::ui;
@@ -20,6 +21,14 @@ use std::time::Duration;
 
 /// Left and top side of an icon on the screen.
 type Place = (i32, i32);
+
+/// The dots the icons being dragged are stopping at.
+struct Magnet {
+    pattern: Pattern,
+    dots: Dots,
+    /// Each icon and where it would stay, the one under the pointer first.
+    places: Vec<(String, Place)>,
+}
 
 const EDGE: i32 = 10;
 /// Says that what is in the clipboard has to disappear from where it was.
@@ -59,6 +68,18 @@ struct Inner {
     selected: RefCell<HashSet<String>>,
     /// Being dragged: the point where they were taken.
     dragging: Cell<Option<Place>>,
+    /// Where the pointer is meanwhile, if it is over the desktop.
+    pointer: Cell<Option<Place>>,
+    /// The icon they were taken by.
+    held: RefCell<String>,
+    magnet: RefCell<Option<Magnet>>,
+    /// The wheel or Alt asked for the dots, without Ctrl.
+    asked_dots: Cell<bool>,
+    alt: Cell<bool>,
+    field: Field,
+    names: Names,
+    wheel: RefCell<Option<Wheel>>,
+    keys: RefCell<Option<(gdk::Device, glib::SignalHandlerId)>>,
     /// The icons under the pointer meanwhile.
     flock: RefCell<Option<Flock>>,
     /// Identifies the last landing.
@@ -92,6 +113,9 @@ impl DesktopIcons {
         band.set_visible(false);
         band.set_can_target(false);
         layer.put(&band, 0.0, 0.0);
+        let (field, names) = (Field::default(), Names::default());
+        layer.put(&field, 0.0, 0.0);
+        layer.put(&names.root, 0.0, 0.0);
         let me = Self(Rc::new(Inner {
             layer,
             band,
@@ -102,6 +126,15 @@ impl DesktopIcons {
             tiles: RefCell::default(),
             selected: RefCell::default(),
             dragging: Cell::new(None),
+            pointer: Cell::new(None),
+            held: RefCell::default(),
+            magnet: RefCell::default(),
+            asked_dots: Cell::new(false),
+            alt: Cell::new(false),
+            field,
+            names,
+            wheel: RefCell::default(),
+            keys: RefCell::default(),
             flock: RefCell::default(),
             landing: Rc::default(),
             over: RefCell::default(),
@@ -446,8 +479,12 @@ impl DesktopIcons {
             source.connect_prepare(move |source, x, y| {
                 let key = me.icon_at(x, y)?;
                 if !me.0.selected.borrow().contains(&key) {
-                    me.select([key.clone()]);
+                    // With Ctrl, the click has just taken it out of the others
+                    let together = source.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
+                    let others = if together { me.0.selected.borrow().clone() } else { HashSet::new() };
+                    me.select(others.into_iter().chain([key.clone()]));
                 }
+                me.0.held.replace(key);
                 me.0.dragging.set(Some(pixel(x, y)));
                 source.set_icon(None::<&gdk::Paintable>, 0, 0);
                 let files: Vec<gio::File> = me.chosen().iter().map(|e| gio::File::for_path(&e.path)).collect();
@@ -474,6 +511,8 @@ impl DesktopIcons {
                 if let Some(flock) = me.0.flock.borrow().as_ref() {
                     flock.follow(x, y);
                 }
+                me.0.pointer.set(Some(pixel(x, y)));
+                me.pull();
                 me.light_up(me.target_at(x, y).filter(|e| e.is_dir || e.is_bin));
                 if me.0.dragging.get().is_some() {
                     gdk::DragAction::MOVE
@@ -488,6 +527,8 @@ impl DesktopIcons {
                 if let Some(flock) = me.0.flock.borrow().as_ref() {
                     flock.lose();
                 }
+                me.0.pointer.set(None);
+                me.pull();
                 me.light_up(None);
             });
         }
@@ -500,6 +541,11 @@ impl DesktopIcons {
             // Onto a folder, or onto an application that can open them
             let onto = me.target_at(x, y);
             me.light_up(None);
+            me.0.pointer.set(Some(pixel(x, y)));
+            me.pull();
+            if me.stay() {
+                return true;
+            }
             match (onto, me.0.dragging.get()) {
                 (Some(e), _) if e.is_bin => {
                     me.nudge(&e.key);
@@ -530,6 +576,10 @@ impl DesktopIcons {
     /// What is dragged would go into this one.
     fn target_at(&self, x: f64, y: f64) -> Option<Entry> {
         let own = self.0.dragging.get().is_some();
+        // With the dots they are being put in order: beside a folder, not into it
+        if own && (self.0.asked_dots.get() || self.ctrl()) {
+            return None;
+        }
         let found = self.icon_at(x, y).filter(|k| !own || !self.0.selected.borrow().contains(k));
         found.and_then(|k| self.entry(&k))
     }
@@ -580,13 +630,202 @@ impl DesktopIcons {
         let me = self.clone();
         flock.connect_shown(move || {
             if me.0.flock.borrow().is_some() {
-                taken.iter().for_each(|t| t.set_opacity(0.0));
+                // Unless they are already at the dots
+                if me.0.magnet.borrow().is_none() {
+                    taken.iter().for_each(|t| t.set_opacity(0.0));
+                }
             }
         });
+        drop(tiles);
+        drop(selected);
+        self.0.pointer.set(Some((from.0 as i32, from.1 as i32)));
+        self.listen_dots();
+    }
+
+    // ----------------------------------------------------------------- dots
+
+    /// Ctrl, Alt and the wheel, until they are let go.
+    fn listen_dots(&self) {
+        self.0.asked_dots.set(false);
+        let me = self.clone();
+        self.0.wheel.replace(Some(Wheel::listen(move |by| me.turn(by))));
+        if let Some(keyboard) = self.0.layer.display().default_seat().and_then(|s| s.keyboard()) {
+            let me = self.clone();
+            let id = keyboard.connect_notify_local(Some("modifier-state"), move |_, _| me.keys_changed());
+            self.0.keys.replace(Some((keyboard, id)));
+        }
+        self.0.alt.set(self.holds(gdk::ModifierType::ALT_MASK));
+        self.pull();
+    }
+
+    fn holds(&self, key: gdk::ModifierType) -> bool {
+        self.0.keys.borrow().as_ref().is_some_and(|(k, _)| k.property::<gdk::ModifierType>("modifier-state").contains(key))
+    }
+
+    fn ctrl(&self) -> bool {
+        self.holds(gdk::ModifierType::CONTROL_MASK)
+    }
+
+    fn keys_changed(&self) {
+        let alt = self.holds(gdk::ModifierType::ALT_MASK);
+        if alt && !self.0.alt.replace(alt) {
+            self.turn(1);
+        }
+        self.0.alt.set(alt);
+        self.pull();
+    }
+
+    /// Another pattern. If there were no dots yet, the first time only shows them.
+    fn turn(&self, by: i32) {
+        if self.0.pointer.get().is_none() || self.0.dragging.get().is_none() {
+            return;
+        }
+        if self.0.magnet.borrow().is_none() {
+            self.0.asked_dots.set(true);
+        } else {
+            {
+                let c = &mut self.0.state.borrow_mut().config;
+                c.desktop_pattern = c.desktop_pattern.step(by);
+            }
+            schedule_config_save(&self.0.state);
+        }
+        self.pull();
+    }
+
+    /// Takes the icons to the closest dots, or back to the pointer if there should be none.
+    fn pull(&self) {
+        let (always, pattern) = {
+            let c = &self.0.state.borrow().config;
+            (c.desktop_snap, c.desktop_pattern)
+        };
+        let wanted = self.0.asked_dots.get() || self.ctrl() != always;
+        let (Some(from), Some(to), true) = (self.0.dragging.get(), self.0.pointer.get(), wanted) else {
+            return self.release();
+        };
+        if self.target_at(to.0 as f64, to.1 as f64).is_some_and(|e| e.is_dir || e.is_bin || is_launcher(&e.path)) {
+            return self.release();
+        }
+        let area = self.area();
+        let selected = self.0.selected.borrow();
+        let tiles = self.0.tiles.borrow();
+        let (mut moving, others): (Vec<&Tile>, Vec<&Tile>) = tiles.iter().partition(|t| selected.contains(&t.entry.key));
+        // The one under the pointer chooses first, and then the ones closest to it
+        let middle = moving.iter().find(|t| t.entry.key == *self.0.held.borrow()).map_or((0, 0), |t| t.place.get());
+        moving.sort_by_key(|t| distance(t.place.get(), middle));
+        let hanging: Vec<Place> = moving.iter().map(|t| t.place.get()).map(|p| (p.0 + to.0 - from.0, p.1 + to.1 - from.1)).collect();
+        let others: Vec<Place> = others.iter().map(|t| t.place.get()).collect();
+        let mut magnet = self.0.magnet.borrow_mut();
+        let first = magnet.is_none();
+        let dots = match magnet.take() {
+            Some(m) if m.pattern == pattern => (m.dots, Some(m.places)),
+            old => (area.dots(pattern), old.map(|m| m.places)),
+        };
+        let (dots, before) = dots;
+        let to = area.stick(&dots, &hanging, &others);
+        let places: Vec<(String, Place)> = moving.iter().map(|t| t.entry.key.clone()).zip(to.iter().copied()).collect();
+        let same = before.as_ref() == Some(&places);
+        // The middle of the picture of an icon
+        let half = (tile_w(area.cell.0) / 2, 5 + self.icon_size() / 2);
+        let middle = |p: &Place| (p.0 + half.0, p.1 + half.1);
+        let another = self.0.names.light(pattern);
+        if !same || another {
+            let free = dots.places.iter().filter(|p| !to.contains(p) && area.has_room(**p, &others, dots.room));
+            self.0.field.show(free.map(middle), to.iter().map(middle));
+        }
+        *magnet = Some(Magnet { pattern, dots, places });
+        drop(magnet);
+        if same {
+            return;
+        }
+        if first {
+            if let Some(flock) = self.0.flock.borrow().as_ref() {
+                // Nothing at all would not be sent to the screen, and they would still be seen
+                flock.set_opacity(0.01);
+            }
+        }
+        let steps = moving.iter().zip(&hanging).zip(&to).map(|((t, hangs), to)| {
+            let (x, y) = self.0.layer.child_position(&t.root);
+            t.root.set_opacity(1.0);
+            (t.root.clone().upcast(), if first { *hangs } else { pixel(x, y) }, *to)
+        });
+        flock::glide(&self.0.layer, steps.collect(), 110, &self.0.landing);
+        if let Some(at) = to.first() {
+            self.name_dots(*at);
+        }
+    }
+
+    /// The names of the patterns, over the icon that is at `at`.
+    fn name_dots(&self, at: Place) {
+        let names = &self.0.names.root;
+        names.set_visible(true);
+        names.insert_before(&self.0.layer, None::<&gtk4::Widget>);
+        let (_, size) = names.preferred_size();
+        let screen = self.area().size;
+        let x = (at.0 + (tile_w(cell(self.icon_size()).0) - size.width()) / 2).clamp(8, (screen.0 - size.width() - 8).max(8));
+        let above = at.1 - size.height() - 12;
+        let y = if above >= 8 { above } else { at.1 + cell(self.icon_size()).1 };
+        self.0.layer.move_(names, x as f64, y as f64);
+    }
+
+    /// No dots: they hang from the pointer again.
+    fn release(&self) {
+        let Some(magnet) = self.0.magnet.take() else {
+            return;
+        };
+        self.hide_dots();
+        self.0.landing.set(self.0.landing.get().wrapping_add(1));
+        for t in self.0.tiles.borrow().iter().filter(|t| magnet.places.iter().any(|(k, _)| *k == t.entry.key)) {
+            t.root.set_opacity(0.0);
+        }
+        if let Some(flock) = self.0.flock.borrow().as_ref() {
+            flock.set_opacity(1.0);
+        }
+    }
+
+    fn hide_dots(&self) {
+        self.0.field.set_visible(false);
+        self.0.names.root.set_visible(false);
+    }
+
+    /// They were let go at the dots. Says if there were any.
+    fn stay(&self) -> bool {
+        let Some(magnet) = self.0.magnet.take() else {
+            return false;
+        };
+        self.hide_dots();
+        {
+            let tiles = self.0.tiles.borrow();
+            let mut s = self.0.state.borrow_mut();
+            for (key, place) in magnet.places {
+                if let Some(t) = tiles.iter().find(|t| t.entry.key == key) {
+                    t.place.set(place);
+                    t.root.insert_before(&self.0.layer, None::<&gtk4::Widget>);
+                }
+                s.config.desktop_icon_spots.insert(key, place);
+            }
+        }
+        self.remember();
+        true
     }
 
     /// The drag is over, whatever happened.
     fn let_go(&self) {
+        self.0.wheel.take();
+        if let Some((keyboard, id)) = self.0.keys.take() {
+            keyboard.disconnect(id);
+        }
+        if self.0.magnet.borrow().is_some() {
+            // Cancelled: back to where they were
+            self.release();
+            let selected = self.0.selected.borrow();
+            let tiles = self.0.tiles.borrow();
+            let back = tiles.iter().filter(|t| selected.contains(&t.entry.key)).map(|t| {
+                let (x, y) = self.0.layer.child_position(&t.root);
+                (t.root.clone().upcast(), pixel(x, y), t.place.get())
+            });
+            flock::glide(&self.0.layer, back.collect(), 160, &self.0.landing);
+        }
+        self.0.pointer.set(None);
         self.0.dragging.set(None);
         self.0.flock.borrow_mut().take();
         self.light_up(None);
@@ -599,7 +838,6 @@ impl DesktopIcons {
     /// Moves the selected icons as much as the pointer moved: they stay where it leaves them.
     fn move_by(&self, from: Place, to: Place) {
         let by = (to.0 - from.0, to.1 - from.1);
-        let snap = self.0.state.borrow().config.desktop_snap;
         let wobble = self.0.flock.borrow().as_ref().map_or(Wobble::REST, |f| f.wobble());
         let mut landing: Vec<(gtk4::Widget, (f64, f64))> = Vec::new();
         {
@@ -611,7 +849,7 @@ impl DesktopIcons {
             let biggest = moving.iter().map(|t| flock::whole_size(&t.root)).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
             let mut places = area.shift(&from, by, biggest);
             let others: Vec<Place> = others.iter().map(|t| t.place.get()).collect();
-            places = if snap { area.snap(&places, &others) } else { area.in_sight(places, &others) };
+            places = area.in_sight(places, &others);
             let mut s = self.0.state.borrow_mut();
             for (t, place) in moving.iter().zip(places) {
                 t.place.set(place);
@@ -899,7 +1137,7 @@ impl DesktopIcons {
                 Some((t.root.clone().upcast(), t.place.replace(to), to))
             })
             .collect();
-        flock::glide(&self.0.layer, moving, &self.0.landing);
+        flock::glide(&self.0.layer, moving, 260, &self.0.landing);
         drop(tiles);
         self.remember();
     }
@@ -1597,7 +1835,10 @@ impl Area {
 
     fn is_free(&self, p: Place, taken: &[Place]) -> bool {
         // They may touch a little: the names are rarely as wide as their space
-        let (w, h) = (self.cell.0 - 14, self.cell.1 - 14);
+        self.has_room(p, taken, (self.cell.0 - 14, self.cell.1 - 14))
+    }
+
+    fn has_room(&self, p: Place, taken: &[Place], (w, h): (i32, i32)) -> bool {
         !self.touches_widget(p) && !taken.iter().any(|t| (t.0 - p.0).abs() < w && (t.1 - p.1).abs() < h)
     }
 
@@ -1633,6 +1874,22 @@ impl Area {
         let dx = most(|p| p.0, by.0, self.size.0 - tile.0);
         let dy = most(|p| p.1, by.1, self.size.1 - tile.1);
         from.iter().map(|p| (p.0 + dx, p.1 + dy)).collect()
+    }
+
+    fn dots(&self, pattern: Pattern) -> Dots {
+        pattern.dots(self.size, self.cell, (tile_w(self.cell.0), self.cell.1 - 23), EDGE)
+    }
+
+    /// Each one to its closest free dot.
+    fn stick(&self, dots: &Dots, from: &[Place], others: &[Place]) -> Vec<Place> {
+        let mut taken = others.to_vec();
+        for p in from {
+            let free = dots.places.iter().filter(|d| self.has_room(**d, &taken, dots.room));
+            let best = free.min_by_key(|d| distance(**d, *p)).copied();
+            // More icons than dots: that one stays under the pointer
+            taken.push(best.unwrap_or_else(|| self.reachable(*p)));
+        }
+        taken.split_off(others.len())
     }
 
     /// Each one to its closest free cell.
@@ -1719,6 +1976,17 @@ mod tests {
         assert_eq!(a.shift(&[(10, 10), (110, 60)], (13, 7), (100, 90)), [(23, 17), (123, 67)]);
         // The one on the right touches the edge, and stops all of them
         assert_eq!(a.shift(&[(10, 10), (110, 60)], (500, -40), (100, 90)), [(130, 0), (230, 50)]);
+    }
+
+    #[test]
+    fn each_icon_to_its_own_dot() {
+        let a = area(vec![(210, 10, 90, 90)]);
+        let dots = a.dots(Pattern::Grid);
+        assert_eq!(a.stick(&dots, &[(20, 18), (25, 30)], &[]), [(10, 10), (10, 100)]);
+        // Neither under a widget nor over another one
+        assert_eq!(a.stick(&dots, &[(205, 12)], &[(110, 10)]), [(210, 100)]);
+        let many = vec![(20, 18); 9];
+        assert_eq!(a.stick(&dots, &many, &[])[8], (20, 18));
     }
 
     #[test]

@@ -609,9 +609,11 @@ pub struct ShellConfig {
     /// Left and top side of each icon, by file name.
     #[serde(default)]
     pub desktop_icon_spots: HashMap<String, (i32, i32)>,
-    /// Icons go to the closest cell when they are let go.
+    /// Icons stop at the dots without having to press Ctrl.
     #[serde(default)]
     pub desktop_snap: bool,
+    #[serde(default)]
+    pub desktop_pattern: crate::magnet::Pattern,
     /// With another name since 0.44: before, the order that had been chosen was not written anywhere.
     #[serde(default, rename = "launcher_order")]
     pub launcher_sort: LauncherSort,
@@ -681,6 +683,7 @@ impl Default for ShellConfig {
             desktop_icon_places: HashMap::new(),
             desktop_icon_spots: HashMap::new(),
             desktop_snap: false,
+            desktop_pattern: Default::default(),
             launcher_size: None,
             launcher_sort: LauncherSort::default(),
             launcher_reversed: false,
