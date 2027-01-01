@@ -22,8 +22,7 @@ const OWN: &[(&str, &str, &str)] = &[
     ("arcade", include_str!("themes/arcade/tema.json"), include_str!("themes/arcade/estilo.css")),
 ];
 pub const USUAL: &str = "vapor";
-const GUIDE: &str = include_str!("themes/LEEME.md");
-const MOTION_GUIDE: &str = include_str!("themes/ANIMACIONES.md");
+const GUIDE: &str = include_str!("themes/TEMAS.md");
 
 /// How the games are laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -412,8 +411,7 @@ pub fn duplicate(theme: &Theme) -> Result<PathBuf, String> {
         json["name"] = format!("Mi {}", theme.name).into();
         let _ = fs::write(&file, serde_json::to_string_pretty(&json).unwrap_or_default());
     }
-    fs::write(to.join("LEEME.md"), GUIDE).map_err(text)?;
-    fs::write(to.join("ANIMACIONES.md"), MOTION_GUIDE).map_err(text)?;
+    fs::write(to.join("TEMAS.md"), GUIDE).map_err(text)?;
     Ok(to)
 }
 

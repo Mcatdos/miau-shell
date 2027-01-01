@@ -101,7 +101,10 @@ impl About {
                 }
             }
         };
-        me.buttons.add_face(&button("play", &text("Jugar", "wide-name"), "play"), act(|me| me.tv.play(&me.game.borrow().clone())));
+        me.buttons.add_face(&button("play", &text("Jugar", "wide-name"), "play"), act(|me| {
+            let game = me.game.borrow().clone();
+            me.tv.play(&game);
+        }));
         me.buttons.add_face(
             &button("star", &me.star, "choice"),
             act(|me| {
@@ -132,9 +135,11 @@ impl Page for About {
     }
 
     fn act(&self, act: Act) -> bool {
+        // Not borrowed while it is done: both end up in `refresh`, which changes it
+        let game = self.game.borrow().clone();
         match act {
-            Act::Star => self.tv.toggle_favorite(&self.game.borrow().clone()),
-            Act::Extra => self.tv.play(&self.game.borrow().clone()),
+            Act::Star => self.tv.toggle_favorite(&game),
+            Act::Extra => self.tv.play(&game),
             act => return self.buttons.act(act),
         }
         true
